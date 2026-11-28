@@ -5,7 +5,7 @@ from math import sqrt
 from statistics import mean, stdev
 
 from .gold import MINUTE
-from .paper import GoldPaper
+from .paper import GoldPaper, execution_price
 from .strategy import Strategy
 
 
@@ -37,10 +37,10 @@ def replay(candles, config, *, start=0, fee_bps=5, slippage_bps=2, quantity=1,
         direction = event.signal.side
         if event.state in ("LONG", "SHORT") and candle.start >= start:
             if entry_filter is None or entry_filter(candle.end, direction):
-                positions = event.time, event.price * (1 + direction * adverse)
+                positions = event.time, execution_price(event.price, direction, adverse)
         elif event.state in ("STOP LOSS", "TARGET HIT", "EARLY EXIT", "REVERSAL") and positions:
             entry_time, fill = positions
-            exit_fill = event.price * (1 - direction * adverse)
+            exit_fill = execution_price(event.price, -direction, adverse)
             fees = quantity * (fill + exit_fill) * fee
             funding_paid = sum(direction * quantity * price * rate for stamp, price, rate in funding
                                if entry_time + candle.interval < stamp <= event.time + candle.interval)
@@ -148,8 +148,11 @@ def optimize_profile(candles, config, *, evaluation_start=0, **settings):
     train_start = eligible[0].start
     validation_start = eligible[len(eligible)*3//5].start
     test_start = eligible[len(eligible)*4//5].start
-    parameter = "atr_multiple"
-    candidates = sorted({round(max(.1, config.atr_multiple * factor), 3)
+    is_gg = config.indicator == "GG Shot"
+    parameter = "gg_sensitivity" if is_gg else "atr_multiple"
+    original = getattr(config, parameter)
+    candidates = sorted({max(2, min(400, round(original*factor))) if is_gg
+                         else round(max(.1, original*factor), 3)
                          for factor in (.75, 1, 1.25)})
     training = []
     for value in candidates:
@@ -233,7 +236,7 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None):
     gain = sum(p for p in outcomes if p > 0)
     loss = -sum(p for p in outcomes if p < 0)
     count = len(outcomes)
-    return dict(events=events, sessions=sessions, candles=len(candles), gaps=gap_count,
+    return dict(events=events, sessions=sessions, candles=sum((start is None or row.start >= start) and (end is None or row.start < end) for row in candles), gaps=gap_count,
                 blocked=blocked, account=GoldPaper.account(state, config), closed_trades=count,
                 complete_profiles=sum(row["status"] == "Profile available" for row in sessions.values()),
                 win_rate=sum(p > 0 for p in outcomes) / count if count else None,
@@ -241,3 +244,34 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None):
                 net_pnl=state.get("realized", 0), ending_equity=equity,
                 expectancy=sum(outcomes) / count if count else None,
                 max_consecutive_losses=max_consecutive)
+
+
+def gold_window_trial(candles, configs, *, funding, start, end, holdout=False):
+    """Compare fixed windows on identical local-session boundaries."""
+    config = configs[0]
+    first_day, last_day = config.local(start).date(), config.local(end - 1).date()
+    day = first_day
+    boundaries = []
+    while day <= last_day:
+        try:
+            observation, _, _, close = config.bounds(day)
+            if start <= observation and close <= end:
+                boundaries.append(observation)
+        except ValueError:
+            pass
+        day += timedelta(days=1)
+    if holdout and len(boundaries) < 3:
+        raise ValueError("Gold holdout needs at least three full session windows")
+    cutoff = boundaries[len(boundaries)*2//3] if holdout else start
+    runs = [replay_gold(candles, settings, funding=funding, start=cutoff, end=end)
+            for settings in configs]
+    folds = []
+    for index in range(1, len(boundaries)):
+        first = boundaries[index]
+        last = boundaries[index+1] if index+1 < len(boundaries) else end
+        audits = [replay_gold(candles, settings, funding=funding, start=first, end=last)
+                  for settings in configs]
+        folds.append(dict(start=first, end=last, windows=[
+            {key: audit[key] for key in ("net_pnl", "closed_trades", "complete_profiles", "blocked")}
+            for audit in audits]))
+    return runs, folds, cutoff

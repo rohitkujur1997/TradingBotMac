@@ -26,10 +26,11 @@ from .gold_runtime import GoldRuntime, minutes
 from .liquidity import LiquidityService, structure
 from .notifications import Notice, NotificationPreferences, NotificationService
 from .paper import Paper, Risk
+from .portfolio import BINOCULAR, GG_SHOT, GOLD_ASIAN
 from .telegram_keychain import TelegramKeychain, valid_token
 from .telegram_transport import TelegramTransport
 from .persistence import backend_lock, database_session
-from .replay import replay_gold, compare, compare_liquidity, optimize_profile, walk_forward
+from .replay import gold_window_trial, compare, compare_liquidity, optimize_profile, walk_forward
 from .risk_quote import RiskQuote
 from .strategy import Config, DAY, Strategy
 
@@ -70,7 +71,8 @@ class Scanner:
         self.watchlist = Watchlist.model_validate_json(self.load("watchlist") or "{}")
         self.config = Config(**json.loads(self.load("strategy") or "{}"))
         self.stop = self.load("stop") == "true"
-        self.paper = Paper(database, Risk(**json.loads(self.load("risk") or "{}")))
+        self.papers = {BINOCULAR: Paper(database, Risk(**json.loads(self.load("risk") or "{}"))),
+                       GG_SHOT: Paper(database, Risk(**json.loads(self.load("gg_risk") or "{}")), GG_SHOT)}
         self.mode = self.load("mode") or "Paper"
         self.contracts = {}
         self.daily_cache = {}
@@ -87,6 +89,15 @@ class Scanner:
         self.task = None
         self.notice = lambda *args, **kwargs: None
         self.needs_recovery_notice = False
+        self.retry_after = {}
+
+    @property
+    def portfolio_id(self):
+        return GG_SHOT if self.config.indicator == "GG Shot" else BINOCULAR
+
+    @property
+    def paper(self):
+        return self.papers[self.portfolio_id]
 
     def load(self, key):
         row = self.database.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
@@ -145,19 +156,18 @@ class Scanner:
                                          for row in rows if row.end <= day * DAY}
         return cached[1]
 
-    async def refresh(self, symbol, interval):
+    async def refresh(self, symbol, interval, now=None):
         key = symbol, interval
         checkpoint = self.engines.get(key)
         if checkpoint and checkpoint.previous:
-            now = await self.exchange.time()
+            now = now if now is not None else await self.exchange.time()
             starts = checkpoint.previous.end
             native = native_interval(interval)
             width = INTERVALS[native]
             block_end = min(now // INTERVALS[interval] * INTERVALS[interval], starts+1440*width)
             if block_end <= starts:
+                self.retry_after.pop(key, None)
                 return
-            if block_end < now // INTERVALS[interval] * INTERVALS[interval]:
-                raise ValueError(f"Unrecovered history for {symbol} {interval} exceeds the incremental window")
             rows = await self.exchange.candles(symbol, native, limit=max(1, (block_end-starts)//width),
                                                startTime=starts, endTime=block_end-1)
             candles = aggregate(rows, INTERVALS[interval], now)
@@ -166,6 +176,19 @@ class Scanner:
         else:
             candles, now = await self.history(
                 symbol, interval, recent_contiguous=symbol == GOLD_CONTRACT and interval == "1d")
+            position = self.paper.position(symbol) if self.mode == "Paper" else None
+            if candles and position and position["interval"] == interval:
+                cursor = position.get("watermark", position["time"])
+                if cursor < candles[0].start:
+                    native = native_interval(interval)
+                    width = INTERVALS[native]
+                    end = min(candles[0].start, cursor + (1440 * width // INTERVALS[interval]) * INTERVALS[interval])
+                    rows = await self.exchange.candles(symbol, native, limit=(end-cursor)//width,
+                                                       startTime=cursor, endTime=end-1)
+                    for candle in aggregate(rows, INTERVALS[interval], now):
+                        self.paper.settle(symbol, interval, asdict(candle), now)
+                    if (restored := self.paper.position(symbol)) and restored.get("watermark", cursor) < candles[0].start:
+                        raise ValueError(f"Unrecovered history for {symbol} {interval} before the current window")
         contract = self.contracts.get(symbol)
         config = self.config
         if contract and "pricePrecision" in contract:
@@ -194,25 +217,51 @@ class Scanner:
                 label = "PAPER" if self.mode == "Paper" else "PAPER · scanner signal (analysis only)"
                 self.notice(Notice.SIGNAL, f"{label} · {config.indicator} {symbol} {interval} {event.state} at {event.price:g}",
                             f"signal:{config.indicator}:{symbol}:{interval}:{event.time}:{event.state}",
-                            stamp=candle.end // 1000)
+                            stamp=candle.end // 1000, scope=self.portfolio_id)
         if self.mode == "Paper":
             events = {candle["start"]: candle["event"] for candle in series}
+            active_paper = self.paper
+            position = active_paper.position(symbol)
+            legacy = self.papers[BINOCULAR] if self.portfolio_id == GG_SHOT else None
+            legacy_position = legacy.position(symbol) if legacy else None
+            if legacy_position and (legacy_position.get("portfolio_id") or len(legacy_position["targets"]) != 4):
+                legacy_position = None
             for candle in candles:
                 data = asdict(candle)
-                self.paper.settle(symbol, interval, data, now)
+                if position and position["interval"] == interval:
+                    active_paper.settle(symbol, interval, data, now)
+                    position = active_paper.position(symbol)
+                if legacy_position and legacy_position["interval"] == interval:
+                    legacy.settle(symbol, interval, data, now)
+                    legacy_position = legacy.position(symbol)
                 event = events.get(candle.start)
                 if event and event["state"] == "REVERSAL":
-                    self.paper.order(symbol, interval, data, event, now, contract, config)
+                    active_paper.order(symbol, interval, data, event, now, contract, config)
+                    position = active_paper.position(symbol)
                 if (contract and event and event["state"] in ("LONG", "SHORT")
                         and candle.end > watermark):
-                    reason = self.paper.order(symbol, interval, data, event, now, contract, config)
+                    reason = active_paper.order(symbol, interval, data, event, now, contract, config)
+                    position = active_paper.position(symbol)
                     if reason:
                         self.notice(Notice.RISK, f"PAPER · {symbol} {interval} entry blocked · {reason}",
-                                    f"risk:{symbol}:{interval}:{candle.end}", stamp=candle.end // 1000,
-                                    critical=True)
+                                    f"risk:{self.portfolio_id}:{symbol}:{interval}:{candle.end}",
+                                    stamp=candle.end // 1000, critical=True, scope=self.portfolio_id)
         self.engines[key] = engine
         self.data[key] = dict(series=series[-600:], active=asdict(engine.active) if engine.active else None)
         self.watermark[key] = candles[-1].end
+        self.retry_after.pop(key, None)
+
+    async def run_supervised(self):
+        delay = 2
+        while True:
+            try:
+                await self.run()
+                return
+            except Exception as error:
+                self.degraded(f"Scanner worker failed: {type(error).__name__}")
+                self.notice(Notice.SERVICE, "Scanner worker failed and will retry", critical=True)
+                await asyncio.sleep(delay)
+                delay = min(30, delay * 2)
 
     async def run(self):
         streams = self.watchlist.subscriptions()
@@ -267,6 +316,7 @@ class Scanner:
         receiver = None if self.market_socket else asyncio.create_task(receive())
         try:
             await self.synchronize()
+            last_sync = monotonic()
             while True:
                 changed.clear()
                 if session != generation:
@@ -275,6 +325,9 @@ class Scanner:
                 for (symbol, native), preview in list(previews.items()):
                     if connected:
                         await self.process_preview(symbol, native, preview, last_bucket)
+                if monotonic() - last_sync >= (60 if connected else 15):
+                    await self.synchronize()
+                    last_sync = monotonic()
                 if connected and self.data and self.status in ("Synchronizing", "REST polling"):
                     self.status = "Connected"
                 elif not connected and self.data:
@@ -282,8 +335,7 @@ class Scanner:
                 try:
                     await asyncio.wait_for(changed.wait(), timeout=15 if not connected else 45)
                 except TimeoutError:
-                    if not connected or not self.data:
-                        await self.synchronize()
+                    continue
         finally:
             if self.market_socket:
                 self.market_socket.detach(self)
@@ -310,11 +362,13 @@ class Scanner:
         self.status = "Synchronizing"
         try:
             self.contracts = {row["symbol"]: row for row in await self.exchange.contracts()}
+            stamp = await self.exchange.time()
             for symbol in self.watchlist.symbols:
                 for interval in self.watchlist.intervals:
                     try:
-                        await self.refresh(symbol, interval)
+                        await self.refresh(symbol, interval, stamp)
                     except (ValueError, httpx.HTTPError, KeyError, TypeError) as error:
+                        self.retry_after[symbol, interval] = monotonic() + 5
                         self.degraded(error)
             if self.status == "Synchronizing":
                 self.status = "REST polling"
@@ -332,10 +386,13 @@ class Scanner:
                 bucket = preview.start // INTERVALS[interval]
                 if last_bucket.get(key) != bucket:
                     if self.watermark.get(key, 0) < bucket * INTERVALS[interval] or key not in self.data:
+                        if monotonic() < self.retry_after.get(key, 0):
+                            continue
+                        self.retry_after[key] = monotonic() + 5
                         await self.refresh(*key)
                     if self.watermark[key] >= bucket * INTERVALS[interval]:
                         last_bucket[key] = bucket
-            if len(self.data) == len(self.watchlist.symbols) * len(self.watchlist.intervals):
+            if not self.retry_after and len(self.data) == len(self.watchlist.symbols) * len(self.watchlist.intervals):
                 self.status = "Connected"
                 self.recovered()
         except (ValueError, httpx.HTTPError, KeyError, TypeError) as error:
@@ -362,7 +419,14 @@ async def lifespan(app):
             app.state.notifier = notifier
             app.state.scanner.notice = notifier.publish
             app.state.gold.start()
+            runtime = app.state.scanner
+            if runtime.load("scanner_enabled") == "true" and not runtime.stop:
+                runtime.task = asyncio.create_task(runtime.run_supervised())
             notifier.start()
+            if runtime.load("backend_active") == "true":
+                notifier.publish(Notice.SERVICE, "Trading backend recovered after an unexpected shutdown",
+                                 critical=True)
+            runtime.save("backend_active", "true")
             try:
                 yield
             finally:
@@ -371,6 +435,7 @@ async def lifespan(app):
                 await app.state.liquidity.close()
                 await app.state.scanner.pause()
                 await market_socket.close()
+                runtime.save("backend_active", "false")
 
 
 app = FastAPI(title="BinocularTradingTerminal", lifespan=lifespan)
@@ -407,10 +472,10 @@ async def state():
         event = last["event"]
         active = result["active"]
         status = event["state"] if event else "WAIT"
-        if active and s.config.follow_through and active["time"] == last["start"]:
+        if active and s.config.effective_follow_through and active["time"] == last["start"]:
             status = "PENDING CONFIRMATION"
         elif active and not event:
-            status = "CONFIRMED" if s.config.follow_through else ("LONG" if active["side"] == 1 else "SHORT")
+            status = "CONFIRMED" if s.config.effective_follow_through else ("LONG" if active["side"] == 1 else "SHORT")
         rows.append(dict(symbol=symbol, interval=interval, time=last["start"], trend=last["trend"],
                          rsi=last["rsi"], adx=last["adx"], status=status, active=active,
                          price=last["close"]))
@@ -418,6 +483,58 @@ async def state():
     return dict(mode=s.mode, account=s.paper.account(marks), risk=asdict(s.paper.risk), status=s.status, emergency_stop=s.stop, rows=rows,
                 logs=s.logs, watchlist=s.watchlist, strategy=asdict(s.config),
                 intervals=list(INTERVALS), subscriptions=len(s.watchlist.subscriptions()) if s.task and not s.task.done() else 0)
+
+
+@app.get("/api/portfolios")
+async def portfolios():
+    s = scanner()
+    gold = app.state.gold
+    marks = {key: value["series"][-1]["close"] for key, value in s.data.items() if value["series"]}
+    accounts = []
+    for identifier, name in ((BINOCULAR, "Binocular"), (GG_SHOT, "GG Shot")):
+        paper = s.papers[identifier]
+        account = paper.account(marks)
+        selected = identifier == s.portfolio_id
+        accounts.append(dict(id=identifier, name=name, selected=selected,
+                             running=selected and s.mode == "Paper" and s.task is not None and not s.task.done(),
+                             strategy_id=identifier, risk=asdict(paper.risk),
+                             account=account, metrics=paper.performance()))
+    config = gold.effective_config(int(time() * 1000))
+    account = gold.paper.account(gold.checkpoint, config)
+    account["positions"] = [account["position"]] if account["position"] else []
+    account["orders"] = gold.paper.events()
+    accounts.append(dict(id=GOLD_ASIAN, name="Gold Asian Session", strategy_id="gold_asian_volume_profile",
+                         running=gold.task is not None and not gold.task.done(), selected=True,
+                         risk=config, account=account,
+                         metrics=gold.paper.performance(gold.checkpoint.get("start_balance", config.starting_balance))))
+    return dict(portfolios=accounts, scanner=s.status, emergency_stop=s.stop,
+                service=os.getenv("BINOCULAR_SERVICE", "manual"),
+                websocket=bool(s.market_socket and s.market_socket.connected),
+                rest_requests=getattr(s.exchange, "requests", 0),
+                rest_cache_hits=getattr(s.exchange, "cache_hits", 0),
+                gold_heartbeat=gold.heartbeat,
+                combined={key: sum(item["account"][key] for item in accounts)
+                          for key in ("balance", "realized", "unrealized")})
+
+
+@app.post("/api/portfolios/{identifier}/{action}")
+async def portfolio_action(identifier: str, action: str):
+    s = scanner()
+    if action not in ("start", "pause"):
+        raise HTTPException(404, "Unknown portfolio action")
+    if identifier == GOLD_ASIAN:
+        gold = app.state.gold
+        return await gold_settings(GoldSettings(config=gold.config, enabled=action == "start"))
+    if identifier not in s.papers:
+        raise HTTPException(404, "Unknown portfolio")
+    if identifier != s.portfolio_id:
+        raise HTTPException(409, "Select this indicator in Strategies before starting its scanner")
+    if action == "start":
+        if s.stop:
+            raise HTTPException(409, "Clear emergency stop first")
+        s.mode = "Paper"
+        s.save("mode", "Paper")
+    return await scanner_action(action)
 
 
 @app.get("/api/contracts")
@@ -457,8 +574,8 @@ async def market_tickers():
 @app.put("/api/watchlist")
 async def watchlist(settings: Watchlist):
     s = scanner()
-    if s.paper.positions():
-        raise HTTPException(409, "Close paper positions before changing the watchlist")
+    if any(paper.positions() for paper in s.papers.values()):
+        raise HTTPException(409, "Close scanner paper positions before changing the watchlist")
     subscriptions = len(settings.subscriptions())
     if subscriptions > settings.subscription_limit:
         raise HTTPException(422, f"This watchlist needs {subscriptions} feeds. "
@@ -471,8 +588,9 @@ async def watchlist(settings: Watchlist):
     s.engines.clear()
     s.watermark.clear()
     s.previews.clear()
+    s.retry_after.clear()
     if running and not s.stop:
-        s.task = asyncio.create_task(s.run())
+        s.task = asyncio.create_task(s.run_supervised())
     return await state()
 
 
@@ -489,8 +607,9 @@ async def strategy(settings: Config):
     s.engines.clear()
     s.watermark.clear()
     s.previews.clear()
+    s.retry_after.clear()
     if running and not s.stop:
-        s.task = asyncio.create_task(s.run())
+        s.task = asyncio.create_task(s.run_supervised())
     return await state()
 
 
@@ -508,11 +627,13 @@ async def scanner_action(action: str):
     if action == "start" and s.stop:
         raise HTTPException(409, "Clear emergency stop first")
     if action == "start" and (s.task is None or s.task.done()):
-        s.task = asyncio.create_task(s.run())
-        s.notice(Notice.SCANNER, "Binocular scanner started")
+        s.save("scanner_enabled", "true")
+        s.task = asyncio.create_task(s.run_supervised())
+        s.notice(Notice.SCANNER, f"{s.config.indicator} scanner started")
     elif action == "stop":
         s.stop = True
         s.save("stop", "true")
+        s.save("scanner_enabled", "false")
         await s.pause()
         await app.state.gold.close()
         app.state.gold.apply(app.state.gold.config, False)
@@ -523,6 +644,7 @@ async def scanner_action(action: str):
         await s.pause()
     elif action == "pause":
         running = s.task is not None and not s.task.done()
+        s.save("scanner_enabled", "false")
         await s.pause()
         if running:
             s.notice(Notice.SCANNER, "Binocular scanner paused")
@@ -589,7 +711,7 @@ async def gold_settings(settings: GoldSettings):
 
 @app.get("/api/gold/replay")
 async def gold_replay(start: int, end: int, candidate_profile_start: str | None = None,
-                      candidate_profile_end: str | None = None):
+                      candidate_profile_end: str | None = None, holdout: bool = False):
     gold = app.state.gold
     if start < 0 or start % MINUTE or end % MINUTE or not 0 < end - start <= 7 * DAY:
         raise HTTPException(422, "Choose UTC minute boundaries within a seven-day range")
@@ -605,17 +727,20 @@ async def gold_replay(start: int, end: int, candidate_profile_start: str | None 
             funding_status = "BingX funding records returned" if funding else "No funding records returned"
         except (ValueError, KeyError, TypeError, httpx.HTTPError):
             funding, funding_status = (), "Funding unavailable"
-        baseline = replay_gold(candles, config, funding=funding, start=start, end=end)
-        result = dict(baseline=baseline, market_symbol=market, funding_status=funding_status,
-                      windows=[config.model_dump(mode="json")])
+        configs = [config]
         if candidate_profile_start or candidate_profile_end:
             if not candidate_profile_start or not candidate_profile_end:
                 raise ValueError("Supply both candidate profile times")
-            candidate = GoldConfig(**{**config.model_dump(),
-                                      "profile_start": clock_time.fromisoformat(candidate_profile_start),
-                                      "profile_end": clock_time.fromisoformat(candidate_profile_end)})
-            result["candidate"] = replay_gold(candles, candidate, funding=funding, start=start, end=end)
-            result["windows"].append(candidate.model_dump(mode="json"))
+            configs.append(GoldConfig(**{**config.model_dump(),
+                                         "profile_start": clock_time.fromisoformat(candidate_profile_start),
+                                         "profile_end": clock_time.fromisoformat(candidate_profile_end)}))
+        runs, folds, cutoff = await asyncio.to_thread(
+            gold_window_trial, candles, configs, funding=funding, start=start, end=end, holdout=holdout)
+        result = dict(baseline=runs[0], market_symbol=market, funding_status=funding_status,
+                      windows=[item.model_dump(mode="json") for item in configs],
+                      walk_forward=folds, evaluation_start=cutoff, holdout=holdout)
+        if len(runs) == 2:
+            result["candidate"] = runs[1]
         return result
     except (ValueError, KeyError, TypeError, httpx.HTTPError) as error:
         raise HTTPException(422, str(error)) from error
@@ -708,6 +833,7 @@ async def backtest(symbol: str, interval: str, out_of_sample: bool = True,
                    start_at: int | None = Query(None, ge=0), end_at: int | None = Query(None, ge=0),
                    equity: float = Query(1000, gt=0, le=1e12), fee_bps: float = Query(5, ge=0, le=100),
                    slippage_bps: float = Query(2, ge=0, le=100), include_funding: bool = True,
+                   spread_bps: float = Query(0, ge=0, le=100),
                    indicator: str | None = None, test_liquidity: bool = False,
                    liquidity_threshold: float = Query(.55, ge=.5, le=1), optimize: bool = False):
     if interval not in INTERVALS or not symbol.endswith("-USDT"):
@@ -715,7 +841,7 @@ async def backtest(symbol: str, interval: str, out_of_sample: bool = True,
     s = scanner()
     if (start_at is None) != (end_at is None) or (start_at is not None and end_at <= start_at):
         raise HTTPException(422, "Select a start and end date in chronological order")
-    if indicator not in (None, "Binocular"):
+    if indicator not in (None, "Binocular", "GG Shot"):
         raise HTTPException(422, "Unknown strategy")
     try:
         candles, now = await s.history(symbol, interval, start=start_at, end=end_at)
@@ -731,9 +857,9 @@ async def backtest(symbol: str, interval: str, out_of_sample: bool = True,
         if not evaluation:
             raise HTTPException(422, "No completed candles in the selected range")
         start = evaluation[int(len(evaluation) * .7)].start if out_of_sample else evaluation[0].start
-        config = s.config
+        config = replace(s.config, indicator=indicator) if indicator else s.config
         assumptions = dict(daily=daily, funding=funding, equity=equity, fee_bps=fee_bps,
-                           slippage_bps=slippage_bps)
+                           slippage_bps=slippage_bps + spread_bps / 2)
         result, folds = await asyncio.to_thread(
             lambda: (compare(candles, config, start=start, **assumptions),
                      walk_forward(candles, config, evaluation_start=evaluation[0].start, **assumptions)))
@@ -755,7 +881,7 @@ async def risk(settings: Risk):
     s = scanner()
     if settings.leverage > settings.max_leverage:
         raise HTTPException(422, "Selected leverage exceeds the leverage limit")
-    s.save("risk", json.dumps(asdict(settings)))
+    s.save("gg_risk" if s.portfolio_id == GG_SHOT else "risk", json.dumps(asdict(settings)))
     s.paper.risk = settings
     return await state()
 

@@ -1,15 +1,18 @@
 import {useEffect, useState, type ReactNode} from 'react'
 
 export const modules = [
-  {name:'Trading Desk', icon:'▦', pages:['Workspace']},
-  {name:'Market Scanner', icon:'⌕', pages:['Watchlist']},
-  {name:'Liquidity Lab', icon:'≋', pages:['Liquidity map']},
-  {name:'Portfolio', icon:'▤', pages:['Portfolio overview','Positions','Open orders','Order history','Trade history','Risk calculator']},
-  {name:'Strategy Lab', icon:'⌁', pages:['Strategy','Replay']},
-  {name:'Settings', icon:'⚙', pages:['Connection','Execution limits','Preferences','Telegram','System log']},
+  {name:'Overview', icon:'◈', pages:['Overview']},
+  {name:'Markets and Charts', icon:'▦', pages:['Workspace','Watchlist']},
+  {name:'Strategies', icon:'⌁', pages:['Strategy']},
+  {name:'Paper Portfolios', icon:'▤', pages:['Portfolio overview','Risk calculator']},
+  {name:'Positions and Orders', icon:'≡', pages:['Positions','Open orders','Order history','Trade history']},
+  {name:'Backtesting and Analytics', icon:'↗', pages:['Replay']},
+  {name:'Liquidity Map', icon:'≋', pages:['Liquidity map']},
+  {name:'Settings and System Health', icon:'⚙', pages:['System health','Connection','Execution limits','Preferences','Telegram','System log']},
 ]
 
-const pageTitles: Record<string,string> = { 'Portfolio overview':'Overview', Strategy:'Configuration', Connection:'Exchange connection' }
+const pageTitles: Record<string,string> = { 'Portfolio overview':'Accounts', Strategy:'Configuration',
+  Connection:'Exchange connection', Workspace:'Trading Desk', Replay:'Replay' }
 
 export function usePreference<T,>(key:string, fallback:T) {
   const [value,setValue] = useState<T>(()=>{

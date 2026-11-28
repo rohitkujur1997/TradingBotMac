@@ -1,6 +1,6 @@
 # Binocular Trading Terminal
 
-Local macOS scanner and paper-trading workspace for BingX USDT-M perpetuals. New installations start paused in Paper mode. Select **Start scanner** to connect to public market data, or **Switch to scanner** to use analysis mode. Existing installations keep their saved mode. The account starts with a simulated 1,000 USDT.
+Local macOS scanner and paper-trading workspace for BingX USDT-M perpetuals. New installations start paused in Paper mode. Open **Markets and Charts → Trading Desk** and select **Start scanner** to connect to public market data, or **Switch to scanner** to use analysis mode. Existing installations keep their saved mode. Each paper account starts with a configurable 1,000 virtual USDT. [Architecture audit and upgrade notes](docs/ARCHITECTURE_AUDIT.md)
 
 ## Run on macOS
 
@@ -107,6 +107,10 @@ Open **Settings → Telegram**. Create a bot with [BotFather](https://t.me/BotFa
 
 Telegram and its read-only commands start disabled. If you enable commands, the bot answers `/status`, `/positions`, `/today`, `/performance`, and `/help` only in the exact saved chat. Use a private chat for account information. A bot already used by a webhook or another polling client may reject command polling. Command replies show paper account data.
 
-The daily summary covers the previous Asia/Kolkata calendar day. The default delivery time is 08:00. Quiet hours suppress noncritical alerts, and equal start and end times turn quiet hours off. Tests, read-only command replies, emergency stops, connection losses, stop-loss exits, and risk alerts can pass through quiet hours.
+The scheduled Binocular summary covers the previous Asia/Kolkata calendar day. Gold sends its own session summary when the session completes. The default delivery time is 08:00. Quiet hours suppress noncritical alerts, and equal start and end times turn quiet hours off. Tests, read-only command replies, emergency stops, connection losses, stop-loss exits, and risk alerts can pass through quiet hours.
 
 The notification worker runs with the backend, including when it is managed by the LaunchAgent. Migration `0003` adds the notification queue and checkpoints. The queue deduplicates locally, honors Telegram rate limits, and backlogs are limited on restart. Telegram can accept a message just before a connection timeout. A retry after that ambiguous result can produce a duplicate in the chat. Paper execution and market-data processing continue independently. [Telegram Bot API](https://core.telegram.org/bots/api)
+
+## Strategy selection
+
+**Binocular** and **GG Shot** use the configurable scanner and have separate prospective paper ledgers. **Gold Asian Session** runs independently and can hold a virtual Gold position alongside Binocular. Previous scanner history remains in the existing ledger.

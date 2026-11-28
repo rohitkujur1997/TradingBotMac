@@ -1,4 +1,5 @@
 import asyncio
+from collections import OrderedDict
 import gzip
 import json
 import logging
@@ -36,12 +37,23 @@ class PublicBingX:
         self.client = client
         self.locks = {}
         self.next_request = {}
+        self.cache = OrderedDict()
+        self.requests = self.cache_hits = 0
 
-    async def get(self, path, **params):
+    async def get(self, path, *, normalize_candles=False, **params):
+        ttl = (1 if path.endswith("/server/time") else 300 if path.endswith("/contracts")
+               else 2 if path.endswith("/klines") else 0)
+        key = path, normalize_candles, tuple(sorted(params.items()))
         lock = self.locks.setdefault(path, asyncio.Lock())
         async with lock:
+            cached = self.cache.get(key) if ttl else None
+            if cached and cached[0] > monotonic():
+                self.cache.move_to_end(key)
+                self.cache_hits += 1
+                return cached[1]
             await asyncio.sleep(max(0, self.next_request.get(path, 0) - monotonic()))
             self.next_request[path] = monotonic() + 1.05
+            self.requests += 1
             response = await self.client.get(REST + path, params=params)
             if response.status_code == 429:
                 self.next_request[path] = monotonic() + 3
@@ -52,7 +64,18 @@ class PublicBingX:
                 raise BingXRateLimited("BingX error 100410")
             if str(payload["code"]) != "0":
                 raise ValueError(f"BingX error {payload['code']}")
-            return payload["data"]
+            data = payload["data"]
+            if normalize_candles:
+                width = NATIVE[params["interval"]]
+                data = tuple(Candle(int(row["time"]), width,
+                                    *(float(row[field]) for field in ("open", "high", "low", "close", "volume")))
+                             for row in data)
+            if ttl:
+                self.cache[key] = (monotonic() + ttl, data)
+                self.cache.move_to_end(key)
+                if len(self.cache) > 32:
+                    self.cache.popitem(last=False)
+            return data
 
     async def contracts(self):
         return await self.get("/openApi/swap/v2/quote/contracts")
@@ -65,7 +88,7 @@ class PublicBingX:
         for attempt in range(3):
             try:
                 rows = await self.get(f"/openApi/swap/{version}/quote/klines", symbol=symbol,
-                                      interval=interval, limit=limit, **bounds)
+                                      interval=interval, limit=limit, normalize_candles=True, **bounds)
                 break
             except BingXRateLimited:
                 if attempt == 2:
@@ -73,9 +96,7 @@ class PublicBingX:
             except httpx.HTTPStatusError as error:
                 if attempt == 2 or error.response.status_code != 429:
                     raise
-        return [Candle(int(row["time"]), NATIVE[interval],
-                       *(float(row[key]) for key in ("open", "high", "low", "close", "volume")))
-                for row in rows]
+        return list(rows)
 
 
     async def funding(self, symbol, start, end):
@@ -222,6 +243,8 @@ class MarketSocket:
 
 
 def market_candle(packet):
+    if "_normalized_candle" in packet:
+        return packet["_normalized_candle"]
     symbol, interval = packet["dataType"].split("@kline_", 1)
     payload = packet["data"]
     data = payload[-1] if isinstance(payload, list) else payload
@@ -229,4 +252,6 @@ def market_candle(packet):
     start = int(row["t"] if "t" in row else row["T"])
     candle = Candle(start, NATIVE[interval],
                     *(float(row[key]) for key in ("o", "h", "l", "c", "v")))
-    return symbol, interval, candle
+    result = symbol, interval, candle
+    packet["_normalized_candle"] = result
+    return result

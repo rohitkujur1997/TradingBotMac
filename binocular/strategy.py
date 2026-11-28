@@ -46,11 +46,27 @@ class Config:
     move_days: float = 1
     indian_session: bool = False
     indicator: str = "Binocular"
+    gg_sensitivity: int = 100
+    gg_offset: float = 1.5
+    gg_level_mode: str = "ATR"
+    gg_exit_target: int = 4
+
+    @property
+    def effective_exit_target(self):
+        return self.gg_exit_target if self.indicator == "GG Shot" else self.exit_target
+
+    @property
+    def effective_follow_through(self):
+        return self.indicator == "Binocular" and self.follow_through
 
     def __post_init__(self):
         if (not all(map(isfinite, (*self.targets, self.tick, self.atr_multiple, self.move_days,
                                   self.rsi_long, self.rsi_short, self.adx_min)))
-                or self.indicator != "Binocular"
+                or self.indicator not in ("Binocular", "GG Shot")
+                or not 2 <= self.gg_sensitivity <= 400
+                or not isfinite(self.gg_offset) or self.gg_offset < .01
+                or self.gg_level_mode not in ("ATR", "Percentage")
+                or self.gg_exit_target not in (1, 2, 3, 4)
                 or self.setup not in ("Breakout", "EMA reclaim")
                 or self.direction not in ("Both", "Long only", "Short only")
                 or self.exit_target not in (1, 2, 3)
@@ -118,6 +134,10 @@ class Strategy:
         self.index = -1
         self.last_signal = -config.cooldown
         self.indicators = {}
+        self.gg = None
+        if config.indicator == "GG Shot":
+            from .gg_shot import GGShot
+            self.gg = GGShot(config)
 
     def tick_round(self, value):
         tick = Decimal(str(self.config.tick))
@@ -199,6 +219,8 @@ class Strategy:
                                expected_move=expected, support=self.support, resistance=self.resistance,
                                trend="Bullish" if bull else "Bearish" if bear else "Mixed")
 
+        if self.gg:
+            return self.gg.update(self, candle)
         if self.active:
             return self.evaluate_exit(candle)
 
@@ -240,7 +262,7 @@ class Strategy:
         signal = self.active
         if candle.start <= signal.time:
             return None
-        target = signal.targets[self.config.exit_target - 1]
+        target = signal.targets[self.config.effective_exit_target - 1]
         is_long = signal.side == 1
         stop_touched = candle.low <= signal.stop if is_long else candle.high >= signal.stop
         target_touched = candle.high >= target if is_long else candle.low <= target
@@ -248,7 +270,7 @@ class Strategy:
             state, price = "STOP LOSS", signal.stop
         elif target_touched:
             state, price = "TARGET HIT", target
-        elif self.config.follow_through and candle.start == signal.time + candle.interval:
+        elif self.config.effective_follow_through and candle.start == signal.time + candle.interval:
             if (candle.close - signal.price) * signal.side > 0:
                 return Event("CONFIRMED", candle.start, signal, candle.close)
             state, price = "EARLY EXIT", candle.close

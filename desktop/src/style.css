@@ -157,3 +157,7 @@ button.primary{background:#6ae3be;color:#10251e;border-color:#6ae3be;font-weight
 .depth-key i,.structure-key i{display:inline-block;width:9px;height:3px;vertical-align:middle;border-radius:1px}
 .depth-key i:first-of-type{background:#41cdd7}.depth-key i:last-of-type{background:#ec7098}
 .structure-key i:first-of-type{background:#bca3ff}.structure-key i:last-of-type{background:#71cec7}
+.portfolio-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,350px),1fr));gap:12px;margin-top:12px}
+.portfolio-grid .panel-title,.portfolio-grid .actions{padding:0;margin:0}
+.portfolio-grid h3{margin:0;font-size:.85rem}
+.portfolio-grid ul,.portfolio-grid p{margin:0}

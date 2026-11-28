@@ -320,7 +320,7 @@ def test_terminal_pages_load_from_local_services(tmp_path, monkeypatch):
         assert linked.json()["positions"][0]["positionAmt"] == "0.1"
 
 
-def test_retired_gg_shot_settings_migrate_without_changing_paper_history(tmp_path, monkeypatch):
+def test_gg_shot_settings_and_legacy_orders_survive_portfolio_migration(tmp_path, monkeypatch):
     import json
     from binocular.persistence import database_session
 
@@ -330,6 +330,10 @@ def test_retired_gg_shot_settings_migrate_without_changing_paper_history(tmp_pat
         db = database.driver_connection
         order = {"id": "previous-short", "state": "SHORT", "fill_price": 100, "targets": [90, 80, 70, 60]}
         with db:
+            db.execute("DROP TABLE gg_paper_position")
+            db.execute("DROP TABLE gg_paper_order")
+            db.execute("DROP INDEX ix_paper_order_day")
+            db.execute("ALTER TABLE notification_outbox DROP COLUMN scope")
             db.execute("UPDATE alembic_version SET version_num='0003'")
             db.execute("INSERT INTO settings VALUES (?,?)",
                        ("strategy", json.dumps({"indicator": "GG Shot", "gg_sensitivity": 50,
@@ -338,12 +342,12 @@ def test_retired_gg_shot_settings_migrate_without_changing_paper_history(tmp_pat
                        (order["id"], 1, 0, json.dumps(order)))
     with TestClient(app, base_url="http://localhost") as client:
         state = client.get("/api/state").json()
-        assert state["strategy"]["indicator"] == "Binocular"
+        assert state["strategy"]["indicator"] == "GG Shot"
         assert state["strategy"]["breakout"] == 12
-        assert "gg_sensitivity" not in state["strategy"]
-        assert state["account"]["orders"] == [order]
-        assert client.put("/api/strategy", json={"indicator": "GG Shot"}).status_code == 422
-        assert client.get("/api/backtest/BTC-USDT/1m", params={"indicator": "GG Shot"}).status_code == 422
+        assert state["strategy"]["gg_sensitivity"] == 50
+        portfolios = {row["id"]: row for row in client.get("/api/portfolios").json()["portfolios"]}
+        assert portfolios["binocular"]["account"]["orders"] == [order]
+        assert portfolios["gg_shot"]["account"]["orders"] == []
 
 
 def test_missing_keychain_item_has_actionable_error(tmp_path, monkeypatch):
@@ -447,3 +451,68 @@ def test_gold_daily_scanner_warms_up_after_archived_gaps():
         assert rows == candles[1:]
 
     asyncio.run(check())
+
+
+def test_paper_partial_and_trailing_settle_once(tmp_path):
+    from binocular.persistence import database_session
+
+    with database_session(tmp_path / "partial.sqlite") as database:
+        paper = Paper(database.driver_connection, Risk(partial_fraction=.5, trailing_pct=2))
+        paper.order("BTC-USDT", "1m", BAR, ENTRY, 60_001, RULES)
+        original = paper.position("BTC-USDT")["quantity"]
+        partial = dict(start=60_000, interval=60_000, open=100, low=98, high=111, close=110)
+        paper.settle("BTC-USDT", "1m", partial, 120_000)
+        paper.settle("BTC-USDT", "1m", partial, 120_000)
+        assert paper.position("BTC-USDT")["quantity"] == original / 2
+        trail = dict(start=120_000, interval=60_000, open=110, low=109, high=114, close=113)
+        paper.settle("BTC-USDT", "1m", trail, 180_000)
+        assert paper.position("BTC-USDT")["stop"] > 110
+        paper.settle("BTC-USDT", "1m", dict(start=180_000, interval=60_000, open=105, low=104,
+                     high=115, close=113), 240_000)
+        assert not paper.positions()
+        assert [row["state"] for row in paper.orders()] == ["STOP LOSS", "TRAIL STOP", "PARTIAL EXIT", "LONG"]
+        assert paper.orders()[0]["exit_fill"] < 105
+        assert paper.performance()["closed_trades"] == 1
+
+
+def test_identical_rest_reads_are_shared_before_rate_limit_delay():
+    import asyncio
+    import httpx
+    from binocular.bingx import PublicBingX
+
+    async def scenario():
+        calls = []
+        def response(request):
+            calls.append(request.url.path)
+            return httpx.Response(200, json={"code": 0, "data": {"serverTime": 180_000}})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+            exchange = PublicBingX(client)
+            times = await asyncio.gather(*(exchange.time() for _ in range(20)))
+            assert times == [180_000] * 20
+            assert len(calls) == exchange.requests == 1
+            assert exchange.cache_hits == 19
+
+    asyncio.run(scenario())
+
+
+def test_scanner_run_intent_resumes_on_backend_restart(tmp_path, monkeypatch):
+    import asyncio
+    from binocular.api import Scanner
+
+    monkeypatch.setenv("BINOCULAR_DB", str(tmp_path / "restart.sqlite"))
+    starts = []
+
+    async def run(self):
+        starts.append(self.portfolio_id)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(Scanner, "run", run)
+    with TestClient(app, base_url="http://localhost") as client:
+        assert client.post("/api/portfolios/binocular/start", json={}).is_success
+    with TestClient(app, base_url="http://localhost") as client:
+        portfolios = client.get("/api/portfolios").json()["portfolios"]
+        assert portfolios[0]["running"]
+        assert client.post("/api/portfolios/binocular/pause", json={}).is_success
+    with TestClient(app, base_url="http://localhost") as client:
+        assert not client.get("/api/portfolios").json()["portfolios"][0]["running"]
+    assert starts == ["binocular", "binocular"]
