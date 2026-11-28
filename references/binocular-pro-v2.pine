@@ -1,0 +1,281 @@
+// This source code is subject to the terms of the Mozilla Public License 2.0.
+// Rebuilt from Binocular (original attribution: Jib1979).
+// Changes and new F&O trading logic are provided as an independent modification.
+//@version=6
+indicator("Binocular Pro F&O v2 | Follow-through Exit", shorttitle="Binoc F&O v2", overlay=true, max_labels_count=200, max_lines_count=100, max_boxes_count=50)
+// ─────────────────────────────────────────────────────────────────────────────
+// 01. Market / signal configuration
+// ─────────────────────────────────────────────────────────────────────────────
+const string G_SIGNAL = "01 • Signal engine"
+marketMode   = input.string("Futures / underlying", "Chart type", options=["Futures / underlying", "Option premium"], group=G_SIGNAL, tooltip="Signals always use the chart symbol. For directional option trades, prefer signals on the underlying and manage execution using the actual option premium.")
+setupMode    = input.string("Breakout", "Entry setup", options=["Breakout", "EMA reclaim"], group=G_SIGNAL)
+tradeSide    = input.string("Both", "Trade direction", options=["Both", "Long only", "Short only"], group=G_SIGNAL)
+useSession   = input.bool(true, "Restrict new signals to session", group=G_SIGNAL)
+sessionInput = input.session("0915-1530", "Trading session (exchange timezone)", group=G_SIGNAL)
+allowVolume  = input.bool(false, "Require volume above average", group=G_SIGNAL, tooltip="Disabled by default: index charts and certain instruments have missing/unreliable volume.")
+volumeLen    = input.int(20, "Volume average length", minval=2, group=G_SIGNAL)
+minBarsGap   = input.int(8, "Minimum bars between signals", minval=0, group=G_SIGNAL)
+const string G_TREND = "02 • Trend and momentum filters"
+fastLen   = input.int(21, "Fast EMA", minval=1, group=G_TREND)
+slowLen   = input.int(55, "Slow EMA", minval=2, group=G_TREND)
+majorLen  = input.int(200, "Major trend EMA", minval=10, group=G_TREND)
+rsiLen    = input.int(14, "RSI length", minval=2, group=G_TREND)
+rsiLong   = input.float(55.0, "Minimum RSI for long", minval=1, maxval=99, group=G_TREND)
+rsiShort  = input.float(45.0, "Maximum RSI for short", minval=1, maxval=99, group=G_TREND)
+adxLen    = input.int(14, "DMI / ADX length", minval=2, group=G_TREND)
+adxMin    = input.float(18.0, "Minimum ADX", minval=0, group=G_TREND)
+useVWAP   = input.bool(true, "Require price on correct side of VWAP", group=G_TREND)
+useMajor  = input.bool(true, "Require major EMA alignment", group=G_TREND)
+breakLen  = input.int(10, "Breakout lookback (prior bars)", minval=2, group=G_TREND)
+const string G_RISK = "03 • Risk and trade simulation"
+useNextExit = input.bool(true, "Exit on failed next candle", group=G_RISK)
+atrLen       = input.int(14, "ATR length", minval=2, group=G_RISK)
+stopATR      = input.float(1.5, "Stop distance = ATR ×", minval=0.1, step=0.1, group=G_RISK)
+targetR1     = input.float(1.0, "Target 1 (R)", minval=0.1, step=0.1, group=G_RISK)
+targetR2     = input.float(2.0, "Target 2 (R)", minval=0.1, step=0.1, group=G_RISK)
+targetR3     = input.float(3.0, "Target 3 (R)", minval=0.1, step=0.1, group=G_RISK)
+exitAtTarget = input.string("T2", "Simulated full exit target", options=["T1", "T2", "T3"], group=G_RISK, tooltip="Dashboard tracks one hypothetical full-position exit, not scale-outs.")
+riskCash     = input.float(1000.0, "Maximum cash risk / trade", minval=0.01, group=G_RISK)
+lotSize      = input.int(1, "Contract lot size (manual)", minval=1, group=G_RISK, tooltip="Supply the current exchange lot size. No live contract specifications are fetched.")
+pointValue   = input.float(1.0, "Currency value per price point per unit", minval=0.000001, group=G_RISK, tooltip="Usually 1 for a quote priced per share/unit. Confirm contract specifications.")
+const string G_VOL = "04 • Expected move (historical volatility)"
+showEM       = input.bool(true, "Show prior close ± daily expected move", group=G_VOL)
+hvLen        = input.int(21, "Daily HV lookback", minval=5, group=G_VOL)
+annualDays   = input.int(252, "Annualization periods", minval=1, group=G_VOL)
+moveDays     = input.float(1.0, "Expected move horizon (trading days)", minval=0.1, step=0.5, group=G_VOL)
+showDouble   = input.bool(false, "Show ±2 standard deviations", group=G_VOL)
+const string G_VIEW = "05 • Visuals"
+showEMA      = input.bool(true, "Show trend EMAs", group=G_VIEW)
+showVWAP     = input.bool(true, "Show session VWAP", group=G_VIEW)
+showLevels   = input.bool(true, "Show active entry / stop / targets", group=G_VIEW)
+showDashboard= input.bool(true, "Show dashboard", group=G_VIEW)
+showZones    = input.bool(false, "Show confirmed pivot support / resistance", group=G_VIEW)
+pivotBars    = input.int(10, "Pivot confirmation bars", minval=2, group=G_VIEW)
+// ─────────────────────────────────────────────────────────────────────────────
+// 02. Indicators. No future-looking HTF requests.
+// ─────────────────────────────────────────────────────────────────────────────
+emaFast = ta.ema(close, fastLen)
+emaSlow = ta.ema(close, slowLen)
+emaMajor = ta.ema(close, majorLen)
+vwapValue = ta.vwap(hlc3)
+rsiValue = ta.rsi(close, rsiLen)
+[diPlus, diMinus, adxValue] = ta.dmi(adxLen, adxLen)
+atrValue = ta.atr(atrLen)
+volAverage = ta.sma(volume, volumeLen)
+volumeOK = not allowVolume or (not na(volume) and volume > volAverage)
+sessionOK = not useSession or not na(time(timeframe.period, sessionInput))
+vwapAvailable = not na(vwapValue)
+longVWAP = not useVWAP or (vwapAvailable and close > vwapValue)
+shortVWAP = not useVWAP or (vwapAvailable and close < vwapValue)
+// Correctly confirmed previous DAILY values are available from the beginning
+// of each current daily bar. On a daily or higher chart this is still historic.
+[priorDailyClose, hvDaily] = request.security(syminfo.tickerid, "D", [close[1], ta.stdev(math.log(close / close[1]), hvLen)[1] * math.sqrt(annualDays)], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on)
+expectedMove = priorDailyClose * hvDaily * math.sqrt(moveDays / annualDays)
+bullTrend = emaFast > emaSlow and close > emaFast and (not useMajor or close > emaMajor)
+bearTrend = emaFast < emaSlow and close < emaFast and (not useMajor or close < emaMajor)
+bullStrength = rsiValue >= rsiLong and adxValue >= adxMin and diPlus > diMinus
+bearStrength = rsiValue <= rsiShort and adxValue >= adxMin and diMinus > diPlus
+priorHigh = ta.highest(high, breakLen)[1]
+priorLow = ta.lowest(low, breakLen)[1]
+bullReclaim = ta.crossover(close, emaFast)
+bearReclaim = ta.crossunder(close, emaFast)
+bullTrigger = setupMode == "Breakout" ? (close > priorHigh and close[1] <= priorHigh[1]) : bullReclaim
+bearTrigger = setupMode == "Breakout" ? (close < priorLow and close[1] >= priorLow[1]) : bearReclaim
+// ─────────────────────────────────────────────────────────────────────────────
+// 03. Closed-bar-only event engine
+// Entry is modeled at the confirmed signal candle CLOSE.
+// Exits are evaluated starting with the NEXT bar.
+// If stop and target are touched in the same bar, STOP wins (conservative).
+// This is an indicator-level approximation, NOT a TradingView strategy tester.
+// ─────────────────────────────────────────────────────────────────────────────
+var int side = 0
+var float entryPrice = na
+var float stopPrice = na
+var float target1 = na
+var float target2 = na
+var float target3 = na
+var int entryBar = na
+var int lastSignalBar = na
+var int wins = 0
+var int losses = 0
+var int earlyExits = 0
+var int breakevens = 0
+var float totalR = 0.0
+var string lastEvent = "No completed trades"
+bool enteredLong = false
+bool enteredShort = false
+bool stoppedLong = false
+bool stoppedShort = false
+bool targetLong = false
+bool targetShort = false
+bool earlyLong = false
+bool earlyShort = false
+bool confirmedLong = false
+bool confirmedShort = false
+if barstate.isconfirmed
+    // Evaluate exits on bars AFTER entry.
+    if side != 0 and bar_index > entryBar
+        float fullTarget = exitAtTarget == "T1" ? target1 : exitAtTarget == "T2" ? target2 : target3
+        bool stopTouched = side == 1 ? low <= stopPrice : high >= stopPrice
+        bool targetTouched = side == 1 ? high >= fullTarget : low <= fullTarget
+        if stopTouched or targetTouched
+            bool wasLong = side == 1
+            if stopTouched
+                losses += 1
+                totalR -= 1.0
+                lastEvent := wasLong ? "Long SL hit" : "Short SL hit"
+                stoppedLong := wasLong
+                stoppedShort := not wasLong
+            else
+                wins += 1
+                float earnedR = exitAtTarget == "T1" ? targetR1 : exitAtTarget == "T2" ? targetR2 : targetR3
+                totalR += earnedR
+                lastEvent := wasLong ? "Long target hit" : "Short target hit"
+                targetLong := wasLong
+                targetShort := not wasLong
+            side := 0
+        else if useNextExit and bar_index == entryBar + 1
+            bool passed = side == 1 ? close > entryPrice : close < entryPrice
+            if passed
+                confirmedLong := side == 1
+                confirmedShort := side == -1
+                lastEvent := side == 1 ? "Long follow-through confirmed" : "Short follow-through confirmed"
+            else
+                float initialRisk = math.abs(entryPrice - stopPrice)
+                float realizedR = (close - entryPrice) * side / initialRisk
+                totalR += realizedR
+                earlyExits += 1
+                if realizedR < 0
+                    losses += 1
+                else if realizedR > 0
+                    wins += 1
+                else
+                    breakevens += 1
+                earlyLong := side == 1
+                earlyShort := side == -1
+                lastEvent := (earlyLong ? "Long early exit: " : "Short early exit: ") + str.tostring(realizedR, "#.##") + " R"
+                side := 0
+    bool cooledDown = na(lastSignalBar) or bar_index - lastSignalBar >= minBarsGap
+    bool ready = side == 0 and cooledDown and sessionOK and volumeOK and not na(atrValue) and atrValue * stopATR >= syminfo.mintick
+    bool longAllowed = tradeSide != "Short only"
+    bool shortAllowed = tradeSide != "Long only"
+    bool longSignal = ready and longAllowed and bullTrend and bullStrength and longVWAP and bullTrigger
+    bool shortSignal = ready and shortAllowed and bearTrend and bearStrength and shortVWAP and bearTrigger
+    // Avoid opening a fresh position on the same bar as an exit.
+    if not (stoppedLong or stoppedShort or targetLong or targetShort or earlyLong or earlyShort)
+        if longSignal
+            side := 1
+            entryPrice := close
+            stopPrice := math.round_to_mintick(close - atrValue * stopATR)
+            float riskDistance = entryPrice - stopPrice
+            target1 := math.round_to_mintick(entryPrice + riskDistance * targetR1)
+            target2 := math.round_to_mintick(entryPrice + riskDistance * targetR2)
+            target3 := math.round_to_mintick(entryPrice + riskDistance * targetR3)
+            entryBar := bar_index
+            lastSignalBar := bar_index
+            lastEvent := "LONG entry"
+            enteredLong := true
+        else if shortSignal
+            side := -1
+            entryPrice := close
+            stopPrice := math.round_to_mintick(close + atrValue * stopATR)
+            float riskDistance = stopPrice - entryPrice
+            target1 := math.round_to_mintick(entryPrice - riskDistance * targetR1)
+            target2 := math.round_to_mintick(entryPrice - riskDistance * targetR2)
+            target3 := math.round_to_mintick(entryPrice - riskDistance * targetR3)
+            entryBar := bar_index
+            lastSignalBar := bar_index
+            lastEvent := "SHORT entry"
+            enteredShort := true
+// ─────────────────────────────────────────────────────────────────────────────
+// 04. Plots (global scope; no historical signals generated from future bars)
+// ─────────────────────────────────────────────────────────────────────────────
+plot(showEMA ? emaFast : na, "EMA fast", color=color.new(color.aqua, 0), linewidth=2)
+plot(showEMA ? emaSlow : na, "EMA slow", color=color.new(color.orange, 0), linewidth=2)
+plot(showEMA ? emaMajor : na, "EMA major", color=color.new(color.blue, 0), linewidth=2)
+plot(showVWAP ? vwapValue : na, "Session VWAP", color=color.new(color.fuchsia, 0), linewidth=2)
+plot(showEM ? priorDailyClose : na, "Previous daily close", color=color.new(color.gray, 50), style=plot.style_stepline)
+plot(showEM ? priorDailyClose + expectedMove : na, "+1σ historical expected move", color=color.new(color.green, 35), style=plot.style_stepline)
+plot(showEM ? priorDailyClose - expectedMove : na, "-1σ historical expected move", color=color.new(color.red, 35), style=plot.style_stepline)
+plot(showEM and showDouble ? priorDailyClose + expectedMove * 2 : na, "+2σ historical expected move", color=color.new(color.green, 70), style=plot.style_stepline)
+plot(showEM and showDouble ? priorDailyClose - expectedMove * 2 : na, "-2σ historical expected move", color=color.new(color.red, 70), style=plot.style_stepline)
+plot(showLevels and side != 0 ? entryPrice : na, "Active entry", color=color.white, linewidth=2, style=plot.style_linebr)
+plot(showLevels and side != 0 ? stopPrice : na, "Active SL", color=color.red, linewidth=2, style=plot.style_linebr)
+plot(showLevels and side != 0 ? target1 : na, "Active T1", color=color.new(color.lime, 55), style=plot.style_linebr)
+plot(showLevels and side != 0 ? target2 : na, "Active T2", color=color.new(color.lime, 25), style=plot.style_linebr)
+plot(showLevels and side != 0 ? target3 : na, "Active T3", color=color.lime, style=plot.style_linebr)
+plotshape(earlyLong, title="Early exit LONG", location=location.abovebar, style=shape.labeldown, text="EXIT LONG", size=size.small, color=color.orange, textcolor=color.black)
+plotshape(earlyShort, title="Early exit SHORT", location=location.belowbar, style=shape.labelup, text="EXIT SHORT", size=size.small, color=color.orange, textcolor=color.black)
+plotshape(confirmedLong, title="LONG follow-through", location=location.belowbar, style=shape.circle, size=size.tiny, color=color.lime)
+plotshape(confirmedShort, title="SHORT follow-through", location=location.abovebar, style=shape.circle, size=size.tiny, color=color.lime)
+plotshape(enteredLong, title="Confirmed LONG", location=location.belowbar, style=shape.labelup, text="LONG", size=size.tiny, color=color.green, textcolor=color.white)
+plotshape(enteredShort, title="Confirmed SHORT", location=location.abovebar, style=shape.labeldown, text="SHORT", size=size.tiny, color=color.red, textcolor=color.white)
+plotshape(stoppedLong or stoppedShort, title="Stop hit", location=location.abovebar, style=shape.xcross, size=size.tiny, color=color.red)
+plotshape(targetLong or targetShort, title="Target hit", location=location.belowbar, style=shape.diamond, size=size.tiny, color=color.lime)
+// Confirmed pivots appear only on the confirmation bar, not backdated.
+confirmedResistance = ta.pivothigh(high, pivotBars, pivotBars)
+confirmedSupport = ta.pivotlow(low, pivotBars, pivotBars)
+var float resistance = na
+var float support = na
+if barstate.isconfirmed
+    if not na(confirmedResistance)
+        resistance := confirmedResistance
+    if not na(confirmedSupport)
+        support := confirmedSupport
+plot(showZones ? resistance : na, "Confirmed resistance", color=color.new(color.red, 60), style=plot.style_stepline)
+plot(showZones ? support : na, "Confirmed support", color=color.new(color.green, 60), style=plot.style_stepline)
+// ─────────────────────────────────────────────────────────────────────────────
+// 05. Dashboard and risk estimation
+// Does not include spread, commissions, slippage, funding or option Greeks.
+// ─────────────────────────────────────────────────────────────────────────────
+float riskPoints = side != 0 ? math.abs(entryPrice - stopPrice) : na
+float riskPerLot = riskPoints * lotSize * pointValue
+float lots = not na(riskPerLot) and riskPerLot > 0 ? math.floor(riskCash / riskPerLot) : na
+float estimatedRisk = not na(lots) ? lots * riskPerLot : na
+int closedTrades = wins + losses + breakevens
+float winRate = closedTrades > 0 ? wins * 100.0 / closedTrades : na
+string marketText = marketMode == "Option premium" ? "OPTION PREMIUM" : "FUTURES / SPOT"
+string trendText = bullTrend ? "BULLISH" : bearTrend ? "BEARISH" : "MIXED"
+color trendColor = bullTrend ? color.lime : bearTrend ? color.red : color.orange
+var table panel = table.new(position.top_right, 2, 13, border_width=1, frame_color=color.new(color.gray, 70), frame_width=1)
+if barstate.islast and showDashboard
+    color bg = color.new(color.black, 17)
+    color fg = color.white
+    table.cell(panel, 0, 0, "BINOCULAR F&O PRO", bgcolor=color.new(color.blue, 40), text_color=fg)
+    table.cell(panel, 1, 0, marketText, bgcolor=color.new(color.blue, 40), text_color=fg)
+    table.cell(panel, 0, 1, "Trend", bgcolor=bg, text_color=fg)
+    table.cell(panel, 1, 1, trendText, bgcolor=bg, text_color=trendColor)
+    table.cell(panel, 0, 2, "RSI / ADX", bgcolor=bg, text_color=fg)
+    table.cell(panel, 1, 2, str.tostring(rsiValue, "#.0") + " / " + str.tostring(adxValue, "#.0"), bgcolor=bg, text_color=fg)
+    table.cell(panel, 0, 3, "Position", bgcolor=bg, text_color=fg)
+    table.cell(panel, 1, 3, side == 0 ? "FLAT" : (side == 1 ? "LONG" : "SHORT") + (useNextExit and bar_index == entryBar ? " / PENDING" : ""), bgcolor=bg, text_color=side == 1 ? color.lime : side == -1 ? color.red : fg)
+    table.cell(panel, 0, 4, "Entry / Stop", bgcolor=bg, text_color=fg)
+    table.cell(panel, 1, 4, side == 0 ? "—" : str.tostring(entryPrice, format.mintick) + " / " + str.tostring(stopPrice, format.mintick), bgcolor=bg, text_color=fg)
+    table.cell(panel, 0, 5, "T1 / T2 / T3", bgcolor=bg, text_color=fg)
+    table.cell(panel, 1, 5, side == 0 ? "—" : str.tostring(target1, format.mintick) + " / " + str.tostring(target2, format.mintick) + " / " + str.tostring(target3, format.mintick), bgcolor=bg, text_color=fg)
+    table.cell(panel, 0, 6, "Risk per lot", bgcolor=bg, text_color=fg)
+    table.cell(panel, 1, 6, na(riskPerLot) ? "—" : str.tostring(riskPerLot, "#.##"), bgcolor=bg, text_color=fg)
+    table.cell(panel, 0, 7, "Lots / total risk", bgcolor=bg, text_color=fg)
+    table.cell(panel, 1, 7, na(lots) ? "—" : str.tostring(lots, "#") + " / " + str.tostring(estimatedRisk, "#.##"), bgcolor=bg, text_color=fg)
+    table.cell(panel, 0, 8, "HV expected move", bgcolor=bg, text_color=fg)
+    table.cell(panel, 1, 8, na(expectedMove) ? "—" : "±" + str.tostring(expectedMove, format.mintick), bgcolor=bg, text_color=fg)
+    table.cell(panel, 0, 9, "Closed / win rate", bgcolor=bg, text_color=fg)
+    table.cell(panel, 1, 9, str.tostring(closedTrades) + " / " + (na(winRate) ? "—" : str.tostring(winRate, "#.0") + "%"), bgcolor=bg, text_color=fg)
+    table.cell(panel, 0, 10, "Simulated net R", bgcolor=bg, text_color=fg)
+    table.cell(panel, 1, 10, str.tostring(totalR, "#.##") + " R", bgcolor=bg, text_color=totalR >= 0 ? color.lime : color.red)
+    table.cell(panel, 0, 11, "Last event", bgcolor=bg, text_color=fg)
+    table.cell(panel, 1, 11, lastEvent, bgcolor=bg, text_color=fg)
+    table.cell(panel, 0, 12, "Early exits / BE", bgcolor=bg, text_color=fg)
+    table.cell(panel, 1, 12, str.tostring(earlyExits) + " / " + str.tostring(breakevens), bgcolor=bg, text_color=fg)
+else if barstate.islast and not showDashboard
+    table.clear(panel, 0, 0, 1, 12)
+// ─────────────────────────────────────────────────────────────────────────────
+// 06. Alert conditions: trigger once on a CLOSED bar.
+// ─────────────────────────────────────────────────────────────────────────────
+alertcondition(enteredLong, "Binocular LONG", "Confirmed LONG on {{ticker}} ({{interval}}) close={{close}}")
+alertcondition(enteredShort, "Binocular SHORT", "Confirmed SHORT on {{ticker}} ({{interval}}) close={{close}}")
+alertcondition(stoppedLong or stoppedShort, "Binocular STOP", "Simulated stop touched on {{ticker}} ({{interval}})")
+alertcondition(targetLong or targetShort, "Binocular TARGET", "Simulated target touched on {{ticker}} ({{interval}})")
+alertcondition(earlyLong, "Binocular EXIT LONG", "Close LONG: failed next candle on {{ticker}} ({{interval}}) close={{close}}")
+alertcondition(earlyShort, "Binocular EXIT SHORT", "Close SHORT: failed next candle on {{ticker}} ({{interval}}) close={{close}}")
+alertcondition(earlyLong or earlyShort, "Binocular EARLY EXIT", "Failed next candle on {{ticker}} ({{interval}}) close={{close}}")

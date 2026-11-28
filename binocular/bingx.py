@@ -1,0 +1,205 @@
+import asyncio
+import gzip
+import json
+import logging
+from time import monotonic
+from uuid import uuid4
+
+import httpx
+from websockets.asyncio.client import connect
+from websockets.exceptions import WebSocketException
+
+from .domain import Candle
+
+REST = "https://open-api.bingx.com"
+WS = "wss://open-api-swap.bingx.com/swap-market"
+NATIVE = {name: minutes * 60_000 for name, minutes in
+          {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60,
+           "2h": 120, "4h": 240, "6h": 360, "8h": 480, "12h": 720, "1d": 1440}.items()}
+INTERVALS = {**NATIVE, "10m": 600_000, "45m": 2_700_000}
+log = logging.getLogger(__name__)
+
+
+def native_interval(interval):
+    duration = INTERVALS[interval]
+    return max((name for name, width in NATIVE.items() if duration % width == 0),
+               key=NATIVE.get)
+
+
+class PublicBingX:
+    def __init__(self, client):
+        self.client = client
+        self.locks = {}
+        self.next_request = {}
+
+    async def get(self, path, **params):
+        lock = self.locks.setdefault(path, asyncio.Lock())
+        async with lock:
+            await asyncio.sleep(max(0, self.next_request.get(path, 0) - monotonic()))
+            self.next_request[path] = monotonic() + 1.05
+            response = await self.client.get(REST + path, params=params)
+            if response.status_code == 429:
+                self.next_request[path] = monotonic() + 3
+            response.raise_for_status()
+            payload = response.json()
+            if str(payload["code"]) == "100410":
+                self.next_request[path] = monotonic() + 3
+            if str(payload["code"]) != "0":
+                raise ValueError(f"BingX error {payload['code']}")
+            return payload["data"]
+
+    async def contracts(self):
+        return await self.get("/openApi/swap/v2/quote/contracts")
+
+    async def time(self):
+        return int((await self.get("/openApi/swap/v2/server/time"))["serverTime"])
+
+    async def candles(self, symbol, interval, limit=480, **bounds):
+        rows = await self.get("/openApi/swap/v3/quote/klines", symbol=symbol,
+                              interval=interval, limit=limit, **bounds)
+        return [Candle(int(row["time"]), NATIVE[interval],
+                       *(float(row[key]) for key in ("open", "high", "low", "close", "volume")))
+                for row in rows]
+
+
+    async def funding(self, symbol, start, end):
+        rows = await self.get("/openApi/swap/v2/quote/fundingRate", symbol=symbol,
+                              startTime=start, endTime=end, limit=1000)
+        by_time = {int(row["fundingTime"]): (float(row["markPrice"]), float(row["fundingRate"]))
+                   for row in rows}
+        return [(stamp, *by_time[stamp]) for stamp in sorted(by_time) if start <= stamp <= end]
+
+
+async def notifications(streams, *, socket_connect=connect, delay=asyncio.sleep,
+                        ssl_context=None, on_disconnect=None):
+    """Candle updates wake REST reconciliation. Ping and server timestamps are exchange-owned."""
+    backoff = 1
+    while True:
+        try:
+            async with socket_connect(WS, open_timeout=10, ssl=ssl_context) as socket:
+                for symbol, interval in streams:
+                    await socket.send(json.dumps(dict(id=str(uuid4()), reqType="sub",
+                                                      dataType=f"{symbol}@kline_{interval}")))
+                yield None
+                while True:
+                    frame = await asyncio.wait_for(socket.recv(), timeout=45)
+                    if isinstance(frame, bytes):
+                        frame = gzip.decompress(frame).decode() if frame.startswith(b"\x1f\x8b") else frame.decode()
+                    backoff = 1
+                    if frame == "Ping":
+                        await socket.send("Pong")
+                        continue
+                    packet = json.loads(frame)
+                    if str(packet.get("code", 0)) != "0":
+                        raise ValueError(f"Subscription error {packet['code']}")
+                    channel = packet.get("dataType", "")
+                    if "@kline_" in channel and packet.get("data"):
+                        yield market_candle(packet)
+        except (OSError, TimeoutError, ValueError, KeyError, TypeError, EOFError,
+                IndexError, WebSocketException) as error:
+            log.warning("BingX WebSocket reconnecting: %s", error)
+            if on_disconnect:
+                on_disconnect(f"BingX WebSocket: {error}")
+        await delay(backoff)
+        backoff = min(backoff * 2, 30)
+
+
+class MarketSocket:
+    """One transport for public candle and liquidity listeners."""
+
+    def __init__(self, ssl_context):
+        self.ssl_context = ssl_context
+        self.clients = {}
+        self.changed = asyncio.Event()
+        self.connected = False
+        self.task = None
+
+    def attach(self, owner, channels, on_packet, on_status):
+        self.clients[owner] = (set(channels), on_packet, on_status)
+        self.changed.set()
+        if self.connected:
+            on_status(True)
+        if self.task is None or self.task.done():
+            self.task = asyncio.create_task(self.run())
+
+    def detach(self, owner):
+        self.clients.pop(owner, None)
+        self.changed.set()
+
+    def status(self, connected):
+        self.connected = connected
+        for _, _, callback in tuple(self.clients.values()):
+            callback(connected)
+
+    async def close(self):
+        if self.task:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+
+    async def run(self):
+        backoff = 1
+        while self.clients:
+            try:
+                async with connect(WS, open_timeout=10, ssl=self.ssl_context) as socket:
+                    subscribed = set()
+                    self.status(True)
+                    while self.clients:
+                        self.changed.clear()
+                        wanted = set().union(*(client[0] for client in self.clients.values()))
+                        for action, channels in (("unsub", subscribed - wanted), ("sub", wanted - subscribed)):
+                            for channel in sorted(channels):
+                                await socket.send(json.dumps(dict(id=str(uuid4()), reqType=action,
+                                                                  dataType=channel)))
+                        subscribed = wanted
+                        reader = asyncio.create_task(socket.recv())
+                        changed = asyncio.create_task(self.changed.wait())
+                        try:
+                            done, _ = await asyncio.wait((reader, changed), timeout=35,
+                                                         return_when=asyncio.FIRST_COMPLETED)
+                            if not done:
+                                raise TimeoutError
+                            if reader not in done:
+                                continue
+                            raw = reader.result()
+                        finally:
+                            for task in (reader, changed):
+                                if not task.done():
+                                    task.cancel()
+                            await asyncio.gather(reader, changed, return_exceptions=True)
+                        if isinstance(raw, bytes):
+                            raw = gzip.decompress(raw).decode() if raw.startswith(b"\x1f\x8b") else raw.decode()
+                        backoff = 1
+                        if raw == "Ping":
+                            await socket.send("Pong")
+                            continue
+                        packet = json.loads(raw)
+                        channel = packet.get("dataType", "")
+                        if str(packet.get("code", 0)) != "0":
+                            raise ValueError(f"BingX subscription declined ({packet['code']})")
+                        if not channel or not packet.get("data"):
+                            continue
+                        for channels, callback, _ in tuple(self.clients.values()):
+                            if channel in channels:
+                                try:
+                                    callback(packet)
+                                except (ValueError, TypeError, KeyError, IndexError):
+                                    log.warning("Ignoring malformed market update on %s", channel)
+            except (OSError, ValueError, TimeoutError, WebSocketException):
+                self.status(False)
+                if self.clients:
+                    await asyncio.sleep(backoff)
+                    backoff = min(30, backoff * 2)
+            finally:
+                if self.connected:
+                    self.status(False)
+
+
+def market_candle(packet):
+    symbol, interval = packet["dataType"].split("@kline_", 1)
+    payload = packet["data"]
+    data = payload[-1] if isinstance(payload, list) else payload
+    row = data.get("K", data)
+    start = int(row["t"] if "t" in row else row["T"])
+    candle = Candle(start, NATIVE[interval],
+                    *(float(row[key]) for key in ("o", "h", "l", "c", "v")))
+    return symbol, interval, candle

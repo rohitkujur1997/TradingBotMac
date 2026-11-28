@@ -1,0 +1,57 @@
+import {useEffect, useState, type ReactNode} from 'react'
+
+export const modules = [
+  {name:'Trading Desk', icon:'▦', pages:['Workspace']},
+  {name:'Market Scanner', icon:'⌕', pages:['Watchlist']},
+  {name:'Liquidity Lab', icon:'≋', pages:['Liquidity map']},
+  {name:'Portfolio', icon:'▤', pages:['Portfolio overview','Positions','Open orders','Order history','Trade history','Risk calculator']},
+  {name:'Strategy Lab', icon:'⌁', pages:['Strategy','Replay']},
+  {name:'Settings', icon:'⚙', pages:['Connection','Execution limits','Preferences','System log']},
+]
+
+const pageTitles: Record<string,string> = { 'Portfolio overview':'Overview', Strategy:'Configuration', Connection:'Exchange connection' }
+
+export function usePreference<T,>(key:string, fallback:T) {
+  const [value,setValue] = useState<T>(()=>{
+    try {const raw=localStorage.getItem(key); return raw===null?fallback:JSON.parse(raw) as T}
+    catch {return fallback}
+  })
+  useEffect(()=>{try {localStorage.setItem(key,JSON.stringify(value))} catch {/* Storage may be disabled. */}},[key,value])
+  return [value,setValue] as const
+}
+
+export function Tabs({items,selected,onChange,label}:{items:string[];selected:string;onChange:(value:string)=>void;label:string}) {
+  return <div className="terminal-tabs" role="group" aria-label={label}>
+    {items.map(item=><button key={item} aria-pressed={item===selected} onClick={()=>onChange(item)}>{pageTitles[item] ?? item}</button>)}
+  </div>
+}
+
+export function Shell({page,navigate,status,children}:{page:string;navigate:(page:string)=>void;status:ReactNode;children:ReactNode}) {
+  const [collapsed,setCollapsed] = usePreference('binocular.sidebar',false)
+  const current = modules.find(item=>item.pages.includes(page)) ?? modules[0]
+  useEffect(()=>{
+    function shortcut(event:KeyboardEvent) {
+      if (!event.altKey || event.metaKey || event.ctrlKey || (event.target instanceof HTMLElement &&
+        (['INPUT','SELECT','TEXTAREA'].includes(event.target.tagName) || event.target.isContentEditable))) return
+      const item = modules[Number(event.code.replace('Digit',''))-1]
+      if (item) {event.preventDefault();navigate(item.pages[0])}
+    }
+    window.addEventListener('keydown',shortcut)
+    return ()=>window.removeEventListener('keydown',shortcut)
+  },[navigate])
+  return <main className={collapsed?'terminal-shell collapsed':'terminal-shell'}>
+    <aside className="terminal-sidebar">
+      <button className="brand terminal-brand" onClick={()=>setCollapsed(!collapsed)} aria-label={collapsed?'Expand sidebar':'Collapse sidebar'} title={collapsed?'Expand sidebar':'Collapse sidebar'}><span>◈</span>{!collapsed && ' BINOCULAR'}</button>
+      <nav aria-label="Main navigation">{modules.map((item,index)=><button key={item.name} title={`${item.name} · Option+${index+1}`}
+        aria-label={item.name} aria-current={current===item?'page':undefined} className={current===item?'selected':''}
+        onClick={()=>navigate(item.pages[0])}><span className="nav-icon" aria-hidden>{item.icon}</span>{!collapsed && item.name}</button>)}</nav>
+    </aside>
+    <section className="terminal-body">
+      <div className="terminal-status">{status}</div>
+      <div className="content terminal-content">
+        <header className="terminal-heading"><h1>{current.name}</h1>{current.pages.length>1 && <Tabs items={current.pages} selected={page} onChange={navigate} label={current.name}/>}</header>
+        {children}
+      </div>
+    </section>
+  </main>
+}
