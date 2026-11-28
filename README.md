@@ -116,3 +116,5 @@ The notification worker runs with the backend, including when it is managed by t
 **Binocular**, **Gold Asian Reversal**, and **Gold New York Breakout** have independent paper accounts. Start or pause each in **Paper Portfolios → Accounts**. Historical GG Shot positions and orders are available in **Positions and History → Legacy archive**. The archived portfolio has no execution controls.
 
 New York defaults to a completed 09:30–10:30 opening-range profile and a 16:00 entry cutoff, all in America/New_York. Breakouts are evaluated on completed 15-minute candles. Both Gold strategies label their OHLCV-based profiles as estimates. [Architecture, migration and verification](docs/ARCHITECTURE_AUDIT.md)
+
+For the current calendar, previous-session profile, staged paper reset, and audit results, see [vNext audit and operations](docs/VNEXT.md).

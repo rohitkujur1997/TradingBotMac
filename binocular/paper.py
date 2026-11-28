@@ -36,6 +36,9 @@ class Risk:
     max_drawdown: float = 1
     partial_fraction: float = 0
     trailing_pct: float = 0
+    break_even_r: float = 0
+    loss_streak_limit: int = 0
+    loss_cooldown_minutes: int = 60
 
     def __post_init__(self):
         amounts = (self.cash_risk, self.max_margin, self.leverage, self.max_leverage,
@@ -43,7 +46,8 @@ class Risk:
         if (any(not isfinite(value) or value <= 0 for value in amounts)
                 or self.leverage < 1 or self.max_leverage < 1
                 or not 0 < self.max_drawdown <= 1 or not 0 <= self.partial_fraction < 1
-                or not 0 <= self.trailing_pct <= 100
+                or not 0 <= self.trailing_pct <= 100 or not 0 <= self.break_even_r <= 20
+                or not 0 <= self.loss_streak_limit <= 20 or not 1 <= self.loss_cooldown_minutes <= 1440
                 or not all(0 <= value <= 100 for value in (self.fee_bps, self.slippage_bps, self.spread_bps))
                 or self.max_trades_per_day < 1 or self.max_positions < 1 or self.max_delay_ms < 1):
             raise ValueError("Risk limits must be finite and positive")
@@ -56,6 +60,7 @@ class Paper:
         self.db = db
         self.risk = risk
         self.portfolio = portfolio
+        self.generation = "legacy"
         self.metrics_cache = None
         self.position_table, self.order_table = {
             BINOCULAR: ("paper_position", "paper_order"),
@@ -87,7 +92,8 @@ class Paper:
         signal = event["signal"]
         stamp = candle["start"] + candle["interval"]
         legacy_identifier = f"{symbol}:{interval}:{event['time']}:{action}"
-        identifier = f"{self.portfolio}:{legacy_identifier}"
+        namespace = self.portfolio if self.generation == "legacy" else f"{self.portfolio}:{self.generation}"
+        identifier = f"{namespace}:{legacy_identifier}"
         direction = signal["side"]
         rules = self.risk
         slippage = adverse_fraction(rules.slippage_bps, rules.spread_bps)
@@ -110,6 +116,8 @@ class Paper:
                     return "Leverage exceeds the paper limit"
                 realized = self.db.execute(f"SELECT COALESCE(SUM(pnl),0) FROM {self.order_table} WHERE day=?",
                                            (stamp // DAY,)).fetchone()[0]
+                if rules.loss_streak_limit and self.loss_cooldown(stamp, rules):
+                    return "Loss cooldown active"
                 if realized <= -rules.daily_loss:
                     return "Daily loss limit reached"
                 trades_today = self.db.execute(
@@ -148,7 +156,8 @@ class Paper:
                                exit_target=config.exit_target if config else 2,
                                follow_through=config.follow_through if config else True,
                                adverse=slippage, fee_rate=fee, partial_fraction=rules.partial_fraction,
-                               trailing_pct=rules.trailing_pct,
+                               trailing_pct=rules.trailing_pct, break_even_r=rules.break_even_r,
+                               initial_stop=signal["stop"],
                                watermark=stamp,
                                active_risk=quantity * per_unit_risk, pnl=0.)
                 self.db.execute(f"INSERT INTO {self.position_table} VALUES (?,?,?)",
@@ -173,6 +182,27 @@ class Paper:
                     self.db.execute(f"DELETE FROM {self.position_table} WHERE symbol=?", (symbol,))
             self.db.execute(f"INSERT INTO {self.order_table} VALUES (?,?,?,?)",
                             (identifier, stamp // DAY, pnl, json.dumps(payload)))
+
+    def loss_cooldown(self, stamp, rules):
+        rows = self.db.execute(f"""SELECT payload FROM {self.order_table}
+            WHERE json_extract(payload,'$.exit_fill') IS NOT NULL
+            AND json_extract(payload,'$.state')!='PARTIAL EXIT'
+            AND COALESCE(json_array_length(payload,'$.targets'),0) != 4
+            ORDER BY rowid DESC LIMIT ?""", (rules.loss_streak_limit,)).fetchall()
+        if len(rows) != rules.loss_streak_limit:
+            return False
+        trades = [json.loads(row[0]) for row in rows]
+        if stamp - trades[0]["time"] >= rules.loss_cooldown_minutes * 60_000:
+            return False
+        for trade in trades:
+            partial = 0
+            if trade.get("entry_id"):
+                partial = self.db.execute(f"""SELECT COALESCE(SUM(pnl),0) FROM {self.order_table}
+                    WHERE json_extract(payload,'$.entry_id')=? AND json_extract(payload,'$.state')='PARTIAL EXIT'""",
+                    (trade["entry_id"],)).fetchone()[0]
+            if trade["pnl"] + partial >= 0:
+                return False
+        return True
 
     def position(self, symbol):
         row = self.db.execute(f"SELECT payload FROM {self.position_table} WHERE symbol=?", (symbol,)).fetchone()
@@ -206,16 +236,23 @@ class Paper:
         else:
             position["watermark"] = candle["start"] + candle["interval"]
             trail = None
+            trigger = position.get("break_even_r",0)
+            initial_risk = abs(position["fill_price"] - position.get("initial_stop", stop))
+            if (trigger and initial_risk > 0
+                    and side * (close - position["fill_price"]) >= trigger * initial_risk
+                    and side * (position["fill_price"] - stop) > 0):
+                position["stop"] = trail = position["fill_price"]
+                position["active_risk"] = 0
             if position.get("partial") and position.get("trailing_pct"):
                 candidate = close * (1 - side * position["trailing_pct"] / 100)
-                if side * (candidate - stop) > 0:
+                if side * (candidate - position["stop"]) > 0:
                     position["stop"] = trail = candidate
                     position["active_risk"] = max(0., side * (position["fill_price"] - trail)) * position["quantity"]
             with self.db:
                 self.save_position(symbol, position)
                 if trail is not None:
                     stamp = position["watermark"]
-                    identifier = f"{self.portfolio}:{symbol}:{interval}:{candle['start']}:TRAIL STOP"
+                    identifier = f"{self.portfolio}:{self.generation}:{symbol}:{interval}:{candle['start']}:TRAIL STOP"
                     event = {**position, "id": identifier, "state": "TRAIL STOP", "time": stamp}
                     self.db.execute(f"INSERT OR IGNORE INTO {self.order_table} VALUES (?,?,?,?)",
                                     (identifier, stamp // DAY, 0., json.dumps(event)))
@@ -301,7 +338,7 @@ class GoldPaper:
         return execution_price(price, side, adverse_fraction(config["slippage_bps"], config["spread_bps"]))
 
     @classmethod
-    def step(cls, state, candle, bounds, config, *, eligible=True, funding=()):
+    def step(cls, state, candle, bounds, config, *, eligible=True, funding=(), reference=None):
         if (candle.interval != config.candle_interval or candle.start % config.candle_interval
                 or candle.end <= state.get("cursor", 0)):
             return []
@@ -313,7 +350,8 @@ class GoldPaper:
         if position and not contiguous:
             raise ValueError("Open Gold position requires missing minute recovery")
         if new_session:
-            state.update(session=day, session_start=session_start, bars=[], ranges=[], levels=None, extreme=None,
+            state.update(session=day, session_start=session_start, bars=[], ranges=[],
+                         levels=reference if config.uses_previous_profile else None, extreme=None,
                          closes=0, breakout_side=0, trades=0, daily=0., gap=False, previous_close=None, morning_side=None)
         elif not contiguous:
             state.update(gap=state["gap"] or (bounds is not None and candle.start > session_start), ranges=[],
@@ -324,7 +362,9 @@ class GoldPaper:
         events = []
 
         def record(kind, **fields):
-            event = dict(id=f"{config.strategy_id}:{day}:{candle.start}:{len(events)}",
+            generation = state.get("generation")
+            namespace = f"{config.strategy_id}:{generation}" if generation and generation != "legacy" else config.strategy_id
+            event = dict(id=f"{namespace}:{day}:{candle.start}:{len(events)}",
                          session=day, time=candle.end, kind=kind, **fields)
             events.append(event)
             state["realized"] += event.get("pnl", 0)
@@ -335,6 +375,9 @@ class GoldPaper:
                     state[cost] = state.get(cost, 0) + event[cost]
             if kind == "Funding":
                 state["funding_pnl"] = state.get("funding_pnl", 0) + event["pnl"]
+
+        if new_session and bounds and config.uses_previous_profile and reference is None:
+            record("Profile unavailable", reason="Previous configured session is missing completed candles")
 
         previous = state["previous_close"]
         true_range = candle.high - candle.low
@@ -373,6 +416,15 @@ class GoldPaper:
                     position["partial"] = True
                 else:
                     state["position"] = None
+                    state["loss_streak"] = state.get("loss_streak", 0) + 1 if position["trade_pnl"] < 0 else 0
+                    if config.loss_streak_limit and state["loss_streak"] >= config.loss_streak_limit:
+                        state["cooldown_until"] = candle.end + config.loss_cooldown_minutes * 60_000
+            if state.get("position") and costs.get("break_even_r", 0):
+                initial_risk = abs(position["fill"] - position.get("initial_stop", stop))
+                if (initial_risk > 0 and side * (candle.close - position["fill"]) >= initial_risk * costs["break_even_r"]
+                        and side * (position["fill"] - position["stop"]) > 0):
+                    position["stop"] = position["fill"]
+                    record("Trail", stop=position["stop"], entry_id=position["entry_id"], reason="Break-even")
             if state.get("position") and position["partial"] and costs["trailing_atr"] > 0 and len(state["ranges"]) == config.atr_period:
                 atr = sum(state["ranges"]) / config.atr_period
                 candidate = candle.close - side * atr * costs["trailing_atr"]
@@ -383,7 +435,7 @@ class GoldPaper:
         if bounds is None:
             return events
         start, profile_start, profile_end, signal_end = bounds
-        if start <= candle.start < profile_end:
+        if not config.uses_previous_profile and start <= candle.start < profile_end:
             state["bars"].append(asdict(candle))
             if config.morning_reversal and candle.end == profile_start:
                 try:
@@ -397,7 +449,7 @@ class GoldPaper:
                 except ValueError as error:
                     record("Profile unavailable", reason=str(error))
                 state["bars"] = []
-        if (position or not profile_end <= candle.start < signal_end
+        if (position or not config.evaluation_start(bounds) <= candle.start < signal_end
                 or state["gap"] or not state["levels"]):
             return events
         signal_state = {**state, **state["levels"]}
@@ -417,8 +469,12 @@ class GoldPaper:
         fee_rate = config.fee_bps / 10_000
         risk = side * (fill - stop_fill) + fee_rate * (fill + stop_fill)
         reward = side * (target_fill - fill) - fee_rate * (fill + target_fill)
-        if not eligible:
+        if getattr(config, "observation_only", False):
+            record("Entry skipped", reason="Observation mode")
+        elif not eligible:
             record("Entry skipped", reason="Historical or stale confirmation")
+        elif candle.end < state.get("cooldown_until", 0):
+            record("Entry skipped", reason="Loss cooldown active")
         elif equity <= (state["start_balance"] + state.get("peak_realized", 0)) * (1 - config.max_drawdown):
             record("Entry skipped", reason="Paper drawdown limit reached")
         elif state["trades"] >= config.max_trades or min(equity, remaining_loss) <= 0:
@@ -432,11 +488,11 @@ class GoldPaper:
                            equity * config.leverage / fill)
             fee = fill * quantity * fee_rate
             record("Entry", fill=fill, price=candle.close, side=side, quantity=quantity,
-                   stop=stop, target=target, fee=fee, pnl=-fee,
+                   stop=stop, target=target, initial_risk=quantity*risk, fee=fee, pnl=-fee,
                    slippage=quantity * candle.close * config.slippage_bps / 10_000,
                    spread=quantity * candle.close * config.spread_bps / 20_000)
             state["position"] = dict(**signal, fill=fill, quantity=quantity, costs=costs,
-                                     partial=False, trade_pnl=-fee, opened_at=candle.end, entry_id=events[-1]["id"])
+                                     partial=False, initial_stop=stop, trade_pnl=-fee, opened_at=candle.end, entry_id=events[-1]["id"])
             state["trades"] += 1
         return events
 

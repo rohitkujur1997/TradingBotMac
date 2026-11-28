@@ -5,7 +5,10 @@ import {Shell, Tabs, usePreference} from './Shell'
 import {EquityCurve, RiskCalculator} from './AnalysisControls'
 import {ChartLiquidity, layerColors, liquidityLabels, nearbyLiquidations, type DepthSnapshot, type LiquidityLayer, type StructureZone} from './ChartLiquidity'
 import {LiquidityMap} from './LiquidityMap'
+import {exportCsv} from './exportCsv'
 import './style.css'
+
+const PaperReset=lazy(()=>import('./PaperReset').then(module=>({default:module.PaperReset})))
 
 const GoldSession=lazy(()=>import('./GoldSession').then(module=>({default:module.GoldSession})))
 const Portfolios=lazy(()=>import('./Portfolios').then(module=>({default:module.Portfolios})))
@@ -22,7 +25,7 @@ type State = {subscriptions?:number; account:Account; mode:string; risk:Record<s
 type Bar = {event?:{state:string; signal:Signal; price:number}|null;
   rsi?:number|null; adx?:number|null; plus_di?:number|null; minus_di?:number|null; atr?:number|null;
   interval?:number; previous_daily_close?:number|null; expected_move?:number|null; support?:number|null; resistance?:number|null; start:number; open:number; high:number; low:number; close:number; ema_fast:number; ema_slow:number; ema_major:number; vwap:number|null}
-type ChartData = {series:Bar[]; active:Signal|null; preview:Bar|null}
+type ChartData = {series:Bar[]; active:Signal|null; preview:Bar|null; rejection?:{reason:string;time:number}}
 type BingXPosition = {symbol:string; positionSide?:string; positionAmt?:string; avgPrice?:string; unrealizedProfit?:string; positionId?:string}
 type BingXSnapshot = {positions:BingXPosition[]; balances:unknown; open_orders:unknown; position_mode:unknown}
 type Metrics = Record<string, number|null>
@@ -149,6 +152,7 @@ function StrategyDetails({data,row,config,cashRisk,onReplay}:{
       {(['Overview','Performance','Indicators'] as const).map(label=><button key={label} aria-pressed={tab===label}
         onClick={()=>setTab(label)}>{label}</button>)}
     </div>
+    {data?.rejection && <p role="status">Last paper rejection · {data.rejection.reason} · {stamp(data.rejection.time)}</p>}
     {latest ? <>
       {tab==='Performance' && <p className="metric-scope">Strategy simulation across {bars.length} loaded closed candles, before fees, funding and slippage.</p>}
       <dl className="levels detail-grid">{fields.map(([key,value])=><div key={String(key)}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>
@@ -510,6 +514,7 @@ function App() {
   const [blotterHeight,setBlotterHeight] = usePreference('binocular.blotter.height',175)
   const [chartWidth,setChartWidth] = usePreference('binocular.chart.width',69)
   const [wideChart,setWideChart] = useState(false)
+  const [advanced,setAdvanced] = usePreference('binocular.ui.advanced',false)
   const [pane,setPane] = useState('Overview')
   const [strategyView,setStrategyView] = usePreference('binocular.strategy.view','binocular')
   const goldSelected = strategyView!=='binocular'
@@ -727,6 +732,7 @@ function App() {
     <span>{row ? `Candle ${stamp(candleClose(row))}` : 'Awaiting candles'}</span>
     <span>Paper equity <strong>{state ? n(state.account.balance+state.account.unrealized) : '—'}</strong></span>
     <span>{state?.account.positions.length ?? 0} paper positions</span>
+    <button aria-pressed={advanced} onClick={()=>setAdvanced(!advanced)}>{advanced?'Advanced mode':'Simple mode'}</button>
     <button className="danger emergency" disabled={!state||saving} onClick={()=>void change('scanner/'+(state?.emergency_stop?'reset':'stop'),'POST')}>{state?.emergency_stop?'Clear emergency stop':'Emergency stop'}</button>
   </>}>
       {error && <div role="alert" className="error">{error}<button onClick={()=>setError('')}>Dismiss</button></div>}
@@ -743,7 +749,7 @@ function App() {
       </div>}
       {(pane==='Gold Asian'||pane==='Gold New York'||(goldSelected && ['Workspace','Strategy','Replay'].includes(pane))) &&
         <Suspense fallback={<p>Loading Gold…</p>}><GoldSession key={pane+strategyView}
-          request={api} variant={nySelected?'ny':'asian'}
+          request={api} variant={nySelected?'ny':'asian'} advanced={advanced}
           view={pane==='Replay'?'Replay':pane==='Strategy'?'Strategy':'Workspace'}/></Suspense>}
       {pane==='Workspace' && !goldSelected && <>
         <div className="actions">
@@ -896,7 +902,8 @@ function App() {
           void change('watchlist','PUT',settings)
         }}>{subscriptions > watch.subscription_limit && !watchlistProblem ? `Raise limit to ${subscriptions} and save` : 'Save watchlist'}</button>
       </section>}
-      {pane==='Strategy' && !goldSelected && config && <section className="panel settings">
+      {pane==='Strategy' && !goldSelected && !advanced && <section className="panel settings"><h2>Binocular</h2><p>Binocular evaluates completed candles and checks follow-through on the next close. Open Markets to see signals and Paper Portfolios to start the worker.</p><button onClick={()=>setAdvanced(true)}>Show strategy parameters</button></section>}
+      {pane==='Strategy' && !goldSelected && advanced && config && <section className="panel settings">
         <h2>Strategy configuration</h2>
         <div className="watch-actions">
           <select aria-label="Load strategy profile" value="" onChange={e=>{const profile=profiles[e.target.value];if(profile && state){setConfig({...state.strategy,...Object.fromEntries(Object.entries(profile.config).filter(([key])=>key!=='indicator' && key in state.strategy))});setConfigGroup('General')}}}><option value="">Load saved profile</option>{Object.keys(profiles).sort().map(name=><option key={name}>{name}</option>)}</select>
@@ -950,6 +957,8 @@ function App() {
           <label>Speed <select value={speed} onChange={e=>setSpeed(Number(e.target.value))}>{[1,4,12].map(value=><option key={value} value={value}>{value} bars/sec</option>)}</select></label>
           <input aria-label="Replay candle" type="range" min="1" max={Math.max(1,results.enabled.series.length)} value={cursor} onChange={e=>{setPlaying(false);setCursor(Number(e.target.value))}}/></div>
         <Chart key={results.indicator} data={{series:results.enabled.series.slice(0,cursor),active:null,preview:null}} emptyText="No replay candles" interval={interval}/>
+        <button disabled={!results.enabled.trades.length} onClick={()=>exportCsv('binocular-replay.csv',results.enabled.trades)}>
+          Export replay trades</button>
         <EquityCurve values={results.enabled.equity_curve}/>
         <h2>Completed trades</h2>
         {results.enabled.trades.length ? <table><thead><tr><th>Time</th><th>Exit</th><th>P&L</th><th>Fees</th><th>Funding</th></tr></thead>
@@ -969,10 +978,12 @@ function App() {
       {pane==='Open orders' && <section className="panel settings"><h2>BingX open orders</h2><button disabled={busy} onClick={()=>void readAccount()}>Refresh open orders</button>{account && <ExchangeOrders orders={account.open_orders}/>}</section>}
       {pane==='Trade history' && state && <section className="panel settings"><h2>Closed paper trades</h2><PaperRows items={state.account.orders.filter(item=>item.exit_fill!==undefined && item.state!=='PARTIAL EXIT')}/></section>}
       {['Overview','Portfolio overview','System health','Legacy archive'].includes(pane) && <Suspense fallback={<p>Loading portfolios…</p>}><Portfolios request={api} view={pane} navigate={navigate}/></Suspense>}
+      {pane==='Paper reset' && <Suspense fallback={<p>Loading reset…</p>}><PaperReset request={api}/></Suspense>}
       {pane==='Telegram' && <Suspense fallback={<p>Loading Telegram settings…</p>}><TelegramSettings request={api}/></Suspense>}
       {pane==='Preferences' && <LiquidityPreferences symbols={state?.watchlist.symbols??[]}/>}
-      {pane==='Execution limits' && limits && <section className="panel settings additional"><h2>Paper execution limits</h2>
-        <div className="fields">{Object.entries(limits).map(([key,value])=><label key={key}>{({max_drawdown:'maximum realized drawdown (fraction)',partial_fraction:'partial exit fraction',trailing_pct:'trailing distance (%)'} as Record<string,string>)[key]??key.replaceAll('_',' ')}<input type="number" min={["fee_bps","spread_bps","slippage_bps","partial_fraction","trailing_pct"].includes(key)?0:.001} step="any" value={value} onChange={e=>setLimits({...limits,[key]:Number(e.target.value)})}/></label>)}</div>
+      {pane==='Execution limits' && !advanced && <section className="panel settings"><h2>Execution limits</h2><p>Paper risk and execution assumptions are in Advanced mode.</p><button onClick={()=>setAdvanced(true)}>Show execution limits</button></section>}
+      {pane==='Execution limits' && advanced && limits && <section className="panel settings additional"><h2>Paper execution limits</h2>
+        <div className="fields">{Object.entries(limits).map(([key,value])=><label key={key}>{({max_drawdown:'maximum realized drawdown (fraction)',partial_fraction:'partial exit fraction',trailing_pct:'trailing distance (%)'} as Record<string,string>)[key]??key.replaceAll('_',' ')}<input type="number" min={["fee_bps","spread_bps","slippage_bps","partial_fraction","trailing_pct","break_even_r","loss_streak_limit"].includes(key)?0:.001} step="any" value={value} onChange={e=>setLimits({...limits,[key]:Number(e.target.value)})}/></label>)}</div>
         <button disabled={saving} onClick={()=>void change('risk','PUT',limits)}>Save execution limits</button></section>}
       {pane==='Connection' && <section className="panel settings"><h2>BingX read-only account</h2>
         <p>Read balances, positions, open orders and position mode using the API credentials in macOS Keychain.</p>

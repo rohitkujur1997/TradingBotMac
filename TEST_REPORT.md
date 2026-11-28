@@ -29,3 +29,12 @@ Command `npm --prefix desktop run build`
 Result **passed** TypeScript and Vite production builds. After installing Rust and Cargo, `cargo check --manifest-path desktop/src-tauri/Cargo.toml` passed and Tauri built and launched the native development process on Apple Silicon. A distribution bundle was not built or signed.
 
 See [refactor audit and measurements](docs/REFACTOR.md) for the live smoke test and unresolved visual and profiling checks.
+
+## vNext verification
+
+- Backend `pytest -q` passed 75 tests and 2 subtests. Starlette emitted one deprecation warning for its HTTP test client.
+- Frontend `npm --prefix desktop test` passed 3 tests. `npm --prefix desktop run build` passed TypeScript and Vite.
+- Reset coverage uses temporary databases. No live paper reset was triggered.
+- See [vNext audit and operations](docs/VNEXT.md#verification-and-research) for the public BingX comparison and arm64 benchmark.
+- A temporary macOS LaunchAgent passed plist validation, started, answered its health API, and unloaded. One idle sample was 0.3% CPU and 88,176 KiB RSS.
+- Live database migrated from `0006` to `0007`. SQLite quick-check passed and every checkpoint paper event row was present afterward.

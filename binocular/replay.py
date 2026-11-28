@@ -4,7 +4,7 @@ from datetime import timedelta
 from math import sqrt
 from statistics import mean, stdev
 
-from .gold import MINUTE
+from .gold import MINUTE, volume_profile
 from .paper import GoldPaper, execution_price
 from .strategy import Strategy
 
@@ -181,6 +181,10 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None):
             except ValueError as error:
                 sessions[day.isoformat()] = dict(net_pnl=0., trades=0, status=str(error))
             day += timedelta(days=1)
+    if getattr(config, "observation_only", False):
+        config = config.model_copy(update={"observation_only":False})
+    candles_by_start = {row.start: row for row in candles} if config.uses_previous_profile else {}
+    references = {}
     funding_by_minute = defaultdict(list)
     for stamp, mark, rate in funding:
         funding_by_minute[stamp // config.candle_interval * config.candle_interval].append((stamp, mark, rate))
@@ -190,6 +194,10 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None):
     holding = []
     entry_times = {}
     previous = None
+    equity_curve = [config.starting_balance]
+    rejected = defaultdict(int)
+    risk_multiples = []
+    weekday = defaultdict(float)
     gap_count = 0
     blocked = None
     for candle in replay_candles(candles, end):
@@ -210,9 +218,16 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None):
         if not state.get("position") and (bounds is None or not bounds[0] <= candle.start < bounds[-1]):
             continue
         summary = sessions.setdefault(key, dict(net_pnl=0., trades=0, status="Incomplete session"))
+        if config.uses_previous_profile and bounds and day not in references:
+            try:
+                first, last = config.reference_window(day)
+                source = [candles_by_start[stamp] for stamp in range(first,last,config.candle_interval)]
+                references[day] = volume_profile(source, first, last, config)
+            except (KeyError, ValueError):
+                references[day] = None
         try:
             updates = GoldPaper.step(state, candle, bounds, config,
-                                     funding=funding_by_minute.get(candle.start, ()))
+                                     funding=funding_by_minute.get(candle.start, ()), reference=references.get(day))
         except ValueError as error:
             blocked = str(error)
             summary["status"] = "Blocked by position data gap"
@@ -223,17 +238,24 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None):
         events.extend(updates)
         for event in updates:
             summary["net_pnl"] += event.get("pnl", 0)
+            weekday[day.strftime("%A")] += event.get("pnl", 0)
+            if event["kind"] in ("Entry skipped", "Profile unavailable"):
+                rejected[event["reason"]] += 1
             if event["kind"] == "Entry":
-                entry_times[event["id"]] = event["time"]
+                entry_times[event["id"]] = (event["time"], event.get("initial_risk"))
             if event["kind"] in ("Target", "Stop"):
-                holding.append(event["time"] - entry_times.pop(event["entry_id"], event["time"]))
+                opened, risk = entry_times.pop(event["entry_id"], (event["time"], None))
+                holding.append(event["time"] - opened)
                 pnl = event["trade_pnl"]
+                if risk:
+                    risk_multiples.append(pnl / risk)
                 outcomes.append(pnl)
                 summary["trades"] += 1
                 consecutive = consecutive + 1 if pnl < 0 else 0
                 max_consecutive = max(consecutive, max_consecutive)
         account = GoldPaper.account(state, config)
         equity = account["balance"] + account["unrealized"]
+        equity_curve.append(equity)
         peak = max(peak, equity)
         drawdown = max(drawdown, peak - equity)
     gain = sum(p for p in outcomes if p > 0)
@@ -247,7 +269,9 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None):
                 net_pnl=state.get("realized", 0), ending_equity=equity,
                 expectancy=sum(outcomes) / count if count else None,
                 average_holding_minutes=mean(holding) / MINUTE if holding else None,
-                max_consecutive_losses=max_consecutive)
+                max_consecutive_losses=max_consecutive, equity_curve=equity_curve,
+                weekday_pnl=dict(weekday), rejected_signals=dict(rejected), realized_r=risk_multiples,
+                profile_method="OHLCV estimate. Volume is spread across each candle's price range.")
 
 
 def gold_window_trial(candles, configs, *, funding, start, end, holdout=False):

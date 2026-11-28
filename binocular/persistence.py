@@ -3,13 +3,19 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import URL, create_engine
+from sqlalchemy import URL, create_engine, event
 
 
 @contextmanager
 def database_session(path: Path, *, revision="head"):
     """Migrate the local schema before opening an application transaction connection."""
     engine = create_engine(URL.create("sqlite", database=str(path)))
+    @event.listens_for(engine, "connect")
+    def sqlite_pragmas(connection, _):
+        connection.execute("PRAGMA busy_timeout=5000")
+        connection.execute("PRAGMA journal_mode=WAL").fetchone()
+        connection.execute("PRAGMA foreign_keys=ON")
+
     config = Config()
     config.set_main_option("script_location", str(Path(__file__).with_name("migrations")).replace("%", "%%"))
     try:

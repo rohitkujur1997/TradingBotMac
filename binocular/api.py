@@ -2,7 +2,7 @@ import asyncio
 from copy import deepcopy
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, replace
-from datetime import time as clock_time
+from datetime import datetime, time as clock_time
 import json
 from time import time
 import os
@@ -10,6 +10,7 @@ from pathlib import Path
 from time import monotonic
 from math import isfinite
 import ssl
+import sqlite3
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,6 +28,8 @@ from .gold_ny import NewYorkConfig
 from .liquidity import LiquidityService, structure
 from .notifications import Notice, NotificationPreferences, NotificationService
 from .paper import Paper, Risk
+from .paper_reset import PaperReset
+from .sessions import IST
 from .portfolio import BINOCULAR, GOLD_ASIAN, GOLD_NY
 from .telegram_keychain import TelegramKeychain, valid_token
 from .telegram_transport import TelegramTransport
@@ -72,8 +75,10 @@ class Scanner:
         self.watchlist = Watchlist.model_validate_json(self.load("watchlist") or "{}")
         self.config = Config(**json.loads(self.load("strategy") or "{}"))
         self.stop = self.load("stop") == "true"
+        self.generation = self.load("paper_generation") or "legacy"
         self.papers = {BINOCULAR: Paper(database, Risk(**json.loads(self.load("risk") or "{}")))}
         self.mode = self.load("mode") or "Paper"
+        self.paper.generation = self.generation
         self.contracts = {}
         self.daily_cache = {}
         self.daily_ranges = {}
@@ -90,6 +95,7 @@ class Scanner:
         self.notice = lambda *args, **kwargs: None
         self.needs_recovery_notice = False
         self.retry_after = {}
+        self.rejections = {}
 
     @property
     def portfolio_id(self):
@@ -216,7 +222,7 @@ class Scanner:
                     and 0 <= now - candle.end <= self.paper.risk.max_delay_ms):
                 label = "PAPER" if self.mode == "Paper" else "PAPER · scanner signal (analysis only)"
                 self.notice(Notice.SIGNAL, f"{label} · {config.indicator} {symbol} {interval} {event.state} at {event.price:g}",
-                            f"signal:{config.indicator}:{symbol}:{interval}:{event.time}:{event.state}",
+                            f"signal:{self.generation}:{config.indicator}:{symbol}:{interval}:{event.time}:{event.state}",
                             stamp=candle.end // 1000, scope=self.portfolio_id)
         if self.mode == "Paper":
             events = {candle["start"]: candle["event"] for candle in series}
@@ -236,8 +242,9 @@ class Scanner:
                     reason = active_paper.order(symbol, interval, data, event, now, contract, config)
                     position = active_paper.position(symbol)
                     if reason:
+                        self.rejections[key] = {"reason": reason, "time": candle.end}
                         self.notice(Notice.RISK, f"PAPER · {symbol} {interval} entry blocked · {reason}",
-                                    f"risk:{self.portfolio_id}:{symbol}:{interval}:{candle.end}",
+                                    f"risk:{self.generation}:{self.portfolio_id}:{symbol}:{interval}:{candle.end}",
                                     stamp=candle.end // 1000, critical=True, scope=self.portfolio_id)
         self.engines[key] = engine
         self.data[key] = dict(series=series[-600:], active=asdict(engine.active) if engine.active else None)
@@ -411,6 +418,7 @@ async def lifespan(app):
             notifier = NotificationService(app.state.scanner, app.state.gold,
                                            TelegramTransport(telegram_client), TelegramKeychain(), ny=app.state.ny)
             app.state.notifier = notifier
+            app.state.paper_reset = PaperReset(path, app.state.scanner, (app.state.gold,app.state.ny), notifier)
             app.state.scanner.notice = notifier.publish
             app.state.gold.start()
             app.state.ny.start()
@@ -481,28 +489,72 @@ async def state():
                 intervals=list(INTERVALS), subscriptions=len(s.watchlist.subscriptions()) if s.task and not s.task.done() else 0)
 
 
+class PaperResetConfirmation(BaseModel):
+    ticket: str
+    phrase: str
+
+
+def require_paper_unlocked():
+    if app.state.paper_reset.blocked:
+        raise HTTPException(409, "Confirm or cancel the prepared paper reset first")
+
+
+@app.get("/api/paper-reset")
+async def paper_reset_status():
+    return app.state.paper_reset.status()
+
+
+@app.post("/api/paper-reset/prepare")
+async def prepare_paper_reset():
+    try:
+        return await app.state.paper_reset.prepare()
+    except (ValueError, OSError, sqlite3.Error):
+        raise HTTPException(503, "Paper workers paused but the SQLite backup could not be verified") from None
+
+
+@app.post("/api/paper-reset/confirm")
+async def confirm_paper_reset(confirmation: PaperResetConfirmation):
+    try:
+        return await app.state.paper_reset.confirm(confirmation.ticket, confirmation.phrase)
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from None
+
+
+@app.post("/api/paper-reset/cancel")
+async def cancel_paper_reset():
+    return await app.state.paper_reset.cancel()
+
+
 @app.get("/api/portfolios")
 async def portfolios():
     s = scanner()
     gold = app.state.gold
     marks = {key: value["series"][-1]["close"] for key, value in s.data.items() if value["series"]}
     accounts = []
+    now = int(time() * 1000)
+    india_day = datetime.fromtimestamp(now / 1000, IST).date()
+    daily_from = int(datetime.combine(india_day, clock_time(), IST).timestamp() * 1000)
     for identifier, name in ((BINOCULAR, "Binocular"),):
         paper = s.papers[identifier]
         account = paper.account(marks)
+        account["daily"] = s.database.execute("""SELECT COALESCE(SUM(pnl),0) FROM paper_order
+            WHERE day>=? AND json_extract(payload,'$.time')>=?""", (daily_from//DAY,daily_from)).fetchone()[0]
         selected = identifier == s.portfolio_id
         accounts.append(dict(id=identifier, name=name, selected=selected,
                              running=selected and s.mode == "Paper" and s.task is not None and not s.task.done(),
                              strategy_id=identifier, risk=asdict(paper.risk),
                              account=account, metrics=paper.performance()))
     for gold, name in ((gold, "Gold Asian Reversal"), (app.state.ny, "Gold New York Breakout")):
-        config = gold.effective_config(int(time() * 1000))
+        config = gold.effective_config(now)
         account = gold.paper.account(gold.checkpoint, config)
         account["positions"] = [account["position"]] if account["position"] else []
         account["orders"] = gold.paper.events()
+        account["daily"] = s.database.execute(f"""SELECT COALESCE(SUM(json_extract(payload,'$.pnl')),0)
+            FROM {gold.paper.event_table} WHERE stamp>=?""", (daily_from,)).fetchone()[0]
+        calendar, availability = gold.session_status(now, config, account["orders"])
         accounts.append(dict(id=gold.portfolio, name=name, strategy_id=gold.portfolio,
                              running=gold.task is not None and not gold.task.done(), selected=True,
-                             risk=config, account=account,
+                             risk=config, account=account, calendar=calendar, availability=availability,
                              metrics=gold.paper.performance(gold.checkpoint.get("start_balance", config.starting_balance))))
     return dict(portfolios=accounts, scanner=s.status, emergency_stop=s.stop,
                 service=os.getenv("BINOCULAR_SERVICE", "manual"),
@@ -511,7 +563,7 @@ async def portfolios():
                 rest_cache_hits=getattr(s.exchange, "cache_hits", 0),
                 gold_heartbeat=app.state.gold.heartbeat, ny_heartbeat=app.state.ny.heartbeat,
                 combined={key: sum(item["account"][key] for item in accounts)
-                          for key in ("balance", "realized", "unrealized")})
+                          for key in ("balance", "realized", "unrealized", "daily")})
 
 
 @app.post("/api/portfolios/{identifier}/{action}")
@@ -527,6 +579,7 @@ async def portfolio_action(identifier: str, action: str):
     if identifier != s.portfolio_id:
         raise HTTPException(409, "Select this indicator in Strategies before starting its scanner")
     if action == "start":
+        require_paper_unlocked()
         if s.stop:
             raise HTTPException(409, "Clear emergency stop first")
         s.mode = "Paper"
@@ -541,6 +594,7 @@ class ManualPaperClose(BaseModel):
 
 @app.post("/api/portfolios/{identifier}/close")
 async def manual_paper_close(identifier: str, request: ManualPaperClose):
+    require_paper_unlocked()
     s = scanner()
     if identifier not in (BINOCULAR, GOLD_ASIAN, GOLD_NY):
         raise HTTPException(404, "Unknown paper portfolio")
@@ -548,6 +602,7 @@ async def manual_paper_close(identifier: str, request: ManualPaperClose):
         now = await s.exchange.time()
     except (ValueError, httpx.HTTPError, KeyError):
         raise HTTPException(503, "Exchange clock unavailable") from None
+    require_paper_unlocked()
     if identifier == BINOCULAR:
         position = s.paper.position(request.symbol)
         if not position or position["id"] != request.entry_id:
@@ -623,7 +678,8 @@ async def watchlist(settings: Watchlist):
     s.watermark.clear()
     s.previews.clear()
     s.retry_after.clear()
-    if running and not s.stop:
+    s.rejections.clear()
+    if running and not s.stop and not app.state.paper_reset.blocked:
         s.task = asyncio.create_task(s.run_supervised())
     return await state()
 
@@ -642,7 +698,8 @@ async def strategy(settings: Config):
     s.watermark.clear()
     s.previews.clear()
     s.retry_after.clear()
-    if running and not s.stop:
+    s.rejections.clear()
+    if running and not s.stop and not app.state.paper_reset.blocked:
         s.task = asyncio.create_task(s.run_supervised())
     return await state()
 
@@ -650,6 +707,8 @@ async def strategy(settings: Config):
 @app.post("/api/scanner/{action}")
 async def scanner_action(action: str):
     s = scanner()
+    if action == "start":
+        require_paper_unlocked()
     if action in ("paper", "scan"):
         mode = "Paper" if action == "paper" else "Scanner"
         if mode == "Scanner" and s.paper.positions():
@@ -754,6 +813,7 @@ async def new_york_settings(settings: NewYorkSettings):
 
 
 async def apply_gold(gold, config, enabled):
+    require_paper_unlocked()
     if enabled and scanner().stop:
         raise HTTPException(409, "Clear emergency stop before starting Gold")
     if not enabled:
@@ -784,11 +844,14 @@ async def gold_replay(start: int, end: int, candidate_profile_start: str | None 
 
 @app.get("/api/gold/ny/replay")
 async def new_york_replay(start: int, end: int, candidate_profile_start: str | None = None,
-                          candidate_profile_end: str | None = None, holdout: bool = False):
-    return await replay_gold_api(app.state.ny, start, end, candidate_profile_start, candidate_profile_end, holdout)
+                          candidate_profile_end: str | None = None, holdout: bool = False,
+                          compare_variants: bool = False):
+    return await replay_gold_api(app.state.ny, start, end, candidate_profile_start, candidate_profile_end,
+                                 holdout, compare_variants=compare_variants)
 
 
-async def replay_gold_api(gold, start, end, candidate_profile_start, candidate_profile_end, holdout):
+async def replay_gold_api(gold, start, end, candidate_profile_start, candidate_profile_end, holdout,
+                          *, compare_variants=False):
     width = gold.config.candle_interval
     if start < 0 or start % width or end % width or not 0 < end - start <= 7 * DAY:
         raise HTTPException(422, f"Choose UTC {gold.config.native_interval} boundaries within a seven-day range")
@@ -798,19 +861,25 @@ async def replay_gold_api(gold, start, end, candidate_profile_start, candidate_p
             raise ValueError("Replay end must be in the past")
         config = gold.config
         market = await gold_contract(gold.exchange, config.symbol)
-        candles = await minutes(gold.exchange, market, start, end, now, width=width, native=config.native_interval)
         try:
             funding = await gold.exchange.funding(market, start, end - 1)
             funding_status = "BingX funding records returned" if funding else "No funding records returned"
         except (ValueError, KeyError, TypeError, httpx.HTTPError):
             funding, funding_status = (), "Funding unavailable"
         configs = [config]
-        if candidate_profile_start or candidate_profile_end:
+        if compare_variants:
+            configs = [config.model_copy(update={"profile_variant":variant})
+                       for variant in ("opening_range","previous_session")]
+        elif candidate_profile_start or candidate_profile_end:
             if not candidate_profile_start or not candidate_profile_end:
                 raise ValueError("Supply both candidate profile times")
             configs.append(gold.config_class(**{**config.model_dump(),
                                          "profile_start": clock_time.fromisoformat(candidate_profile_start),
                                          "profile_end": clock_time.fromisoformat(candidate_profile_end)}))
+        history_start = start
+        if any(item.uses_previous_profile for item in configs):
+            history_start = max(0, min(start, config.reference_window(config.local(start).date())[0]))
+        candles = await minutes(gold.exchange, market, history_start, end, now, width=width, native=config.native_interval)
         runs, folds, cutoff = await asyncio.to_thread(
             gold_window_trial, candles, configs, funding=funding, start=start, end=end, holdout=holdout)
         result = dict(baseline=runs[0], market_symbol=market, funding_status=funding_status,
@@ -902,7 +971,7 @@ async def chart(symbol: str, interval: str):
     if result is None:
         raise HTTPException(404, "No chart data")
     preview = s.previews.get((symbol, interval))
-    return {**result, "preview": preview}
+    return {**result, "preview": preview, "rejection": s.rejections.get((symbol, interval))}
 
 
 @app.get("/api/backtest/{symbol}/{interval}")
