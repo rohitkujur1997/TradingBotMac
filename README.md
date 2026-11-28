@@ -90,14 +90,14 @@ The current verification run covered the strategy event rules, indicator fixture
 ## Known limitations
 
 - The backend and desktop frontend are development builds. The native Tauri window and macOS installer have not been verified. The Python service launches separately.
-- Binocular paper execution uses completed candles and synthetic fills. It lacks partial fills, protective order lifecycle, and explicit manual closing. Restart exit recovery is limited to available replay history. Emergency stop pauses the scanner and freezes simulated order processing until cleared and restarted.
+- Binocular paper execution uses completed candles and synthetic fills. Partial exits, trailing stops and manual paper closes are supported. Restart recovery depends on available exchange candles. Restart exit recovery is limited to available replay history. Emergency stop pauses the scanner and freezes simulated order processing until cleared and restarted.
 - The isolated live adapter can be tested against a mock gateway. It is unconnected to the terminal and lacks a production account validator, exchange protective-order verification and lifecycle management, and account-stream reconciliation. The terminal exposes no exchange order submission routes.
 - History and outage recovery are bounded per request. Binocular strategy state updates incrementally within a scanner session and is rebuilt after process restart. Scalable historical pagination, durable candle storage and production market-data load validation are pending.
 - Replay offers a final 30% holdout, expanding warm-up walk-forward windows with fixed strategy settings, follow-through comparisons and historical funding when returned by BingX. Parameter fitting and full funding history validation are pending. Metrics use closed trades. The table includes per-trade Sharpe and annualized Sharpe on daily realized returns.
 
-## Gold Asian Session
+## Gold Asian Reversal
 
-Select **Gold Asian Session** in the Strategy dropdown. Open **Strategy** to edit the session and paper-risk defaults, then open **Workspace** and select **Start Gold paper trading**. Gold uses its own virtual account and can run alongside the existing scanner. The Python backend can stay running when the dashboard closes.
+Select **Gold Asian Reversal** in the Strategy dropdown. Open **Strategy** to edit the session and paper-risk defaults, then open **Workspace** and select **Start Gold paper trading**. Gold uses its own virtual account and can run alongside the existing scanner. The Python backend can stay running when the dashboard closes.
 
 See the [Gold strategy and LaunchAgent guide](docs/GOLD_ASIAN_SESSION.md) for the setup, exchange symbol, historical comparison, and verification results.
 
@@ -107,10 +107,12 @@ Open **Settings → Telegram**. Create a bot with [BotFather](https://t.me/BotFa
 
 Telegram and its read-only commands start disabled. If you enable commands, the bot answers `/status`, `/positions`, `/today`, `/performance`, and `/help` only in the exact saved chat. Use a private chat for account information. A bot already used by a webhook or another polling client may reject command polling. Command replies show paper account data.
 
-The scheduled Binocular summary covers the previous Asia/Kolkata calendar day. Gold sends its own session summary when the session completes. The default delivery time is 08:00. Quiet hours suppress noncritical alerts, and equal start and end times turn quiet hours off. Tests, read-only command replies, emergency stops, connection losses, stop-loss exits, and risk alerts can pass through quiet hours.
+The scheduled Binocular summary covers the previous Asia/Kolkata calendar day. Each Gold strategy has session summaries and can opt into its own daily summary. The default delivery time is 08:00. Quiet hours suppress noncritical alerts, and equal start and end times turn quiet hours off. Tests, read-only command replies, emergency stops, connection losses, stop-loss exits, and risk alerts can pass through quiet hours.
 
 The notification worker runs with the backend, including when it is managed by the LaunchAgent. Migration `0003` adds the notification queue and checkpoints. The queue deduplicates locally, honors Telegram rate limits, and backlogs are limited on restart. Telegram can accept a message just before a connection timeout. A retry after that ambiguous result can produce a duplicate in the chat. Paper execution and market-data processing continue independently. [Telegram Bot API](https://core.telegram.org/bots/api)
 
-## Strategy selection
+## Strategy selection and paper portfolios
 
-**Binocular** and **GG Shot** use the configurable scanner and have separate prospective paper ledgers. **Gold Asian Session** runs independently and can hold a virtual Gold position alongside Binocular. Previous scanner history remains in the existing ledger.
+**Binocular**, **Gold Asian Reversal**, and **Gold New York Breakout** have independent paper accounts. Start or pause each in **Paper Portfolios → Accounts**. Historical GG Shot positions and orders are available in **Positions and History → Legacy archive**. The archived portfolio has no execution controls.
+
+New York defaults to a completed 09:30–10:30 opening-range profile and a 16:00 entry cutoff, all in America/New_York. Breakouts are evaluated on completed 15-minute candles. Both Gold strategies label their OHLCV-based profiles as estimates. [Architecture, migration and verification](docs/ARCHITECTURE_AUDIT.md)

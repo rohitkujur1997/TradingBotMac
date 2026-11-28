@@ -7,7 +7,7 @@ from sqlalchemy import URL, create_engine
 
 
 @contextmanager
-def database_session(path: Path):
+def database_session(path: Path, *, revision="head"):
     """Migrate the local schema before opening an application transaction connection."""
     engine = create_engine(URL.create("sqlite", database=str(path)))
     config = Config()
@@ -16,7 +16,7 @@ def database_session(path: Path):
         with engine.begin() as connection:
             connection.exec_driver_sql("BEGIN IMMEDIATE")
             config.attributes["connection"] = connection
-            command.upgrade(config, "head")
+            command.upgrade(config, revision)
         connection = engine.raw_connection()
         try:
             yield connection

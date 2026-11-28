@@ -23,10 +23,11 @@ from .bingx import GOLD_CONTRACT, PublicBingX, INTERVALS, MarketSocket, gold_con
 from .domain import Candle, aggregate
 from .gold import GoldConfig, MINUTE
 from .gold_runtime import GoldRuntime, minutes
+from .gold_ny import NewYorkConfig
 from .liquidity import LiquidityService, structure
 from .notifications import Notice, NotificationPreferences, NotificationService
 from .paper import Paper, Risk
-from .portfolio import BINOCULAR, GG_SHOT, GOLD_ASIAN
+from .portfolio import BINOCULAR, GOLD_ASIAN, GOLD_NY
 from .telegram_keychain import TelegramKeychain, valid_token
 from .telegram_transport import TelegramTransport
 from .persistence import backend_lock, database_session
@@ -71,8 +72,7 @@ class Scanner:
         self.watchlist = Watchlist.model_validate_json(self.load("watchlist") or "{}")
         self.config = Config(**json.loads(self.load("strategy") or "{}"))
         self.stop = self.load("stop") == "true"
-        self.papers = {BINOCULAR: Paper(database, Risk(**json.loads(self.load("risk") or "{}"))),
-                       GG_SHOT: Paper(database, Risk(**json.loads(self.load("gg_risk") or "{}")), GG_SHOT)}
+        self.papers = {BINOCULAR: Paper(database, Risk(**json.loads(self.load("risk") or "{}")))}
         self.mode = self.load("mode") or "Paper"
         self.contracts = {}
         self.daily_cache = {}
@@ -93,7 +93,7 @@ class Scanner:
 
     @property
     def portfolio_id(self):
-        return GG_SHOT if self.config.indicator == "GG Shot" else BINOCULAR
+        return BINOCULAR
 
     @property
     def paper(self):
@@ -222,18 +222,11 @@ class Scanner:
             events = {candle["start"]: candle["event"] for candle in series}
             active_paper = self.paper
             position = active_paper.position(symbol)
-            legacy = self.papers[BINOCULAR] if self.portfolio_id == GG_SHOT else None
-            legacy_position = legacy.position(symbol) if legacy else None
-            if legacy_position and (legacy_position.get("portfolio_id") or len(legacy_position["targets"]) != 4):
-                legacy_position = None
             for candle in candles:
                 data = asdict(candle)
                 if position and position["interval"] == interval:
                     active_paper.settle(symbol, interval, data, now)
                     position = active_paper.position(symbol)
-                if legacy_position and legacy_position["interval"] == interval:
-                    legacy.settle(symbol, interval, data, now)
-                    legacy_position = legacy.position(symbol)
                 event = events.get(candle.start)
                 if event and event["state"] == "REVERSAL":
                     active_paper.order(symbol, interval, data, event, now, contract, config)
@@ -414,11 +407,13 @@ async def lifespan(app):
             app.state.liquidity = LiquidityService(context, market_socket, path.with_name(path.stem + "-depth.sqlite"),
                                                    app.state.scanner.load("liquidity_settings"))
             app.state.gold = GoldRuntime(app.state.scanner, market_socket)
+            app.state.ny = GoldRuntime(app.state.scanner, market_socket, NewYorkConfig)
             notifier = NotificationService(app.state.scanner, app.state.gold,
-                                           TelegramTransport(telegram_client), TelegramKeychain())
+                                           TelegramTransport(telegram_client), TelegramKeychain(), ny=app.state.ny)
             app.state.notifier = notifier
             app.state.scanner.notice = notifier.publish
             app.state.gold.start()
+            app.state.ny.start()
             runtime = app.state.scanner
             if runtime.load("scanner_enabled") == "true" and not runtime.stop:
                 runtime.task = asyncio.create_task(runtime.run_supervised())
@@ -432,6 +427,7 @@ async def lifespan(app):
             finally:
                 await notifier.close()
                 await app.state.gold.close()
+                await app.state.ny.close()
                 await app.state.liquidity.close()
                 await app.state.scanner.pause()
                 await market_socket.close()
@@ -472,10 +468,10 @@ async def state():
         event = last["event"]
         active = result["active"]
         status = event["state"] if event else "WAIT"
-        if active and s.config.effective_follow_through and active["time"] == last["start"]:
+        if active and s.config.follow_through and active["time"] == last["start"]:
             status = "PENDING CONFIRMATION"
         elif active and not event:
-            status = "CONFIRMED" if s.config.effective_follow_through else ("LONG" if active["side"] == 1 else "SHORT")
+            status = "CONFIRMED" if s.config.follow_through else ("LONG" if active["side"] == 1 else "SHORT")
         rows.append(dict(symbol=symbol, interval=interval, time=last["start"], trend=last["trend"],
                          rsi=last["rsi"], adx=last["adx"], status=status, active=active,
                          price=last["close"]))
@@ -491,7 +487,7 @@ async def portfolios():
     gold = app.state.gold
     marks = {key: value["series"][-1]["close"] for key, value in s.data.items() if value["series"]}
     accounts = []
-    for identifier, name in ((BINOCULAR, "Binocular"), (GG_SHOT, "GG Shot")):
+    for identifier, name in ((BINOCULAR, "Binocular"),):
         paper = s.papers[identifier]
         account = paper.account(marks)
         selected = identifier == s.portfolio_id
@@ -499,20 +495,21 @@ async def portfolios():
                              running=selected and s.mode == "Paper" and s.task is not None and not s.task.done(),
                              strategy_id=identifier, risk=asdict(paper.risk),
                              account=account, metrics=paper.performance()))
-    config = gold.effective_config(int(time() * 1000))
-    account = gold.paper.account(gold.checkpoint, config)
-    account["positions"] = [account["position"]] if account["position"] else []
-    account["orders"] = gold.paper.events()
-    accounts.append(dict(id=GOLD_ASIAN, name="Gold Asian Session", strategy_id="gold_asian_volume_profile",
-                         running=gold.task is not None and not gold.task.done(), selected=True,
-                         risk=config, account=account,
-                         metrics=gold.paper.performance(gold.checkpoint.get("start_balance", config.starting_balance))))
+    for gold, name in ((gold, "Gold Asian Reversal"), (app.state.ny, "Gold New York Breakout")):
+        config = gold.effective_config(int(time() * 1000))
+        account = gold.paper.account(gold.checkpoint, config)
+        account["positions"] = [account["position"]] if account["position"] else []
+        account["orders"] = gold.paper.events()
+        accounts.append(dict(id=gold.portfolio, name=name, strategy_id=gold.portfolio,
+                             running=gold.task is not None and not gold.task.done(), selected=True,
+                             risk=config, account=account,
+                             metrics=gold.paper.performance(gold.checkpoint.get("start_balance", config.starting_balance))))
     return dict(portfolios=accounts, scanner=s.status, emergency_stop=s.stop,
                 service=os.getenv("BINOCULAR_SERVICE", "manual"),
                 websocket=bool(s.market_socket and s.market_socket.connected),
                 rest_requests=getattr(s.exchange, "requests", 0),
                 rest_cache_hits=getattr(s.exchange, "cache_hits", 0),
-                gold_heartbeat=gold.heartbeat,
+                gold_heartbeat=app.state.gold.heartbeat, ny_heartbeat=app.state.ny.heartbeat,
                 combined={key: sum(item["account"][key] for item in accounts)
                           for key in ("balance", "realized", "unrealized")})
 
@@ -522,9 +519,9 @@ async def portfolio_action(identifier: str, action: str):
     s = scanner()
     if action not in ("start", "pause"):
         raise HTTPException(404, "Unknown portfolio action")
-    if identifier == GOLD_ASIAN:
-        gold = app.state.gold
-        return await gold_settings(GoldSettings(config=gold.config, enabled=action == "start"))
+    if identifier in (GOLD_ASIAN, GOLD_NY, "gold_asian"):
+        worker = app.state.ny if identifier == GOLD_NY else app.state.gold
+        return await apply_gold(worker, worker.config, action == "start")
     if identifier not in s.papers:
         raise HTTPException(404, "Unknown portfolio")
     if identifier != s.portfolio_id:
@@ -535,6 +532,43 @@ async def portfolio_action(identifier: str, action: str):
         s.mode = "Paper"
         s.save("mode", "Paper")
     return await scanner_action(action)
+
+
+class ManualPaperClose(BaseModel):
+    symbol: str | None = None
+    entry_id: str
+
+
+@app.post("/api/portfolios/{identifier}/close")
+async def manual_paper_close(identifier: str, request: ManualPaperClose):
+    s = scanner()
+    if identifier not in (BINOCULAR, GOLD_ASIAN, GOLD_NY):
+        raise HTTPException(404, "Unknown paper portfolio")
+    try:
+        now = await s.exchange.time()
+    except (ValueError, httpx.HTTPError, KeyError):
+        raise HTTPException(503, "Exchange clock unavailable") from None
+    if identifier == BINOCULAR:
+        position = s.paper.position(request.symbol)
+        if not position or position["id"] != request.entry_id:
+            raise HTTPException(409, "Paper position has already changed")
+        series = s.data.get((request.symbol, position["interval"]), {}).get("series", [])
+        mark = series[-1] if series else None
+        if (not mark or not 0 <= now - mark["start"] - mark["interval"] < mark["interval"]
+                or mark["start"] + mark["interval"] < position.get("watermark", position["time"])):
+            raise HTTPException(409, "A fresh completed paper mark is required")
+        s.paper.order(request.symbol, position["interval"],
+                      {"start": now - mark["interval"], "interval": mark["interval"]},
+                      {"state": "MANUAL CLOSE", "time": now, "price": mark["close"],
+                       "signal": {"side": position["side"], "time": position["signal_time"]}},
+                      now, None)
+    else:
+        runtime = app.state.ny if identifier == GOLD_NY else app.state.gold
+        try:
+            runtime.manual_close(request.entry_id, now)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from None
+    return {"closed": True}
 
 
 @app.get("/api/contracts")
@@ -637,6 +671,8 @@ async def scanner_action(action: str):
         await s.pause()
         await app.state.gold.close()
         app.state.gold.apply(app.state.gold.config, False)
+        await app.state.ny.close()
+        app.state.ny.apply(app.state.ny.config, False)
         s.notice(Notice.SCANNER, "Binocular scanner stopped · emergency stop", critical=True)
     elif action == "reset":
         s.stop = False
@@ -699,29 +735,70 @@ async def gold_state():
 
 @app.put("/api/gold")
 async def gold_settings(settings: GoldSettings):
-    gold = app.state.gold
-    if settings.enabled and scanner().stop:
+    return await apply_gold(app.state.gold, settings.config, settings.enabled)
+
+
+class NewYorkSettings(BaseModel):
+    config: NewYorkConfig
+    enabled: bool
+
+
+@app.get("/api/gold/ny")
+async def new_york_state():
+    return app.state.ny.state()
+
+
+@app.put("/api/gold/ny")
+async def new_york_settings(settings: NewYorkSettings):
+    return await apply_gold(app.state.ny, settings.config, settings.enabled)
+
+
+async def apply_gold(gold, config, enabled):
+    if enabled and scanner().stop:
         raise HTTPException(409, "Clear emergency stop before starting Gold")
-    if not settings.enabled:
+    if not enabled:
         await gold.close()
-    gold.apply(settings.config, settings.enabled)
+    gold.apply(config, enabled)
     gold.start()
     return gold.state()
+
+
+@app.get("/api/portfolios/archive")
+async def archived_scanner():
+    database = scanner().database
+    return dict(label="Legacy GG Shot archive",
+                orders=[json.loads(row[0]) for row in database.execute("""
+                    SELECT payload FROM gg_paper_order
+                    UNION ALL SELECT payload FROM paper_order
+                    WHERE json_array_length(payload,'$.targets')=4 OR json_extract(payload,'$.portfolio_id')='gg_shot'
+                """)],
+                positions=[json.loads(row[0]) for row in database.execute(
+                    "SELECT payload FROM gg_paper_position UNION ALL SELECT payload FROM archived_scanner_position")])
 
 
 @app.get("/api/gold/replay")
 async def gold_replay(start: int, end: int, candidate_profile_start: str | None = None,
                       candidate_profile_end: str | None = None, holdout: bool = False):
-    gold = app.state.gold
-    if start < 0 or start % MINUTE or end % MINUTE or not 0 < end - start <= 7 * DAY:
-        raise HTTPException(422, "Choose UTC minute boundaries within a seven-day range")
+    return await replay_gold_api(app.state.gold, start, end, candidate_profile_start, candidate_profile_end, holdout)
+
+
+@app.get("/api/gold/ny/replay")
+async def new_york_replay(start: int, end: int, candidate_profile_start: str | None = None,
+                          candidate_profile_end: str | None = None, holdout: bool = False):
+    return await replay_gold_api(app.state.ny, start, end, candidate_profile_start, candidate_profile_end, holdout)
+
+
+async def replay_gold_api(gold, start, end, candidate_profile_start, candidate_profile_end, holdout):
+    width = gold.config.candle_interval
+    if start < 0 or start % width or end % width or not 0 < end - start <= 7 * DAY:
+        raise HTTPException(422, f"Choose UTC {gold.config.native_interval} boundaries within a seven-day range")
     try:
         now = await gold.exchange.time()
         if end > now:
             raise ValueError("Replay end must be in the past")
         config = gold.config
         market = await gold_contract(gold.exchange, config.symbol)
-        candles = await minutes(gold.exchange, market, start, end, now)
+        candles = await minutes(gold.exchange, market, start, end, now, width=width, native=config.native_interval)
         try:
             funding = await gold.exchange.funding(market, start, end - 1)
             funding_status = "BingX funding records returned" if funding else "No funding records returned"
@@ -731,7 +808,7 @@ async def gold_replay(start: int, end: int, candidate_profile_start: str | None 
         if candidate_profile_start or candidate_profile_end:
             if not candidate_profile_start or not candidate_profile_end:
                 raise ValueError("Supply both candidate profile times")
-            configs.append(GoldConfig(**{**config.model_dump(),
+            configs.append(gold.config_class(**{**config.model_dump(),
                                          "profile_start": clock_time.fromisoformat(candidate_profile_start),
                                          "profile_end": clock_time.fromisoformat(candidate_profile_end)}))
         runs, folds, cutoff = await asyncio.to_thread(
@@ -841,7 +918,7 @@ async def backtest(symbol: str, interval: str, out_of_sample: bool = True,
     s = scanner()
     if (start_at is None) != (end_at is None) or (start_at is not None and end_at <= start_at):
         raise HTTPException(422, "Select a start and end date in chronological order")
-    if indicator not in (None, "Binocular", "GG Shot"):
+    if indicator not in (None, "Binocular"):
         raise HTTPException(422, "Unknown strategy")
     try:
         candles, now = await s.history(symbol, interval, start=start_at, end=end_at)
@@ -881,7 +958,7 @@ async def risk(settings: Risk):
     s = scanner()
     if settings.leverage > settings.max_leverage:
         raise HTTPException(422, "Selected leverage exceeds the leverage limit")
-    s.save("gg_risk" if s.portfolio_id == GG_SHOT else "risk", json.dumps(asdict(settings)))
+    s.save("risk", json.dumps(asdict(settings)))
     s.paper.risk = settings
     return await state()
 

@@ -320,34 +320,37 @@ def test_terminal_pages_load_from_local_services(tmp_path, monkeypatch):
         assert linked.json()["positions"][0]["positionAmt"] == "0.1"
 
 
-def test_gg_shot_settings_and_legacy_orders_survive_portfolio_migration(tmp_path, monkeypatch):
-    import json
+def test_removed_strategy_archives_history_and_blocks_new_execution(tmp_path, monkeypatch):
     from binocular.persistence import database_session
 
     path = tmp_path / "strategy-migration.sqlite"
     monkeypatch.setenv("BINOCULAR_DB", str(path))
-    with database_session(path) as database:
+    old = {"id": "previous-short", "state": "SHORT", "fill_price": 100, "time": 0,
+           "symbol": "BTC-USDT", "targets": [90, 80, 70, 60]}
+    with database_session(path, revision="0005") as database:
         db = database.driver_connection
-        order = {"id": "previous-short", "state": "SHORT", "fill_price": 100, "targets": [90, 80, 70, 60]}
         with db:
-            db.execute("DROP TABLE gg_paper_position")
-            db.execute("DROP TABLE gg_paper_order")
-            db.execute("DROP INDEX ix_paper_order_day")
-            db.execute("ALTER TABLE notification_outbox DROP COLUMN scope")
-            db.execute("UPDATE alembic_version SET version_num='0003'")
             db.execute("INSERT INTO settings VALUES (?,?)",
-                       ("strategy", json.dumps({"indicator": "GG Shot", "gg_sensitivity": 50,
-                                                "gg_exit_target": 4, "breakout": 12})))
-            db.execute("INSERT INTO paper_order VALUES (?,?,?,?)",
-                       (order["id"], 1, 0, json.dumps(order)))
+                       ("strategy", json.dumps({"indicator": "GG Shot", "gg_sensitivity": 50, "breakout": 12})))
+            db.execute("INSERT INTO paper_order VALUES (?,?,?,?)", (old["id"], 1, -9, json.dumps(old)))
+            db.execute("INSERT INTO paper_position VALUES (?,?,?)", ("BTC-USDT", "1m", json.dumps(old)))
+            db.execute("INSERT INTO gg_paper_order VALUES (?,?,?,?)",
+                       ("dedicated-order", 1, 0, json.dumps({**old, "id": "dedicated-order"})))
     with TestClient(app, base_url="http://localhost") as client:
         state = client.get("/api/state").json()
-        assert state["strategy"]["indicator"] == "GG Shot"
+        assert state["strategy"]["indicator"] == "Binocular"
         assert state["strategy"]["breakout"] == 12
-        assert state["strategy"]["gg_sensitivity"] == 50
-        portfolios = {row["id"]: row for row in client.get("/api/portfolios").json()["portfolios"]}
-        assert portfolios["binocular"]["account"]["orders"] == [order]
-        assert portfolios["gg_shot"]["account"]["orders"] == []
+        assert "gg_sensitivity" not in state["strategy"]
+        assert state["account"]["positions"] == state["account"]["orders"] == []
+        assert state["account"]["balance"] == 991
+        archive = client.get("/api/portfolios/archive").json()
+        assert archive["positions"] == [old]
+        assert {row["id"] for row in archive["orders"]} == {"dedicated-order", old["id"]}
+        assert client.put("/api/strategy", json={"indicator": "GG Shot"}).status_code == 422
+        assert client.get("/api/backtest/BTC-USDT/1m", params={"indicator": "GG Shot"}).status_code == 422
+        assert client.post("/api/portfolios/gg_shot/start", json={}).status_code == 404
+        assert {row["id"] for row in client.get("/api/portfolios").json()["portfolios"]} == {
+            "binocular", "gold_asian_reversal", "gold_ny_breakout"}
 
 
 def test_missing_keychain_item_has_actionable_error(tmp_path, monkeypatch):

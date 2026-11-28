@@ -46,7 +46,8 @@ def replay(candles, config, *, start=0, fee_bps=5, slippage_bps=2, quantity=1,
                                if entry_time + candle.interval < stamp <= event.time + candle.interval)
             pnl = quantity * (exit_fill - fill) * direction - fees - funding_paid
             trades.append(dict(**asdict(event), signal_price=event.signal.price, fill_price=fill,
-                               exit_fill=exit_fill, fees=fees, funding=funding_paid, pnl=pnl))
+                               exit_fill=exit_fill, fees=fees, funding=funding_paid, pnl=pnl,
+                               holding_minutes=(event.time-entry_time)/MINUTE))
             positions = None
     pnl = [trade["pnl"] for trade in trades]
     equity_curve = equity + np.cumsum(np.asarray(pnl, dtype=float))
@@ -85,6 +86,7 @@ def replay(candles, config, *, start=0, fee_bps=5, slippage_bps=2, quantity=1,
                 metrics=dict(net_pnl=sum(pnl), max_drawdown=drawdown,
                              profit_factor=profits / losses if losses else None,
                              expectancy=mean(pnl) if pnl else None,
+                             average_holding_minutes=mean(trade["holding_minutes"] for trade in trades) if trades else None,
                              trade_sharpe=mean(returns) / volatility if volatility else None,
                              daily_realized_sharpe_annualized=daily_sharpe,
                              win_rate=sum(p > 0 for p in pnl) / len(pnl) if pnl else None,
@@ -148,12 +150,8 @@ def optimize_profile(candles, config, *, evaluation_start=0, **settings):
     train_start = eligible[0].start
     validation_start = eligible[len(eligible)*3//5].start
     test_start = eligible[len(eligible)*4//5].start
-    is_gg = config.indicator == "GG Shot"
-    parameter = "gg_sensitivity" if is_gg else "atr_multiple"
-    original = getattr(config, parameter)
-    candidates = sorted({max(2, min(400, round(original*factor))) if is_gg
-                         else round(max(.1, original*factor), 3)
-                         for factor in (.75, 1, 1.25)})
+    parameter = "atr_multiple"
+    candidates = sorted({round(max(.1, config.atr_multiple * factor), 3) for factor in (.75, 1, 1.25)})
     training = []
     for value in candidates:
         candidate = replace(config, **{parameter: value})
@@ -185,10 +183,12 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None):
             day += timedelta(days=1)
     funding_by_minute = defaultdict(list)
     for stamp, mark, rate in funding:
-        funding_by_minute[stamp // MINUTE * MINUTE].append((stamp, mark, rate))
+        funding_by_minute[stamp // config.candle_interval * config.candle_interval].append((stamp, mark, rate))
     equity = peak = config.starting_balance
     drawdown = consecutive = max_consecutive = 0
     outcomes = []
+    holding = []
+    entry_times = {}
     previous = None
     gap_count = 0
     blocked = None
@@ -223,7 +223,10 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None):
         events.extend(updates)
         for event in updates:
             summary["net_pnl"] += event.get("pnl", 0)
+            if event["kind"] == "Entry":
+                entry_times[event["id"]] = event["time"]
             if event["kind"] in ("Target", "Stop"):
+                holding.append(event["time"] - entry_times.pop(event["entry_id"], event["time"]))
                 pnl = event["trade_pnl"]
                 outcomes.append(pnl)
                 summary["trades"] += 1
@@ -243,6 +246,7 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None):
                 profit_factor=gain / loss if loss else None, max_drawdown=drawdown,
                 net_pnl=state.get("realized", 0), ending_equity=equity,
                 expectancy=sum(outcomes) / count if count else None,
+                average_holding_minutes=mean(holding) / MINUTE if holding else None,
                 max_consecutive_losses=max_consecutive)
 
 

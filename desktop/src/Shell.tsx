@@ -3,12 +3,14 @@ import {useEffect, useState, type ReactNode} from 'react'
 export const modules = [
   {name:'Overview', icon:'◈', pages:['Overview']},
   {name:'Markets and Charts', icon:'▦', pages:['Workspace','Watchlist']},
-  {name:'Strategies', icon:'⌁', pages:['Strategy']},
+  {name:'Binocular', icon:'⌁', pages:['Strategy']},
+  {name:'Gold Asian', icon:'◑', pages:['Gold Asian']},
+  {name:'Gold New York', icon:'◐', pages:['Gold New York']},
   {name:'Paper Portfolios', icon:'▤', pages:['Portfolio overview','Risk calculator']},
-  {name:'Positions and Orders', icon:'≡', pages:['Positions','Open orders','Order history','Trade history']},
-  {name:'Backtesting and Analytics', icon:'↗', pages:['Replay']},
+  {name:'Positions and History', icon:'≡', pages:['Positions','Open orders','Order history','Trade history','Legacy archive']},
+  {name:'Backtesting', icon:'↗', pages:['Replay']},
   {name:'Liquidity Map', icon:'≋', pages:['Liquidity map']},
-  {name:'Settings and System Health', icon:'⚙', pages:['System health','Connection','Execution limits','Preferences','Telegram','System log']},
+  {name:'Telegram and Settings', icon:'⚙', pages:['System health','Connection','Execution limits','Preferences','Telegram','System log']},
 ]
 
 const pageTitles: Record<string,string> = { 'Portfolio overview':'Accounts', Strategy:'Configuration',

@@ -21,7 +21,7 @@ type Account = {balance:number; realized:number; unrealized:number; exposure:num
 type State = {subscriptions?:number; account:Account; mode:string; risk:Record<string,number>; status:string; emergency_stop:boolean; rows:Row[]; logs:string[]; watchlist:Watch; strategy:Config; intervals:string[]}
 type Bar = {event?:{state:string; signal:Signal; price:number}|null;
   rsi?:number|null; adx?:number|null; plus_di?:number|null; minus_di?:number|null; atr?:number|null;
-  interval?:number; gg_trend_line?:number|null; previous_daily_close?:number|null; expected_move?:number|null; support?:number|null; resistance?:number|null; start:number; open:number; high:number; low:number; close:number; ema_fast:number; ema_slow:number; ema_major:number; vwap:number|null}
+  interval?:number; previous_daily_close?:number|null; expected_move?:number|null; support?:number|null; resistance?:number|null; start:number; open:number; high:number; low:number; close:number; ema_fast:number; ema_slow:number; ema_major:number; vwap:number|null}
 type ChartData = {series:Bar[]; active:Signal|null; preview:Bar|null}
 type BingXPosition = {symbol:string; positionSide?:string; positionAmt?:string; avgPrice?:string; unrealizedProfit?:string; positionId?:string}
 type BingXSnapshot = {positions:BingXPosition[]; balances:unknown; open_orders:unknown; position_mode:unknown}
@@ -83,7 +83,6 @@ function TradeState({row}: {row: Row}) {
 
 const exitStates = ['EARLY EXIT', 'STOP LOSS', 'TARGET HIT', 'REVERSAL']
 const overlays = [
-  {key:'gg_trend_line',label:'GG Shot trend line',color:'#f4cb6d'},
   {key:'ema_fast', label:'Fast EMA', color:'#54cce6'},
   {key:'ema_slow', label:'Slow EMA', color:'#e8b162'},
   {key:'ema_major', label:'Major EMA', color:'#718bfc'},
@@ -118,7 +117,7 @@ function StrategyDetails({data,row,config,cashRisk,onReplay}:{
   const signal = data?.active
   const targetIndex = Number(config?.exit_target ?? 2) - 1
   const targetR = Array.isArray(config?.targets) ? config.targets[targetIndex] ?? 2 : 2
-  const stats = strategyStats(bars,config?.indicator==='GG Shot'?NaN:targetR)
+  const stats = strategyStats(bars,targetR)
   const lastEvent = bars.slice().reverse().find(bar=>bar.event)
   const price = (value:number|null|undefined) => n(value,8)
   const stopDistance = signal ? Math.abs(signal.stop - signal.price) : null
@@ -127,7 +126,6 @@ function StrategyDetails({data,row,config,cashRisk,onReplay}:{
     ['Signal candle closed',signal && row ? stamp(signal.time+intervalMs(row.interval)) : '—'],
     ['Entry',price(signal?.price)], ['Stop',price(signal?.stop)],
     ['Target 1',price(signal?.targets[0])], ['Target 2',price(signal?.targets[1])], ['Target 3',price(signal?.targets[2])],
-    ...(config?.indicator==='GG Shot' ? [['Target 4',price(signal?.targets[3])]] : []),
     ['Risk per unit',price(stopDistance)], ['Paper cash risk limit',cashRisk === undefined ? '—' : `${n(cashRisk)} USDT`],
     ['Risk-only size estimate',cashRisk !== undefined && stopDistance ? n(cashRisk/stopDistance,6) : '—'],
     ['Last event',lastEvent?.event && row ? `${lastEvent.event.state} · ${stamp(lastEvent.start+intervalMs(row.interval))}` : '—'],
@@ -158,8 +156,8 @@ function StrategyDetails({data,row,config,cashRisk,onReplay}:{
   </section>
 }
 
-function Chart({data,emptyText,gg=false,liquidity,interval,enabled,toggleLayer,openLiquidityMap}:{
-  data:ChartData|null;emptyText:string;gg?:boolean;liquidity?:{book:DepthSnapshot|null;zones:StructureZone[];error:string};
+function Chart({data,emptyText,liquidity,interval,enabled,toggleLayer,openLiquidityMap}:{
+  data:ChartData|null;emptyText:string;liquidity?:{book:DepthSnapshot|null;zones:StructureZone[];error:string};
   interval?:string;enabled?:LiquidityLayer[];toggleLayer?:(layer:LiquidityLayer)=>void;openLiquidityMap?:()=>void
 }) {
   const host = useRef<HTMLDivElement>(null)
@@ -172,7 +170,7 @@ function Chart({data,emptyText,gg=false,liquidity,interval,enabled,toggleLayer,o
   const markersRef = useRef<ISeriesMarkersPluginApi<import("lightweight-charts").Time>|null>(null)
   const lines = useRef<ISeriesApi<'Line'>[]>([])
   const previous = useRef<{series:Bar[]; preview:Bar|null; chartStyle:string; visible:string[]}|null>(null)
-  const [visible,setVisible] = useState<string[]>(gg?['gg_trend_line']:[])
+  const [visible,setVisible] = useState<string[]>([])
   const resetZoom = useRef<(() => void) | null>(null)
   const jumpToSignal = useRef<(() => void) | null>(null)
   const signal = data?.active
@@ -513,7 +511,9 @@ function App() {
   const [chartWidth,setChartWidth] = usePreference('binocular.chart.width',69)
   const [wideChart,setWideChart] = useState(false)
   const [pane,setPane] = useState('Overview')
-  const [goldSelected,setGoldSelected] = usePreference('binocular.gold.selected',false)
+  const [strategyView,setStrategyView] = usePreference('binocular.strategy.view','binocular')
+  const goldSelected = strategyView!=='binocular'
+  const nySelected = strategyView==='gold_ny_breakout'
   const [state,setState] = useState<State|null>(null)
   const [error,setError] = useState('')
   const [serviceUnavailable,setServiceUnavailable] = useState(false)
@@ -680,13 +680,10 @@ function App() {
   }
 
   function navigate(name:string,portfolio?:string) {
-    if(portfolio){
-      setGoldSelected(portfolio==='gold_asian')
-      const indicator=portfolio==='gg_shot'?'GG Shot':'Binocular'
-      if(portfolio!=='gold_asian' && state && state.strategy.indicator!==indicator){
-        void change('strategy','PUT',{...state.strategy,indicator})
-      }
-    }
+    if(portfolio)setStrategyView(portfolio)
+    if(name==='Gold Asian')setStrategyView('gold_asian_reversal')
+    if(name==='Gold New York')setStrategyView('gold_ny_breakout')
+    if(name==='Strategy' && !portfolio)setStrategyView('binocular')
     setPane(name)
     setFeedback('')
     if(name==='Watchlist' && state) {
@@ -696,10 +693,7 @@ function App() {
     if(name==='Strategy' && state) setConfig(state.strategy)
     if(name==='Execution limits' && state) setLimits(state.risk)
   }
-  const gg=state?.strategy.indicator==='GG Shot'
-  const replayGG=results?.indicator==='GG Shot'
   const configFields:Record<string,string[]> = {
-    'GG Shot':['gg_sensitivity','gg_offset','gg_level_mode','gg_exit_target'],
     General:['setup','direction','cooldown','follow_through'],
     Trend:['fast','slow','major','use_vwap','use_major'],
     Momentum:['rsi_length','rsi_long','rsi_short','adx_length','adx_min','use_volume','volume_length'],
@@ -741,20 +735,16 @@ function App() {
       {!state && !error && !serviceUnavailable && <div className="notice" role="status">Loading the local terminal…</div>}
       {pane==='Liquidity map' && state && <LiquidityMap symbols={state.watchlist.symbols} initialSymbol={symbol} initialInterval={interval} request={api}/>}
       {['Workspace','Strategy','Replay'].includes(pane) && <div className="actions">
-        <label>Strategy <select value={goldSelected?'gold_asian_volume_profile':gg?'GG Shot':'Binocular'}
-          onChange={e=>{
-            const indicator=e.target.value
-            setGoldSelected(indicator==='gold_asian_volume_profile')
-            if(state && indicator!=='gold_asian_volume_profile' && indicator!==state.strategy.indicator){
-              setResults(null);setChart(null);void change('strategy','PUT',{...state.strategy,indicator})
-            }
-          }}>
-          <option>Binocular</option><option>GG Shot</option>
-          <option value="gold_asian_volume_profile">Gold Asian Session</option>
+        <label>Strategy <select value={strategyView} onChange={e=>setStrategyView(e.target.value)}>
+          <option value="binocular">Binocular</option>
+          <option value="gold_asian_reversal">Gold Asian Reversal</option>
+          <option value="gold_ny_breakout">Gold New York Breakout</option>
         </select></label>
       </div>}
-      {goldSelected && (pane==='Workspace' || pane==='Strategy' || pane==='Replay') &&
-        <Suspense fallback={<p>Loading Gold…</p>}><GoldSession key={pane} request={api} view={pane}/></Suspense>}
+      {(pane==='Gold Asian'||pane==='Gold New York'||(goldSelected && ['Workspace','Strategy','Replay'].includes(pane))) &&
+        <Suspense fallback={<p>Loading Gold…</p>}><GoldSession key={pane+strategyView}
+          request={api} variant={nySelected?'ny':'asian'}
+          view={pane==='Replay'?'Replay':pane==='Strategy'?'Strategy':'Workspace'}/></Suspense>}
       {pane==='Workspace' && !goldSelected && <>
         <div className="actions">
           <button className="primary" disabled={!state||saving||state.emergency_stop} onClick={()=>void change('scanner/'+(running?'pause':'start'),'POST')}>{running?'Pause scanner':'Start scanner'}</button>
@@ -770,7 +760,7 @@ function App() {
               {['Price','Liquidity'].map(view=><button key={view} aria-pressed={deskView===view} onClick={()=>setDeskView(view)}>{view}</button>)}
             </div>
             {!wideChart && <label>Chart width <input aria-label="Chart panel width" type="range" min="45" max="78" value={chartWidth} onChange={e=>setChartWidth(Number(e.target.value))}/></label>}</div>
-            <Chart key={symbol+':'+interval+':'+gg} gg={gg} data={chart} liquidity={showLiquidity?deskLiquidity:undefined} interval={interval}
+            <Chart key={symbol+':'+interval} data={chart} liquidity={showLiquidity?deskLiquidity:undefined} interval={interval}
               openLiquidityMap={()=>navigate('Liquidity map')} enabled={showLiquidity?deskLayers:undefined} toggleLayer={toggleDeskLayer} emptyText={running?'Loading completed BingX candles…':'Start the scanner to load BingX candles.'}/>
           </section>
           <div className="desk-side">
@@ -835,7 +825,7 @@ function App() {
           {rows.some(item=>item.active) ? <div className="scanner-table"><table>
             <thead><tr><th>Chart</th><th>Timeframe</th><th>State</th><th>Signal price</th><th>Stop</th></tr></thead>
             <tbody>{rows.map(item=>item.active && <tr key={item.symbol+item.interval}>
-              <td><button aria-label={`Open ${item.symbol} ${item.interval} chart`} onClick={()=>{setGoldSelected(false);setSelected(item);navigate('Workspace')}}>{item.symbol}</button></td>
+              <td><button aria-label={`Open ${item.symbol} ${item.interval} chart`} onClick={()=>{setStrategyView('binocular');setSelected(item);navigate('Workspace')}}>{item.symbol}</button></td>
               <td>{item.interval}</td><td><TradeState row={item}/></td><td>{n(item.active.price,8)}</td><td>{n(item.active.stop,8)}</td>
             </tr>)}</tbody>
           </table></div> : <p>{running ? 'No active strategy calls in the loaded markets.' : 'Start the scanner to load strategy calls.'}</p>}
@@ -887,7 +877,7 @@ function App() {
               return <tr key={item}><td><input type="checkbox" aria-label={`Watch ${item}`} checked={watch.symbols.includes(item)}
                 onChange={e=>setWatch({...watch,symbols:e.target.checked?[...watch.symbols,item]:watch.symbols.filter(value=>value!==item)})}/></td>
                 <td><button aria-label={`Favorite ${item}`} aria-pressed={favorites.includes(item)} onClick={()=>setFavorites(favorites.includes(item)?favorites.filter(value=>value!==item):[...favorites,item])}>{favorites.includes(item)?'★':'☆'}</button></td>
-                <td>{state?.watchlist.symbols.includes(item) ? <button onClick={()=>{setGoldSelected(false);setSelected({symbol:item,interval:stream?.interval??state.watchlist.intervals[0]});navigate('Workspace')}}>{item}</button> : item}</td>
+                <td>{state?.watchlist.symbols.includes(item) ? <button onClick={()=>{setStrategyView('binocular');setSelected({symbol:item,interval:stream?.interval??state.watchlist.intervals[0]});navigate('Workspace')}}>{item}</button> : item}</td>
                 <td>{n(tickers[item]?.price??stream?.price,8)}</td><td>{tickers[item]?`${n(tickers[item].change,2)}%`:'—'}</td><td>{n(tickers[item]?.volume,0)}</td><td>{stream?stamp(candleClose(stream)):'—'}</td><td>{stream?.status??'—'}</td><td>{stream?.interval??'—'}</td></tr>
             })}</tbody></table></div>
         <div className="watch-actions" aria-label="Timeframe presets">
@@ -917,8 +907,8 @@ function App() {
         <Tabs items={Object.keys(configFields)} selected={configGroup} onChange={setConfigGroup} label="Strategy settings"/>
         <div className="fields">{Object.entries(config).filter(([key])=>configFields[configGroup]?.includes(key)).map(([key,value])=><label key={key}>{key.replaceAll('_',' ')}
         {typeof value==='boolean'?<input type="checkbox" checked={value} onChange={e=>setConfig({...config,[key]:e.target.checked})}/>:
-          ['setup','direction','gg_level_mode'].includes(key)?<select value={String(value)} onChange={e=>setConfig({...config,[key]:e.target.value})}>
-          {({setup:['Breakout','EMA reclaim'],direction:['Both','Long only','Short only'],gg_level_mode:['ATR','Percentage']}[key]??[]).map(v=><option key={v}>{v}</option>)}</select>:
+          ['setup','direction'].includes(key)?<select value={String(value)} onChange={e=>setConfig({...config,[key]:e.target.value})}>
+          {({setup:['Breakout','EMA reclaim'],direction:['Both','Long only','Short only']}[key]??[]).map(v=><option key={v}>{v}</option>)}</select>:
           Array.isArray(value)?<span className="targets">{value.map((v,i)=><input key={i} aria-label={'Target '+(i+1)} type="number" min=".1" step=".1" value={v} onChange={e=>setConfig({...config,[key]:value.map((old,j)=>j===i?Number(e.target.value):old)})}/>)}</span>:
           <input type="number" step="any" value={String(value)} onChange={e=>setConfig({...config,[key]:Number(e.target.value)})}/>}
         </label>)}</div><button disabled={saving} onClick={()=>void change('strategy','PUT',config)}>Apply strategy configuration</button></section>}
@@ -959,7 +949,7 @@ function App() {
           <button disabled={cursor>=results.enabled.series.length} onClick={()=>{setPlaying(false);setCursor(cursor+1)}}>Step</button>
           <label>Speed <select value={speed} onChange={e=>setSpeed(Number(e.target.value))}>{[1,4,12].map(value=><option key={value} value={value}>{value} bars/sec</option>)}</select></label>
           <input aria-label="Replay candle" type="range" min="1" max={Math.max(1,results.enabled.series.length)} value={cursor} onChange={e=>{setPlaying(false);setCursor(Number(e.target.value))}}/></div>
-        <Chart key={results.indicator} data={{series:results.enabled.series.slice(0,cursor),active:null,preview:null}} emptyText="No replay candles" interval={interval} gg={replayGG}/>
+        <Chart key={results.indicator} data={{series:results.enabled.series.slice(0,cursor),active:null,preview:null}} emptyText="No replay candles" interval={interval}/>
         <EquityCurve values={results.enabled.equity_curve}/>
         <h2>Completed trades</h2>
         {results.enabled.trades.length ? <table><thead><tr><th>Time</th><th>Exit</th><th>P&L</th><th>Fees</th><th>Funding</th></tr></thead>
@@ -978,7 +968,7 @@ function App() {
       </section>}
       {pane==='Open orders' && <section className="panel settings"><h2>BingX open orders</h2><button disabled={busy} onClick={()=>void readAccount()}>Refresh open orders</button>{account && <ExchangeOrders orders={account.open_orders}/>}</section>}
       {pane==='Trade history' && state && <section className="panel settings"><h2>Closed paper trades</h2><PaperRows items={state.account.orders.filter(item=>item.exit_fill!==undefined && item.state!=='PARTIAL EXIT')}/></section>}
-      {['Overview','Portfolio overview','System health'].includes(pane) && <Suspense fallback={<p>Loading portfolios…</p>}><Portfolios request={api} view={pane} navigate={navigate}/></Suspense>}
+      {['Overview','Portfolio overview','System health','Legacy archive'].includes(pane) && <Suspense fallback={<p>Loading portfolios…</p>}><Portfolios request={api} view={pane} navigate={navigate}/></Suspense>}
       {pane==='Telegram' && <Suspense fallback={<p>Loading Telegram settings…</p>}><TelegramSettings request={api}/></Suspense>}
       {pane==='Preferences' && <LiquidityPreferences symbols={state?.watchlist.symbols??[]}/>}
       {pane==='Execution limits' && limits && <section className="panel settings additional"><h2>Paper execution limits</h2>

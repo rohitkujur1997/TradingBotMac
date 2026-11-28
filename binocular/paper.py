@@ -5,8 +5,8 @@ from math import isfinite
 import sqlite3
 
 from .domain import Candle
-from .gold import GOLD, MINUTE, morning_direction, session_levels, update_signal
-from .portfolio import BINOCULAR, GG_SHOT, performance
+from .gold import morning_direction
+from .portfolio import BINOCULAR, GOLD_ASIAN, GOLD_NY, performance
 from .strategy import DAY
 
 
@@ -59,7 +59,6 @@ class Paper:
         self.metrics_cache = None
         self.position_table, self.order_table = {
             BINOCULAR: ("paper_position", "paper_order"),
-            GG_SHOT: ("gg_paper_position", "gg_paper_order"),
         }[portfolio]
         # Allow the standalone in-memory paper engine used by the replay tests.
         if portfolio == BINOCULAR:
@@ -76,7 +75,10 @@ class Paper:
 
     def orders(self):
         return [json.loads(row[0]) for row in self.db.execute(
-            f"SELECT payload FROM {self.order_table} ORDER BY rowid DESC LIMIT 250")]
+            f"""SELECT payload FROM {self.order_table}
+                WHERE COALESCE(json_array_length(payload,'$.targets'),0) != 4
+                AND COALESCE(json_extract(payload,'$.portfolio_id'),'') != 'gg_shot'
+                ORDER BY rowid DESC LIMIT 250""")]
 
     def order(self, symbol, interval, candle, event, now, contract, config=None):
         action = event["state"]
@@ -84,13 +86,15 @@ class Paper:
             return
         signal = event["signal"]
         stamp = candle["start"] + candle["interval"]
-        identifier = f"{symbol}:{interval}:{event['time']}:{action}"
+        legacy_identifier = f"{symbol}:{interval}:{event['time']}:{action}"
+        identifier = f"{self.portfolio}:{legacy_identifier}"
         direction = signal["side"]
         rules = self.risk
         slippage = adverse_fraction(rules.slippage_bps, rules.spread_bps)
         fee = rules.fee_bps / 10_000
         with self.db:
-            if self.db.execute(f"SELECT 1 FROM {self.order_table} WHERE id=?", (identifier,)).fetchone():
+            if self.db.execute(f"SELECT 1 FROM {self.order_table} WHERE id IN (?,?)",
+                               (identifier, legacy_identifier)).fetchone():
                 return
             current = self.position(symbol)
             pnl = 0.
@@ -125,7 +129,7 @@ class Paper:
                 per_unit_risk = abs(fill - signal["stop"]) + fee * (fill + signal["stop"])
                 if per_unit_risk <= 0 or (fill - signal["stop"]) * direction <= 0:
                     return "Stop is invalid after modeled costs"
-                trade_budget = rules.cash_risk if self.portfolio == GG_SHOT else min(rules.cash_risk, rules.daily_loss + realized)
+                trade_budget = min(rules.cash_risk, rules.daily_loss + realized)
                 quantity = min(trade_budget / per_unit_risk,
                                (min(balance, rules.max_margin) * rules.leverage - exposure) / fill,
                                (rules.max_exposure - exposure) / fill)
@@ -141,8 +145,8 @@ class Paper:
                                signal_price=signal["price"], fill_price=fill, stop=signal["stop"],
                                targets=signal["targets"], quantity=quantity,
                                portfolio_id=self.portfolio, entry_id=identifier,
-                               exit_target=config.effective_exit_target if config else 2,
-                               follow_through=config.effective_follow_through if config else True,
+                               exit_target=config.exit_target if config else 2,
+                               follow_through=config.follow_through if config else True,
                                adverse=slippage, fee_rate=fee, partial_fraction=rules.partial_fraction,
                                trailing_pct=rules.trailing_pct,
                                watermark=stamp,
@@ -179,6 +183,8 @@ class Paper:
                         (json.dumps(position), symbol))
 
     def settle(self, symbol, interval, candle, now):
+        if candle["start"] + candle["interval"] > now:
+            return
         position = self.position(symbol)
         if not position or position["interval"] != interval or candle["start"] < position.get("watermark", position["time"]):
             return
@@ -189,7 +195,7 @@ class Paper:
         target = position["targets"][position.get("exit_target", 2) - 1]
         close = candle["close"]
         if candle["low"] <= stop if side == 1 else candle["high"] >= stop:
-            gap_open = stop if self.portfolio == GG_SHOT else candle.get("open", stop)
+            gap_open = candle.get("open", stop)
             state, price = "STOP LOSS", min(stop, gap_open) if side == 1 else max(stop, gap_open)
         elif not position.get("partial") and (candle["high"] >= target if side == 1 else candle["low"] <= target):
             state = "PARTIAL EXIT" if position.get("partial_fraction") else "TARGET HIT"
@@ -209,7 +215,7 @@ class Paper:
                 self.save_position(symbol, position)
                 if trail is not None:
                     stamp = position["watermark"]
-                    identifier = f"{symbol}:{interval}:{candle['start']}:TRAIL STOP"
+                    identifier = f"{self.portfolio}:{symbol}:{interval}:{candle['start']}:TRAIL STOP"
                     event = {**position, "id": identifier, "state": "TRAIL STOP", "time": stamp}
                     self.db.execute(f"INSERT OR IGNORE INTO {self.order_table} VALUES (?,?,?,?)",
                                     (identifier, stamp // DAY, 0., json.dumps(event)))
@@ -249,42 +255,46 @@ class Paper:
 class GoldPaper:
     """Gold's isolated virtual account, shared by the scanner and chronological replay."""
 
-    def __init__(self, db):
+    def __init__(self, db, portfolio=GOLD_ASIAN):
         self.db = db
+        self.state_table, self.event_table, self.candle_table = {
+            GOLD_ASIAN: ("gold_state", "gold_event", "gold_candle"),
+            GOLD_NY: ("ny_gold_state", "ny_gold_event", "ny_gold_candle"),
+        }[portfolio]
         self.metrics_cache = None
 
     def load(self):
-        row = self.db.execute("SELECT payload FROM gold_state WHERE id=1").fetchone()
+        row = self.db.execute(f"SELECT payload FROM {self.state_table} WHERE id=1").fetchone()
         return json.loads(row[0]) if row else {}
 
     def commit(self, state, events=(), *, candle=None):
         with self.db:
             for event in events:
-                self.db.execute("INSERT INTO gold_event VALUES (?,?,?,?)",
+                self.db.execute(f"INSERT INTO {self.event_table} VALUES (?,?,?,?)",
                                 (event["id"], event["session"], event["time"], json.dumps(event)))
             if candle:
                 symbol = state["market_symbol"]
-                self.db.execute("INSERT OR REPLACE INTO gold_candle VALUES (?,?,?)",
+                self.db.execute(f"INSERT OR REPLACE INTO {self.candle_table} VALUES (?,?,?)",
                                 (symbol, candle.start, json.dumps(asdict(candle))))
-                self.db.execute("DELETE FROM gold_candle WHERE symbol=? AND start < ?",
+                self.db.execute(f"DELETE FROM {self.candle_table} WHERE symbol=? AND start < ?",
                                 (symbol, candle.end - 600 * candle.interval))
-            self.db.execute("INSERT OR REPLACE INTO gold_state VALUES (1,?)", (json.dumps(state),))
+            self.db.execute(f"INSERT OR REPLACE INTO {self.state_table} VALUES (1,?)", (json.dumps(state),))
 
     def performance(self, starting_balance):
-        last = self.db.execute("SELECT MAX(rowid) FROM gold_event").fetchone()[0]
+        last = self.db.execute(f"SELECT MAX(rowid) FROM {self.event_table}").fetchone()[0]
         key = last, starting_balance
         if self.metrics_cache is None or self.metrics_cache[0] != key:
-            rows = self.db.execute("SELECT payload FROM gold_event ORDER BY rowid")
+            rows = self.db.execute(f"SELECT payload FROM {self.event_table} ORDER BY rowid")
             self.metrics_cache = key, performance((json.loads(row[0]) for row in rows), starting_balance, gold=True)
         return self.metrics_cache[1]
 
     def candles(self, symbol):
         return [json.loads(row[0]) for row in self.db.execute(
-            "SELECT payload FROM gold_candle WHERE symbol=? ORDER BY start", (symbol,))]
+            f"SELECT payload FROM {self.candle_table} WHERE symbol=? ORDER BY start", (symbol,))]
 
     def events(self, limit=200):
         return [json.loads(row[0]) for row in self.db.execute(
-            "SELECT payload FROM gold_event ORDER BY stamp DESC, rowid DESC LIMIT ?", (limit,))]
+            f"SELECT payload FROM {self.event_table} ORDER BY stamp DESC, rowid DESC LIMIT ?", (limit,))]
 
     @staticmethod
     def fill(price, side, config):
@@ -292,7 +302,7 @@ class GoldPaper:
 
     @classmethod
     def step(cls, state, candle, bounds, config, *, eligible=True, funding=()):
-        if (candle.interval != MINUTE or candle.start % MINUTE
+        if (candle.interval != config.candle_interval or candle.start % config.candle_interval
                 or candle.end <= state.get("cursor", 0)):
             return []
         day = config.local(candle.start).date().isoformat()
@@ -304,7 +314,7 @@ class GoldPaper:
             raise ValueError("Open Gold position requires missing minute recovery")
         if new_session:
             state.update(session=day, session_start=session_start, bars=[], ranges=[], levels=None, extreme=None,
-                         closes=0, trades=0, daily=0., gap=False, previous_close=None, morning_side=None)
+                         closes=0, breakout_side=0, trades=0, daily=0., gap=False, previous_close=None, morning_side=None)
         elif not contiguous:
             state.update(gap=state["gap"] or (bounds is not None and candle.start > session_start), ranges=[],
                          previous_close=None, extreme=None, closes=0)
@@ -314,7 +324,7 @@ class GoldPaper:
         events = []
 
         def record(kind, **fields):
-            event = dict(id=f"{GOLD}:{day}:{candle.start}:{len(events)}",
+            event = dict(id=f"{config.strategy_id}:{day}:{candle.start}:{len(events)}",
                          session=day, time=candle.end, kind=kind, **fields)
             events.append(event)
             state["realized"] += event.get("pnl", 0)
@@ -375,7 +385,7 @@ class GoldPaper:
         start, profile_start, profile_end, signal_end = bounds
         if start <= candle.start < profile_end:
             state["bars"].append(asdict(candle))
-            if candle.end == profile_start:
+            if config.morning_reversal and candle.end == profile_start:
                 try:
                     state["morning_side"] = morning_direction([Candle(**row) for row in state["bars"]],
                                                              start, profile_start, config)
@@ -383,7 +393,7 @@ class GoldPaper:
                     state["morning_side"] = None
             if candle.end == profile_end:
                 try:
-                    state["levels"] = session_levels([Candle(**row) for row in state["bars"]], bounds, config)
+                    state["levels"] = config.levels([Candle(**row) for row in state["bars"]], bounds)
                 except ValueError as error:
                     record("Profile unavailable", reason=str(error))
                 state["bars"] = []
@@ -391,9 +401,9 @@ class GoldPaper:
                 or state["gap"] or not state["levels"]):
             return events
         signal_state = {**state, **state["levels"]}
-        signals, signal = update_signal(signal_state, candle, config)
-        for key in ("extreme", "closes"):
-            state[key] = signal_state[key]
+        signals, signal = config.signal(signal_state, candle)
+        for key in ("extreme", "closes", "breakout_side"):
+            state[key] = signal_state.get(key, 0 if key == "breakout_side" else None)
         for item in signals:
             record(**item)
         if not signal:
@@ -413,17 +423,20 @@ class GoldPaper:
             record("Entry skipped", reason="Paper drawdown limit reached")
         elif state["trades"] >= config.max_trades or min(equity, remaining_loss) <= 0:
             record("Entry skipped", reason="Session risk limit")
-        elif stop <= 0 or side * (fill - stop) <= 0 or min(risk, reward) <= 0:
+        elif min(stop, target) <= 0 or side * (fill - stop) <= 0 or min(risk, reward) <= 0:
             record("Entry skipped", reason="Invalid stop or nonpositive net reward")
+        elif reward / risk < config.min_reward_risk:
+            record("Entry skipped", reason="Net reward-to-risk below configured minimum")
         else:
-            quantity = min(equity * config.risk_fraction / risk, remaining_loss / risk, equity / fill)
+            quantity = min(equity * config.risk_fraction / risk, remaining_loss / risk,
+                           equity * config.leverage / fill)
             fee = fill * quantity * fee_rate
             record("Entry", fill=fill, price=candle.close, side=side, quantity=quantity,
                    stop=stop, target=target, fee=fee, pnl=-fee,
                    slippage=quantity * candle.close * config.slippage_bps / 10_000,
                    spread=quantity * candle.close * config.spread_bps / 20_000)
             state["position"] = dict(**signal, fill=fill, quantity=quantity, costs=costs,
-                                     partial=False, trade_pnl=-fee, entry_id=events[-1]["id"])
+                                     partial=False, trade_pnl=-fee, opened_at=candle.end, entry_id=events[-1]["id"])
             state["trades"] += 1
         return events
 
