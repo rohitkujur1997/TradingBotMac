@@ -320,14 +320,30 @@ def test_terminal_pages_load_from_local_services(tmp_path, monkeypatch):
         assert linked.json()["positions"][0]["positionAmt"] == "0.1"
 
 
-def test_strategy_switch_persists_and_uses_gg_defaults(tmp_path, monkeypatch):
-    monkeypatch.setenv("BINOCULAR_DB", str(tmp_path / "strategy-switch.sqlite"))
+def test_retired_gg_shot_settings_migrate_without_changing_paper_history(tmp_path, monkeypatch):
+    import json
+    from binocular.persistence import database_session
+
+    path = tmp_path / "strategy-migration.sqlite"
+    monkeypatch.setenv("BINOCULAR_DB", str(path))
+    with database_session(path) as database:
+        db = database.driver_connection
+        order = {"id": "previous-short", "state": "SHORT", "fill_price": 100, "targets": [90, 80, 70, 60]}
+        with db:
+            db.execute("UPDATE alembic_version SET version_num='0003'")
+            db.execute("INSERT INTO settings VALUES (?,?)",
+                       ("strategy", json.dumps({"indicator": "GG Shot", "gg_sensitivity": 50,
+                                                "gg_exit_target": 4, "breakout": 12})))
+            db.execute("INSERT INTO paper_order VALUES (?,?,?,?)",
+                       (order["id"], 1, 0, json.dumps(order)))
     with TestClient(app, base_url="http://localhost") as client:
-        response = client.put("/api/strategy", json={"indicator": "GG Shot"})
-        assert response.is_success
-        assert response.json()["strategy"]["gg_sensitivity"] == 100
-    with TestClient(app, base_url="http://localhost") as client:
-        assert client.get("/api/state").json()["strategy"]["indicator"] == "GG Shot"
+        state = client.get("/api/state").json()
+        assert state["strategy"]["indicator"] == "Binocular"
+        assert state["strategy"]["breakout"] == 12
+        assert "gg_sensitivity" not in state["strategy"]
+        assert state["account"]["orders"] == [order]
+        assert client.put("/api/strategy", json={"indicator": "GG Shot"}).status_code == 422
+        assert client.get("/api/backtest/BTC-USDT/1m", params={"indicator": "GG Shot"}).status_code == 422
 
 
 def test_missing_keychain_item_has_actionable_error(tmp_path, monkeypatch):
@@ -403,3 +419,31 @@ def test_risk_calculator_prices_costs_without_changing_execution_settings(tmp_pa
         assert result.json()["estimated_risk"] > 10
         assert client.post("/api/risk/quote", json={**form, "stop": 101}).status_code == 422
         assert client.get("/api/state").json()["risk"] == original
+
+
+def test_gold_daily_scanner_warms_up_after_archived_gaps():
+    import asyncio
+
+    from binocular.api import Scanner
+    from binocular.bingx import GOLD_CONTRACT
+    from binocular.domain import Candle
+    from binocular.strategy import DAY
+
+    candles = [Candle(day * DAY, DAY, 100, 101, 99, 100, 1) for day in (0, 2, 3, 4)]
+
+    class Exchange:
+        async def time(self):
+            return 5 * DAY
+
+        async def candles(self, symbol, interval, **bounds):
+            assert (symbol, interval) == (GOLD_CONTRACT, "1d")
+            assert "startTime" not in bounds
+            return candles
+
+    async def check():
+        scanner = object.__new__(Scanner)
+        scanner.exchange = Exchange()
+        rows, _ = await scanner.history(GOLD_CONTRACT, "1d", recent_contiguous=True)
+        assert rows == candles[1:]
+
+    asyncio.run(check())

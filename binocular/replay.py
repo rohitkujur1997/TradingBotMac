@@ -1,25 +1,34 @@
+from collections import defaultdict
 from dataclasses import asdict, replace
+from datetime import timedelta
 from math import sqrt
 from statistics import mean, stdev
 
-import numpy as np
-import pandas as pd
-
+from .gold import MINUTE
+from .paper import GoldPaper
 from .strategy import Strategy
+
+
+def replay_candles(candles, end=None):
+    """Traverse candles up to an exclusive replay boundary."""
+    for candle in candles:
+        if end is not None and candle.start >= end:
+            break
+        yield candle
 
 
 def replay(candles, config, *, start=0, fee_bps=5, slippage_bps=2, quantity=1,
            equity=1000, funding=(), daily=None, end=None, entry_filter=None):
     """Apply the source event sequence and separately price simulated fills."""
+    import numpy as np
+
     engine = Strategy(config)
     engine.external_daily = daily or {}
     positions = None
     trades, series = [], []
     adverse = slippage_bps / 10_000
     fee = fee_bps / 10_000
-    for candle in candles:
-        if end is not None and candle.start >= end:
-            break
+    for candle in replay_candles(candles, end):
         event = engine.update(candle, candle.end)
         series.append({**asdict(candle), **engine.indicators,
                        "event": asdict(event) if event else None})
@@ -57,6 +66,8 @@ def replay(candles, config, *, start=0, fee_bps=5, slippage_bps=2, quantity=1,
     volatility = stdev(returns) if len(returns) > 1 else 0
     daily_sharpe = None
     if trades and series:
+        import pandas as pd
+
         close_times = pd.to_datetime([trade["time"] + series[-1]["interval"] for trade in trades],
                                      unit="ms", utc=True)
         daily_index = pd.date_range(
@@ -137,11 +148,8 @@ def optimize_profile(candles, config, *, evaluation_start=0, **settings):
     train_start = eligible[0].start
     validation_start = eligible[len(eligible)*3//5].start
     test_start = eligible[len(eligible)*4//5].start
-    is_gg = config.indicator == "GG Shot"
-    parameter = "gg_sensitivity" if is_gg else "atr_multiple"
-    original = getattr(config, parameter)
-    candidates = sorted({max(2, min(400, round(original*factor))) if is_gg
-                         else round(max(.1, original*factor), 3)
+    parameter = "atr_multiple"
+    candidates = sorted({round(max(.1, config.atr_multiple * factor), 3)
                          for factor in (.75, 1, 1.25)})
     training = []
     for value in candidates:
@@ -156,3 +164,80 @@ def optimize_profile(candles, config, *, evaluation_start=0, **settings):
     return dict(parameter=parameter, candidate_runs=training, winner=winner["value"],
                 validation=replay(candles, selected, start=validation_start, end=test_start, **settings)["metrics"],
                 test=replay(candles, selected, start=test_start, **settings)["metrics"])
+
+
+def replay_gold(candles, config, *, funding=(), start=None, end=None):
+    """Replay ordered closed minutes through the same Gold execution rules as the scanner."""
+    state, events, sessions = {}, [], {}
+    if start is not None and end is not None:
+        day = config.local(start).date()
+        last_day = config.local(end - 1).date()
+        while day <= last_day:
+            try:
+                bounds = config.bounds(day)
+                if bounds[0] < end and bounds[-1] > start:
+                    sessions[day.isoformat()] = dict(net_pnl=0., trades=0, status="No session data")
+            except ValueError as error:
+                sessions[day.isoformat()] = dict(net_pnl=0., trades=0, status=str(error))
+            day += timedelta(days=1)
+    funding_by_minute = defaultdict(list)
+    for stamp, mark, rate in funding:
+        funding_by_minute[stamp // MINUTE * MINUTE].append((stamp, mark, rate))
+    equity = peak = config.starting_balance
+    drawdown = consecutive = max_consecutive = 0
+    outcomes = []
+    previous = None
+    gap_count = 0
+    blocked = None
+    for candle in replay_candles(candles, end):
+        if start is not None and candle.start < start:
+            continue
+        if previous and candle.start <= previous.start:
+            raise ValueError("Replay requires chronological unique candles")
+        if previous and previous.end != candle.start:
+            gap_count += 1
+        previous = candle
+        day = config.local(candle.start).date()
+        key = day.isoformat()
+        try:
+            bounds = config.bounds(day)
+        except ValueError as error:
+            bounds = None
+            sessions.setdefault(key, dict(net_pnl=0., trades=0, status=str(error)))
+        if not state.get("position") and (bounds is None or not bounds[0] <= candle.start < bounds[-1]):
+            continue
+        summary = sessions.setdefault(key, dict(net_pnl=0., trades=0, status="Incomplete session"))
+        try:
+            updates = GoldPaper.step(state, candle, bounds, config,
+                                     funding=funding_by_minute.get(candle.start, ()))
+        except ValueError as error:
+            blocked = str(error)
+            summary["status"] = "Blocked by position data gap"
+            break
+        if bounds:
+            summary["status"] = ("Incomplete session" if state["gap"] or not state["levels"]
+                                 else "Profile available")
+        events.extend(updates)
+        for event in updates:
+            summary["net_pnl"] += event.get("pnl", 0)
+            if event["kind"] in ("Target", "Stop"):
+                pnl = event["trade_pnl"]
+                outcomes.append(pnl)
+                summary["trades"] += 1
+                consecutive = consecutive + 1 if pnl < 0 else 0
+                max_consecutive = max(consecutive, max_consecutive)
+        account = GoldPaper.account(state, config)
+        equity = account["balance"] + account["unrealized"]
+        peak = max(peak, equity)
+        drawdown = max(drawdown, peak - equity)
+    gain = sum(p for p in outcomes if p > 0)
+    loss = -sum(p for p in outcomes if p < 0)
+    count = len(outcomes)
+    return dict(events=events, sessions=sessions, candles=len(candles), gaps=gap_count,
+                blocked=blocked, account=GoldPaper.account(state, config), closed_trades=count,
+                complete_profiles=sum(row["status"] == "Profile available" for row in sessions.values()),
+                win_rate=sum(p > 0 for p in outcomes) / count if count else None,
+                profit_factor=gain / loss if loss else None, max_drawdown=drawdown,
+                net_pnl=state.get("realized", 0), ending_equity=equity,
+                expectancy=sum(outcomes) / count if count else None,
+                max_consecutive_losses=max_consecutive)

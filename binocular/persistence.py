@@ -23,3 +23,17 @@ def database_session(path: Path):
             connection.close()
     finally:
         engine.dispose()
+
+
+@contextmanager
+def backend_lock(path: Path):
+    """Keep one scanner and migration runner per local database."""
+    import fcntl
+
+    path = path.resolve()
+    with path.with_name(path.name + ".lock").open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError(f"Another Binocular backend owns {path}") from error
+        yield

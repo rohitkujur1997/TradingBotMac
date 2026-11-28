@@ -90,25 +90,23 @@ The current verification run covered the strategy event rules, indicator fixture
 ## Known limitations
 
 - The backend and desktop frontend are development builds. The native Tauri window and macOS installer have not been verified. The Python service launches separately.
-- Paper execution uses completed candles and synthetic fills. It lacks partial fills, protective order lifecycle, and explicit manual closing. Restart exit recovery is limited to available replay history. Emergency stop pauses the scanner and freezes simulated order processing until cleared and restarted.
+- Binocular paper execution uses completed candles and synthetic fills. It lacks partial fills, protective order lifecycle, and explicit manual closing. Restart exit recovery is limited to available replay history. Emergency stop pauses the scanner and freezes simulated order processing until cleared and restarted.
 - The isolated live adapter can be tested against a mock gateway. It is unconnected to the terminal and lacks a production account validator, exchange protective-order verification and lifecycle management, and account-stream reconciliation. The terminal exposes no exchange order submission routes.
-- History and outage recovery are bounded per request. Strategy state updates incrementally within a scanner session and is rebuilt after process restart. Scalable historical pagination, durable candle storage and production market-data load validation are pending.
+- History and outage recovery are bounded per request. Binocular strategy state updates incrementally within a scanner session and is rebuilt after process restart. Scalable historical pagination, durable candle storage and production market-data load validation are pending.
 - Replay offers a final 30% holdout, expanding warm-up walk-forward windows with fixed strategy settings, follow-through comparisons and historical funding when returned by BingX. Parameter fitting and full funding history validation are pending. Metrics use closed trades. The table includes per-trade Sharpe and annualized Sharpe on daily realized returns.
 
-## GG Shot indicator
+## Gold Asian Session
 
-Use the **Indicator** dropdown in Workspace to switch between **Binocular** and **GG Shot**. The selection is saved locally and used by the scanner, chart and replay. Switching rebuilds the scanner from loaded exchange history. Close existing paper positions before switching.
+Select **Gold Asian Session** in the Strategy dropdown. Open **Strategy** to edit the session and paper-risk defaults, then open **Workspace** and select **Start Gold paper trading**. Gold uses its own virtual account and can run alongside the existing scanner. The Python backend can stay running when the dashboard closes.
 
-GG Shot uses the supplied Pine script’s Dev Mode Bollinger-band trailing-line reversal, RSI gate, and four ATR or percentage target levels. Sensitivity, offset, direction, level type and the simulated full-exit target are configurable under **Strategy**. The Binocular next-candle follow-through check applies only to Binocular.
+See the [Gold strategy and LaunchAgent guide](docs/GOLD_ASIAN_SESSION.md) for the setup, exchange symbol, historical comparison, and verification results.
 
-The GG Shot profile is an adaptation, and TradingView parity has not been verified. It uses the terminal’s single full-exit simulation and conservative stop-first ordering. The Pine script’s four partial exits, same-bar position flips, named instrument presets, secondary timeframe tables and external alert integrations are outside this adaptation.
+## Telegram notifications
 
-## Liquidity Map
+Open **Settings → Telegram**. Create a bot with [BotFather](https://t.me/BotFather), open a private chat with your bot, and send it `/start`. Enter the bot token and the numeric ID of that chat, then save. The token is written to macOS Keychain. Select **Send test notification** and check **Delivery history**. Enable automatic messages after the test succeeds.
 
-Open **Market → Liquidity map** and select a watchlist contract. The three layers are independently toggleable. Hover over the chart to inspect the price, time and nearby visible depth. Use a short time window when examining the depth history.
+Telegram and its read-only commands start disabled. If you enable commands, the bot answers `/status`, `/positions`, `/today`, `/performance`, and `/help` only in the exact saved chat. Use a private chat for account information. A bot already used by a webhook or another polling client may reject command polling. Command replies show paper account data.
 
-- Order book uses public BingX 50-level snapshots. The map samples depth every two seconds and retains up to 120 snapshots per tracked contract in memory. Temporary feeds park when the page stops polling. Enable up to two contracts in Settings → Preferences to continue background recording. Visible bid and ask shares cover the published levels.
-- Estimated liquidations are hypothetical 10×, 25×, 50× and 100× scenarios based on recent public trades and an assumed 0.5% maintenance margin. These are activity-weighted price projections. BingX public trades do not disclose a trader’s actual leverage, position entry or margin.
-- Market structure uses closed BingX candles. Pivots require three candles on each side. A sweep is recorded when a later candle trades through a confirmed level and closes back inside it.
+The daily summary covers the previous Asia/Kolkata calendar day. The default delivery time is 08:00. Quiet hours suppress noncritical alerts, and equal start and end times turn quiet hours off. Tests, read-only command replies, emergency stops, connection losses, stop-loss exits, and risk alerts can pass through quiet hours.
 
-The map provides market context for manual analysis and is independent of strategy and paper execution. Configured background depth is archived locally with configurable retention. Missing intervals remain blank.
+The notification worker runs with the backend, including when it is managed by the LaunchAgent. Migration `0003` adds the notification queue and checkpoints. The queue deduplicates locally, honors Telegram rate limits, and backlogs are limited on restart. Telegram can accept a message just before a connection timeout. A retry after that ambiguous result can produce a duplicate in the chat. Paper execution and market-data processing continue independently. [Telegram Bot API](https://core.telegram.org/bots/api)

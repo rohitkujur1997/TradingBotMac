@@ -150,3 +150,10 @@ button.primary{background:#6ae3be;color:#10251e;border-color:#6ae3be;font-weight
 .liquidation-readout strong{color:#ffe1ad}
 .chart-cursor-readout{min-height:26px;padding:5px 10px;display:flex;flex-wrap:wrap;gap:4px 18px;color:var(--muted);font-size:.73rem;font-variant-numeric:tabular-nums}
 .chart-cursor-readout strong{color:#e5edf7;font-weight:600}
+.chart-view-switch{display:inline-flex;gap:3px;padding:2px;border:1px solid var(--line);border-radius:7px}
+.chart-view-switch button{padding:4px 10px;font-size:.75rem;border-color:transparent;background:transparent}
+.chart-view-switch button[aria-pressed=true]{background:#183c38;color:#92ebd6}
+.chart-viewport{padding-block:5px;border-top:1px solid var(--line)}
+.depth-key i,.structure-key i{display:inline-block;width:9px;height:3px;vertical-align:middle;border-radius:1px}
+.depth-key i:first-of-type{background:#41cdd7}.depth-key i:last-of-type{background:#ec7098}
+.structure-key i:first-of-type{background:#bca3ff}.structure-key i:last-of-type{background:#71cec7}

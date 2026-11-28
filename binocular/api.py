@@ -2,7 +2,9 @@ import asyncio
 from copy import deepcopy
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, replace
+from datetime import time as clock_time
 import json
+from time import time
 import os
 from pathlib import Path
 from time import monotonic
@@ -17,12 +19,17 @@ import truststore
 from pydantic import BaseModel, Field, field_validator
 
 from .account import AccountReader, KeychainCredentialError, keychain_credentials
-from .bingx import PublicBingX, INTERVALS, MarketSocket, market_candle, native_interval, notifications
+from .bingx import GOLD_CONTRACT, PublicBingX, INTERVALS, MarketSocket, gold_contract, market_candle, native_interval, notifications
 from .domain import Candle, aggregate
+from .gold import GoldConfig, MINUTE
+from .gold_runtime import GoldRuntime, minutes
 from .liquidity import LiquidityService, structure
+from .notifications import Notice, NotificationPreferences, NotificationService
 from .paper import Paper, Risk
-from .persistence import database_session
-from .replay import compare, compare_liquidity, optimize_profile, walk_forward
+from .telegram_keychain import TelegramKeychain, valid_token
+from .telegram_transport import TelegramTransport
+from .persistence import backend_lock, database_session
+from .replay import replay_gold, compare, compare_liquidity, optimize_profile, walk_forward
 from .risk_quote import RiskQuote
 from .strategy import Config, DAY, Strategy
 
@@ -78,6 +85,8 @@ class Scanner:
         self.status = "Paused"
         self.logs = []
         self.task = None
+        self.notice = lambda *args, **kwargs: None
+        self.needs_recovery_notice = False
 
     def load(self, key):
         row = self.database.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
@@ -95,7 +104,7 @@ class Scanner:
             self.task = None
         self.status = "Emergency stop" if self.stop else "Paused"
 
-    async def history(self, symbol, interval, *, start=None, end=None):
+    async def history(self, symbol, interval, *, start=None, end=None, recent_contiguous=False):
         native = native_interval(interval)
         stamp = await self.exchange.time()
         bounds = {"endTime": min(stamp, end) - 1 if end else stamp - 1}
@@ -107,6 +116,13 @@ class Scanner:
         rows = await self.exchange.candles(symbol, native, limit=1440, **bounds) if start is not None else await self.exchange.candles(symbol, native, **bounds)
         duration = INTERVALS[interval]
         candles = aggregate(rows, duration, stamp)
+        if recent_contiguous:
+            # Older Gold daily data predates weekend trading. Warm up on the
+            # latest uninterrupted run without treating closed days as candles.
+            for index in range(len(candles) - 1, 0, -1):
+                if candles[index - 1].end != candles[index].start:
+                    return candles[index:], stamp
+            return candles, stamp
         for first, second in zip(candles, candles[1:]):
             if first.end != second.start:
                 width = INTERVALS[native]
@@ -148,7 +164,8 @@ class Scanner:
             if not candles or candles[0].start != starts or candles[-1].end != block_end:
                 raise ValueError(f"Waiting for completed BingX candles for {symbol} {interval}")
         else:
-            candles, now = await self.history(symbol, interval)
+            candles, now = await self.history(
+                symbol, interval, recent_contiguous=symbol == GOLD_CONTRACT and interval == "1d")
         contract = self.contracts.get(symbol)
         config = self.config
         if contract and "pricePrecision" in contract:
@@ -172,6 +189,12 @@ class Scanner:
             event = engine.update(candle, now)
             series.append({**asdict(candle), **engine.indicators,
                            "event": asdict(event) if event else None})
+            if (event and event.state in ("LONG", "SHORT") and candle.end > watermark
+                    and 0 <= now - candle.end <= self.paper.risk.max_delay_ms):
+                label = "PAPER" if self.mode == "Paper" else "PAPER · scanner signal (analysis only)"
+                self.notice(Notice.SIGNAL, f"{label} · {config.indicator} {symbol} {interval} {event.state} at {event.price:g}",
+                            f"signal:{config.indicator}:{symbol}:{interval}:{event.time}:{event.state}",
+                            stamp=candle.end // 1000)
         if self.mode == "Paper":
             events = {candle["start"]: candle["event"] for candle in series}
             for candle in candles:
@@ -182,7 +205,11 @@ class Scanner:
                     self.paper.order(symbol, interval, data, event, now, contract, config)
                 if (contract and event and event["state"] in ("LONG", "SHORT")
                         and candle.end > watermark):
-                    self.paper.order(symbol, interval, data, event, now, contract, config)
+                    reason = self.paper.order(symbol, interval, data, event, now, contract, config)
+                    if reason:
+                        self.notice(Notice.RISK, f"PAPER · {symbol} {interval} entry blocked · {reason}",
+                                    f"risk:{symbol}:{interval}:{candle.end}", stamp=candle.end // 1000,
+                                    critical=True)
         self.engines[key] = engine
         self.data[key] = dict(series=series[-600:], active=asdict(engine.active) if engine.active else None)
         self.watermark[key] = candles[-1].end
@@ -199,6 +226,8 @@ class Scanner:
 
         def disconnected(error):
             nonlocal connected
+            if connected:
+                self.notice(Notice.CONNECTION, "Scanner · BingX WebSocket connection lost", critical=True)
             connected = False
             previews.clear()
             changed.set()
@@ -209,8 +238,7 @@ class Scanner:
             async for update in notifications(streams, ssl_context=self.ssl_context,
                                               on_disconnect=disconnected):
                 if update is None:
-                    connected = True
-                    session += 1
+                    shared_status(True)
                 else:
                     symbol, interval, candle = update
                     previews[symbol, interval] = candle
@@ -219,6 +247,9 @@ class Scanner:
         def shared_status(is_connected):
             nonlocal connected, session
             if is_connected:
+                if not connected:
+                    status = "restored" if session else "connected"
+                    self.notice(Notice.CONNECTION, f"Scanner · BingX WebSocket {status}")
                 connected = True
                 session += 1
                 changed.set()
@@ -263,7 +294,17 @@ class Scanner:
 
     def degraded(self, error):
         self.status = "Degraded"
-        self.logs = (self.logs + [str(error)])[-100:]
+        message = str(error)
+        self.logs = (self.logs + [message])[-100:]
+        self.needs_recovery_notice = True
+        if message.startswith(("Missing history", "No completed candles", "Waiting for completed BingX candles",
+                               "Unrecovered history", "Scanner history no longer reaches")):
+            self.notice(Notice.MISSING, f"Scanner · {message}", f"missing:{int(time()) // 900}:{message}")
+
+    def recovered(self):
+        if self.needs_recovery_notice:
+            self.notice(Notice.SCANNER, "Binocular scanner recovered")
+            self.needs_recovery_notice = False
 
     async def synchronize(self):
         self.status = "Synchronizing"
@@ -277,6 +318,7 @@ class Scanner:
                         self.degraded(error)
             if self.status == "Synchronizing":
                 self.status = "REST polling"
+                self.recovered()
         except (ValueError, httpx.HTTPError, KeyError, TypeError) as error:
             self.degraded(error)
 
@@ -295,6 +337,7 @@ class Scanner:
                         last_bucket[key] = bucket
             if len(self.data) == len(self.watchlist.symbols) * len(self.watchlist.intervals):
                 self.status = "Connected"
+                self.recovered()
         except (ValueError, httpx.HTTPError, KeyError, TypeError) as error:
             self.degraded(error)
 
@@ -303,17 +346,28 @@ class Scanner:
 async def lifespan(app):
     path = Path(os.getenv("BINOCULAR_DB", "~/Library/Application Support/BinocularTradingTerminal/settings.sqlite")).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with database_session(path) as database:
+    with backend_lock(path), database_session(path) as database:
         context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        async with httpx.AsyncClient(timeout=10, verify=context) as client:
+        async with (httpx.AsyncClient(timeout=10, verify=context) as client,
+                    httpx.AsyncClient(timeout=httpx.Timeout(8, connect=4), verify=context,
+                                      trust_env=False) as telegram_client):
             app.state.scanner = Scanner(PublicBingX(client), database.driver_connection, context)
             market_socket = MarketSocket(context)
             app.state.scanner.market_socket = market_socket
             app.state.liquidity = LiquidityService(context, market_socket, path.with_name(path.stem + "-depth.sqlite"),
                                                    app.state.scanner.load("liquidity_settings"))
+            app.state.gold = GoldRuntime(app.state.scanner, market_socket)
+            notifier = NotificationService(app.state.scanner, app.state.gold,
+                                           TelegramTransport(telegram_client), TelegramKeychain())
+            app.state.notifier = notifier
+            app.state.scanner.notice = notifier.publish
+            app.state.gold.start()
+            notifier.start()
             try:
                 yield
             finally:
+                await notifier.close()
+                await app.state.gold.close()
                 await app.state.liquidity.close()
                 await app.state.scanner.pause()
                 await market_socket.close()
@@ -353,10 +407,10 @@ async def state():
         event = last["event"]
         active = result["active"]
         status = event["state"] if event else "WAIT"
-        if active and s.config.effective_follow_through and active["time"] == last["start"]:
+        if active and s.config.follow_through and active["time"] == last["start"]:
             status = "PENDING CONFIRMATION"
         elif active and not event:
-            status = "CONFIRMED" if s.config.effective_follow_through else ("LONG" if active["side"] == 1 else "SHORT")
+            status = "CONFIRMED" if s.config.follow_through else ("LONG" if active["side"] == 1 else "SHORT")
         rows.append(dict(symbol=symbol, interval=interval, time=last["start"], trend=last["trend"],
                          rsi=last["rsi"], adx=last["adx"], status=status, active=active,
                          price=last["close"]))
@@ -455,19 +509,116 @@ async def scanner_action(action: str):
         raise HTTPException(409, "Clear emergency stop first")
     if action == "start" and (s.task is None or s.task.done()):
         s.task = asyncio.create_task(s.run())
+        s.notice(Notice.SCANNER, "Binocular scanner started")
     elif action == "stop":
         s.stop = True
         s.save("stop", "true")
         await s.pause()
+        await app.state.gold.close()
+        app.state.gold.apply(app.state.gold.config, False)
+        s.notice(Notice.SCANNER, "Binocular scanner stopped · emergency stop", critical=True)
     elif action == "reset":
         s.stop = False
         s.save("stop", "false")
         await s.pause()
     elif action == "pause":
+        running = s.task is not None and not s.task.done()
         await s.pause()
+        if running:
+            s.notice(Notice.SCANNER, "Binocular scanner paused")
     elif action != "start":
         raise HTTPException(404, "Unknown scanner action")
     return await state()
+
+
+@app.get("/api/telegram")
+async def telegram_settings():
+    return app.state.notifier.snapshot()
+
+
+@app.put("/api/telegram")
+async def save_telegram_settings(request: Request):
+    # Validate manually so neither an invalid input nor a Keychain failure can echo a secret.
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict) or not set(payload) <= {"preferences", "token"}:
+            raise ValueError
+        preferences = NotificationPreferences.model_validate(payload["preferences"])
+        token = payload.get("token")
+        if token is not None and not valid_token(token):
+            raise ValueError
+    except (TypeError, KeyError, ValueError):
+        raise HTTPException(422, "Invalid Telegram settings or bot token format") from None
+    try:
+        await app.state.notifier.configure(preferences, token)
+    except KeychainCredentialError as error:
+        raise HTTPException(409, str(error)) from None
+    return app.state.notifier.snapshot()
+
+
+@app.post("/api/telegram/test", status_code=202)
+async def test_telegram_delivery():
+    try:
+        app.state.notifier.test_notification()
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from None
+    return app.state.notifier.snapshot()
+
+
+class GoldSettings(BaseModel):
+    config: GoldConfig
+    enabled: bool
+
+
+@app.get("/api/gold")
+async def gold_state():
+    return app.state.gold.state()
+
+
+@app.put("/api/gold")
+async def gold_settings(settings: GoldSettings):
+    gold = app.state.gold
+    if settings.enabled and scanner().stop:
+        raise HTTPException(409, "Clear emergency stop before starting Gold")
+    if not settings.enabled:
+        await gold.close()
+    gold.apply(settings.config, settings.enabled)
+    gold.start()
+    return gold.state()
+
+
+@app.get("/api/gold/replay")
+async def gold_replay(start: int, end: int, candidate_profile_start: str | None = None,
+                      candidate_profile_end: str | None = None):
+    gold = app.state.gold
+    if start < 0 or start % MINUTE or end % MINUTE or not 0 < end - start <= 7 * DAY:
+        raise HTTPException(422, "Choose UTC minute boundaries within a seven-day range")
+    try:
+        now = await gold.exchange.time()
+        if end > now:
+            raise ValueError("Replay end must be in the past")
+        config = gold.config
+        market = await gold_contract(gold.exchange, config.symbol)
+        candles = await minutes(gold.exchange, market, start, end, now)
+        try:
+            funding = await gold.exchange.funding(market, start, end - 1)
+            funding_status = "BingX funding records returned" if funding else "No funding records returned"
+        except (ValueError, KeyError, TypeError, httpx.HTTPError):
+            funding, funding_status = (), "Funding unavailable"
+        baseline = replay_gold(candles, config, funding=funding, start=start, end=end)
+        result = dict(baseline=baseline, market_symbol=market, funding_status=funding_status,
+                      windows=[config.model_dump(mode="json")])
+        if candidate_profile_start or candidate_profile_end:
+            if not candidate_profile_start or not candidate_profile_end:
+                raise ValueError("Supply both candidate profile times")
+            candidate = GoldConfig(**{**config.model_dump(),
+                                      "profile_start": clock_time.fromisoformat(candidate_profile_start),
+                                      "profile_end": clock_time.fromisoformat(candidate_profile_end)})
+            result["candidate"] = replay_gold(candles, candidate, funding=funding, start=start, end=end)
+            result["windows"].append(candidate.model_dump(mode="json"))
+        return result
+    except (ValueError, KeyError, TypeError, httpx.HTTPError) as error:
+        raise HTTPException(422, str(error)) from error
 
 
 class LiquidityPreferences(BaseModel):
@@ -564,7 +715,7 @@ async def backtest(symbol: str, interval: str, out_of_sample: bool = True,
     s = scanner()
     if (start_at is None) != (end_at is None) or (start_at is not None and end_at <= start_at):
         raise HTTPException(422, "Select a start and end date in chronological order")
-    if indicator not in (None, "Binocular", "GG Shot"):
+    if indicator not in (None, "Binocular"):
         raise HTTPException(422, "Unknown strategy")
     try:
         candles, now = await s.history(symbol, interval, start=start_at, end=end_at)
@@ -580,7 +731,7 @@ async def backtest(symbol: str, interval: str, out_of_sample: bool = True,
         if not evaluation:
             raise HTTPException(422, "No completed candles in the selected range")
         start = evaluation[int(len(evaluation) * .7)].start if out_of_sample else evaluation[0].start
-        config = replace(s.config, indicator=indicator) if indicator else s.config
+        config = s.config
         assumptions = dict(daily=daily, funding=funding, equity=equity, fee_bps=fee_bps,
                            slippage_bps=slippage_bps)
         result, folds = await asyncio.to_thread(

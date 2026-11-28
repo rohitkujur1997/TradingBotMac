@@ -1,10 +1,12 @@
 import {useEffect, useRef, useState} from 'react'
 import {createRoot} from 'react-dom/client'
-import {CandlestickSeries, ColorType, CrosshairMode, LineSeries, LineType, createChart, createSeriesMarkers, type IChartApi, type Logical, type ISeriesApi, type ISeriesMarkersPluginApi, type SeriesMarker, type UTCTimestamp} from 'lightweight-charts'
+import {CandlestickSeries, ColorType, CrosshairMode, LineSeries, LineType, TickMarkType, createChart, createSeriesMarkers, type IChartApi, type Logical, type ISeriesApi, type ISeriesMarkersPluginApi, type SeriesMarker, type UTCTimestamp} from 'lightweight-charts'
 import {Shell, Tabs, usePreference} from './Shell'
 import {EquityCurve, RiskCalculator} from './AnalysisControls'
 import {ChartLiquidity, layerColors, liquidityLabels, nearbyLiquidations, type DepthSnapshot, type LiquidityLayer, type StructureZone} from './ChartLiquidity'
 import {LiquidityMap} from './LiquidityMap'
+import {GoldSession} from './GoldSession'
+import {TelegramSettings} from './TelegramSettings'
 import './style.css'
 
 type Signal = {time:number; side:number; price:number; stop:number; targets:number[]}
@@ -17,7 +19,7 @@ type Account = {balance:number; realized:number; unrealized:number; exposure:num
 type State = {subscriptions?:number; account:Account; mode:string; risk:Record<string,number>; status:string; emergency_stop:boolean; rows:Row[]; logs:string[]; watchlist:Watch; strategy:Config; intervals:string[]}
 type Bar = {event?:{state:string; signal:Signal; price:number}|null;
   rsi?:number|null; adx?:number|null; plus_di?:number|null; minus_di?:number|null; atr?:number|null;
-  interval?:number; gg_trend_line?:number|null; previous_daily_close?:number|null; expected_move?:number|null; support?:number|null; resistance?:number|null; start:number; open:number; high:number; low:number; close:number; ema_fast:number; ema_slow:number; ema_major:number; vwap:number|null}
+  interval?:number; previous_daily_close?:number|null; expected_move?:number|null; support?:number|null; resistance?:number|null; start:number; open:number; high:number; low:number; close:number; ema_fast:number; ema_slow:number; ema_major:number; vwap:number|null}
 type ChartData = {series:Bar[]; active:Signal|null; preview:Bar|null}
 type BingXPosition = {symbol:string; positionSide?:string; positionAmt?:string; avgPrice?:string; unrealizedProfit?:string; positionId?:string}
 type BingXSnapshot = {positions:BingXPosition[]; balances:unknown; open_orders:unknown; position_mode:unknown}
@@ -41,6 +43,8 @@ const intervalMs = (interval: string) => Number(interval.slice(0, -1)) * interva
 const candleClose = (row: Row) => row.time + intervalMs(row.interval)
 const stamp = (time:number) => new Date(time).toLocaleString([], {dateStyle:'short',timeStyle:'short'})
 const cursorDate = new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'medium',timeZone:'Asia/Kolkata'})
+const axisTime = new Intl.DateTimeFormat('en-GB',{hour:'2-digit',minute:'2-digit',timeZone:'Asia/Kolkata'})
+const axisDay = new Intl.DateTimeFormat('en-GB',{day:'numeric',timeZone:'Asia/Kolkata'})
 
 function candlesSinceSignal(row: Row, signal: Signal) {
   return Math.max(0, Math.round((row.time - signal.time) / intervalMs(row.interval)))
@@ -84,7 +88,6 @@ const overlays = [
   {key:'previous_daily_close', label:'Previous daily close', color:'#a0adbd'},
   {key:'support', label:'Support', color:'#58deb7'},
   {key:'resistance', label:'Resistance', color:'#fa7187'},
-  {key:'gg_trend_line', label:'GG Shot trend line', color:'#f4cb6d'},
 ] as const
 
 function strategyStats(bars: Bar[], targetR: number) {
@@ -112,7 +115,7 @@ function StrategyDetails({data,row,config,cashRisk,onReplay}:{
   const signal = data?.active
   const targetIndex = Number(config?.exit_target ?? 2) - 1
   const targetR = Array.isArray(config?.targets) ? config.targets[targetIndex] ?? 2 : 2
-  const stats = strategyStats(bars,config?.indicator==='GG Shot' ? NaN : targetR)
+  const stats = strategyStats(bars,targetR)
   const lastEvent = bars.slice().reverse().find(bar=>bar.event)
   const price = (value:number|null|undefined) => n(value,8)
   const stopDistance = signal ? Math.abs(signal.stop - signal.price) : null
@@ -121,7 +124,6 @@ function StrategyDetails({data,row,config,cashRisk,onReplay}:{
     ['Signal candle closed',signal && row ? stamp(signal.time+intervalMs(row.interval)) : '—'],
     ['Entry',price(signal?.price)], ['Stop',price(signal?.stop)],
     ['Target 1',price(signal?.targets[0])], ['Target 2',price(signal?.targets[1])], ['Target 3',price(signal?.targets[2])],
-    ...(config?.indicator==='GG Shot' ? [['Target 4',price(signal?.targets[3])]] : []),
     ['Risk per unit',price(stopDistance)], ['Paper cash risk limit',cashRisk === undefined ? '—' : `${n(cashRisk)} USDT`],
     ['Risk-only size estimate',cashRisk !== undefined && stopDistance ? n(cashRisk/stopDistance,6) : '—'],
     ['Last event',lastEvent?.event && row ? `${lastEvent.event.state} · ${stamp(lastEvent.start+intervalMs(row.interval))}` : '—'],
@@ -152,26 +154,31 @@ function StrategyDetails({data,row,config,cashRisk,onReplay}:{
   </section>
 }
 
-function Chart({data,emptyText,gg,liquidity,interval,enabled,toggleLayer}:{
-  data:ChartData|null;emptyText:string;gg:boolean;liquidity?:{book:DepthSnapshot|null;zones:StructureZone[];error:string};
-  interval?:string;enabled?:LiquidityLayer[];toggleLayer?:(layer:LiquidityLayer)=>void
+function Chart({data,emptyText,liquidity,interval,enabled,toggleLayer,openLiquidityMap}:{
+  data:ChartData|null;emptyText:string;liquidity?:{book:DepthSnapshot|null;zones:StructureZone[];error:string};
+  interval?:string;enabled?:LiquidityLayer[];toggleLayer?:(layer:LiquidityLayer)=>void;openLiquidityMap?:()=>void
 }) {
   const host = useRef<HTMLDivElement>(null)
-  const [cursorReadout,setCursorReadout] = useState<{price:number;time:number}|null>(null)
+  const [cursorReadout,setCursorReadout] = useState<{price:number;time:number;bar?:Bar}|null>(null)
   const liquidityOverlay = useRef<ChartLiquidity|null>(null)
+  const [coverage,setCoverage] = useState({book:0,estimates:0})
+  const [barCoverage,setBarCoverage] = useState({book:0,estimates:0})
   const chartRef = useRef<IChartApi|null>(null)
   const candlesRef = useRef<ISeriesApi<'Candlestick'>|null>(null)
   const markersRef = useRef<ISeriesMarkersPluginApi<import("lightweight-charts").Time>|null>(null)
   const lines = useRef<ISeriesApi<'Line'>[]>([])
-  const previous = useRef<{series:Bar[]; preview:Bar|null; visible:string[]}|null>(null)
-  const [visible,setVisible] = useState<string[]>(gg ? ['gg_trend_line'] : ['ema_fast','ema_slow','ema_major','vwap'])
+  const previous = useRef<{series:Bar[]; preview:Bar|null; chartStyle:string; visible:string[]}|null>(null)
+  const [visible,setVisible] = useState<string[]>([])
   const resetZoom = useRef<(() => void) | null>(null)
   const jumpToSignal = useRef<(() => void) | null>(null)
   const signal = data?.active
   const signalIndex = signal ? data.series.findIndex(bar => bar.start === signal.time) : -1
   const ready = !!data?.series.length
   const [decimals,setDecimals] = usePreference('binocular.chart.decimals','Auto')
-  const [fitLiquidations,setFitLiquidations] = usePreference('binocular.chart.fit_liquidations',true)
+  const [fitLiquidations,setFitLiquidations] = usePreference('binocular.chart.fit_estimates',false)
+  const [markerMode,setMarkerMode] = usePreference('binocular.chart.markers','Compact')
+  const [tradeLevels,setTradeLevels] = usePreference('binocular.chart.trade_levels',false)
+  const chartStyle = markerMode + ':' + tradeLevels
   const close = data?.series.at(-1)?.close ?? 0
   const precision = decimals==='Auto' ? (close>=1000?2:close>=1?4:close>=.01?6:8) : Number(decimals)
   const nearest = nearbyLiquidations(liquidity?.book??null)
@@ -179,13 +186,19 @@ function Chart({data,emptyText,gg,liquidity,interval,enabled,toggleLayer}:{
     if (!host.current || !ready) return
     const chart = createChart(host.current,{autoSize:true,layout:{background:{type:ColorType.Solid,color:'#111a28'},textColor:'#a5b3c7'},
       grid:{vertLines:{visible:false},horzLines:{color:'#1e2a3b'}},crosshair:{mode:CrosshairMode.Normal,vertLine:{visible:false,labelVisible:false}},
-      timeScale:{timeVisible:true,borderColor:'#26364c'},rightPriceScale:{borderColor:'#26364c'}})
+      timeScale:{timeVisible:interval!=='1d',borderColor:'#26364c',rightOffset:4,
+        tickMarkFormatter:(stamp:number|string|object,type:TickMarkType)=>{
+          if(typeof stamp!=='number' || interval==='1d')return null
+          if(type===TickMarkType.Time || type===TickMarkType.TimeWithSeconds)return axisTime.format(stamp*1000)
+          return type===TickMarkType.DayOfMonth ? axisDay.format(stamp*1000) : null
+        }},
+      rightPriceScale:{borderColor:'#26364c',scaleMargins:{top:.13,bottom:.13}}})
     const candles = chart.addSeries(CandlestickSeries,{upColor:'#43d7a9',downColor:'#fa7187',borderVisible:false,wickUpColor:'#43d7a9',wickDownColor:'#fa7187'})
     chartRef.current=chart
     candlesRef.current=candles
     liquidityOverlay.current=new ChartLiquidity()
     candles.attachPrimitive(liquidityOverlay.current)
-    markersRef.current=createSeriesMarkers(candles,[])
+    markersRef.current=createSeriesMarkers(candles,[],{autoScale:false})
     const scale=chart.timeScale()
     const crosshair:Parameters<IChartApi['subscribeCrosshairMove']>[0] = ({point})=>{
       const bars=previous.current?.series
@@ -197,12 +210,11 @@ function Chart({data,emptyText,gg,liquidity,interval,enabled,toggleLayer}:{
       const next=scale.logicalToCoordinate((closest+1) as Logical)
       if(center==null||next==null||next===center){setCursorReadout(null);return}
       const logical=closest+(point.x-center)/(next-center)
-      const index=Math.max(0,Math.min(bars.length-1,Math.floor(logical)))
-      const anchor=bars[index]
-      const after=bars[index+1] ?? previous.current?.preview
-      const gap=after && after.start>anchor.start && logical>=0 && logical<index+1
-        ? after.start-anchor.start : anchor.interval ?? (interval ? intervalMs(interval) : 60_000)
-      setCursorReadout({price,time:anchor.start+(logical-index)*gap})
+      const index=Math.round(logical)
+      const bar=bars[index] ?? (index===bars.length ? previous.current?.preview : null)
+      if(!bar){setCursorReadout(null);return}
+      setCursorReadout({price,time:bar.start,bar})
+      if(liquidityOverlay.current)setBarCoverage(liquidityOverlay.current.coverage(bar.start))
     }
     chart.subscribeCrosshairMove(crosshair)
     return ()=>{
@@ -227,18 +239,23 @@ function Chart({data,emptyText,gg,liquidity,interval,enabled,toggleLayer}:{
     const bars = preview ? [...settled,preview] : settled
     const point = (bar:Bar) => ({time:time(bar.start), open:bar.open, high:bar.high, low:bar.low, close:bar.close})
     const prior=previous.current
-    previous.current={series:settled,preview,visible}
-    if (prior?.series===settled && prior.visible===visible) {
+    previous.current={series:settled,preview,visible,chartStyle}
+    if (prior?.series===settled && prior.visible===visible && prior.chartStyle===chartStyle) {
       if (preview) candles.update(point(preview))
       else if (prior.preview) candles.setData(settled.map(point))
       return
     }
-    const previousRange=chart.timeScale().getVisibleRange()
+    const previousRange=chart.timeScale().getVisibleLogicalRange()
+    const shifted=Math.max(0,prior?.series.findIndex(bar=>bar.start===settled[0].start)??0)
+    const following=!!previousRange && !!prior && previousRange.to>=prior.series.length-1
+    const rightShift=following && prior
+      ? settled.length+(preview?1:0)-prior.series.length-(prior.preview?1:0)
+      : -shifted
     candles.setData(bars.map(point))
     for(const line of lines.current) chart.removeSeries(line)
     lines.current=[]
     const addLine: typeof chart.addSeries<"Line"> = (definition,options,pane) => {
-      const line=chart.addSeries(definition,{...options,priceFormat:{type:'price',precision,minMove:10**-precision}},pane)
+      const line=chart.addSeries(definition,{...options,autoscaleInfoProvider:()=>null,priceFormat:{type:'price',precision,minMove:10**-precision}},pane)
       lines.current.push(line)
       return line
     }
@@ -259,7 +276,7 @@ function Chart({data,emptyText,gg,liquidity,interval,enabled,toggleLayer}:{
     }
     const markers: SeriesMarker<UTCTimestamp>[] = settled.flatMap<SeriesMarker<UTCTimestamp>>(bar => {
       const event = bar.event
-      if (!event) return []
+      if (!event || markerMode==='Off' || (markerMode==='Compact' && event.state==='CONFIRMED')) return []
       const isLong = event.signal.side === 1
       const direction = isLong ? 'LONG' : 'SHORT'
       const position = isLong ? 'belowBar' : 'aboveBar'
@@ -284,7 +301,8 @@ function Chart({data,emptyText,gg,liquidity,interval,enabled,toggleLayer}:{
           return []
       }
     })
-    markersRef.current?.setMarkers(markers)
+    markersRef.current?.setMarkers(markerMode==='Compact'
+      ? markers.map(({text:_,...marker})=>({...marker,size:.7})) : markers)
 
     if (signal && signalIndex >= 0) {
       jumpToSignal.current = () => chart.timeScale().setVisibleLogicalRange({
@@ -293,29 +311,37 @@ function Chart({data,emptyText,gg,liquidity,interval,enabled,toggleLayer}:{
       })
     }
 
-    const lastExit = settled.slice().reverse().find(bar =>
-      exitStates.includes(bar.event?.state ?? ''))
-    const shown = signal ?? lastExit?.event?.signal
-    if (shown) {
-      const ending = signal ? bars[bars.length - 1].start : lastExit?.start
-      const span = bars.filter(bar => bar.start >= shown.time && (ending === undefined || bar.start <= ending))
-      const levels: [number, string, string][] = [[shown.price, 'Entry', '#ffffff'], [shown.stop, 'Stop', '#fa7187']]
-      if (signal) shown.targets.forEach((price, index) => levels.push([price, `T${index + 1}`, '#43d7a9']))
+    if (tradeLevels && signal) {
+      const span = bars.filter(bar => bar.start >= signal.time)
+      const levels: [number, string, string][] = [[signal.price, 'Entry', '#ffffff'], [signal.stop, 'Stop', '#fa7187']]
+      signal.targets.forEach((price, index) => levels.push([price, `T${index + 1}`, '#43d7a9']))
       levels.forEach(([value, title, color]) => {
         const line = addLine(LineSeries, {color, title, lineWidth: 1,
-          lastValueVisible: !!signal, priceLineVisible: false, crosshairMarkerVisible: false,
+          lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: false,
           pointMarkersVisible: span.length === 1})
         line.setData(span.map(bar => ({time: time(bar.start), value})))
       })
     }
-    resetZoom.current = () => chart.timeScale().setVisibleLogicalRange({from:Math.max(0,bars.length-90),to:bars.length+4})
+    resetZoom.current = () => {
+      chart.priceScale('right').applyOptions({autoScale:true})
+      chart.timeScale().setVisibleLogicalRange({from:Math.max(0,bars.length-64),to:bars.length+4})
+    }
     if (!prior) resetZoom.current()
-    else if (previousRange) chart.timeScale().setVisibleRange(previousRange)
-  },[data, signal, signalIndex, visible, precision])
+    else if (previousRange) chart.timeScale().setVisibleLogicalRange({
+      from:previousRange.from+rightShift,to:previousRange.to+rightShift,
+    })
+  },[data, signal, signalIndex, visible, precision, chartStyle, markerMode, tradeLevels])
   useEffect(()=>{
-    liquidityOverlay.current?.update(liquidity?.book??null,liquidity?.zones??[],data?.series??[],
-      interval ? intervalMs(interval) : 0,enabled??[],fitLiquidations)
-  },[liquidity,data?.series,interval,enabled,fitLiquidations])
+    const completed=data?.series??[]
+    const bars=data?.preview && data.preview.start>(completed.at(-1)?.start??0) ? [...completed,data.preview] : completed
+    const overlay=liquidityOverlay.current
+    if(overlay){
+      overlay.update(liquidity?.book??null,liquidity?.zones??[],bars,
+        interval ? intervalMs(interval) : 0,enabled??[],fitLiquidations)
+      const next=overlay.coverage()
+      setCoverage(current=>current.book===next.book && current.estimates===next.estimates ? current : next)
+    }
+  },[liquidity,data?.series,data?.preview,interval,enabled,fitLiquidations])
   return <>
     <details className="chart-overlay-menu"><summary>Indicators and overlays</summary>
     <div className="chart-tools" role="group" aria-label="Chart overlays">
@@ -328,7 +354,9 @@ function Chart({data,emptyText,gg,liquidity,interval,enabled,toggleLayer}:{
 
       <label>Price decimals <select value={decimals} onChange={e=>setDecimals(e.target.value)}>
         {['Auto','2','4','6','8','10'].map(value=><option key={value}>{value}</option>)}</select></label>
-      <button disabled={!data?.series.length} onClick={()=>resetZoom.current?.()}>Reset zoom</button>
+      <label>Signal markers <select value={markerMode} onChange={e=>setMarkerMode(e.target.value)}>
+        {['Compact','Labels','Off'].map(value=><option key={value}>{value}</option>)}</select></label>
+      <button aria-pressed={tradeLevels} onClick={()=>setTradeLevels(!tradeLevels)}>Active trade levels</button>
     </div>
     </details>
     {liquidity && <div className="chart-tools desk-liquidity-tools" role="group" aria-label="Chart liquidity layers">
@@ -337,20 +365,28 @@ function Chart({data,emptyText,gg,liquidity,interval,enabled,toggleLayer}:{
         <i style={{background:layerColors[layer]}}/>{liquidityLabels[layer]}</button>)}
       {enabled?.includes('liquidations') && <button aria-pressed={fitLiquidations}
         onClick={()=>{setFitLiquidations(!fitLiquidations);chartRef.current?.priceScale('right').applyOptions({autoScale:true})}}>Fit estimated levels</button>}
+      {openLiquidityMap && <button onClick={openLiquidityMap}>Open Liquidity Map</button>}
       <span role="status">{liquidity.error || (liquidity.book ? `Depth · ${liquidity.book.status}` : 'Connecting depth…')}</span>
     </div>}
-    {liquidity && enabled?.includes('liquidations') && <div className="liquidation-readout">
-      {nearest.map(level=><span key={level.side}>Est. {level.side} <strong>{level.price.toFixed(precision)}</strong></span>)}
-      <span>{liquidity.book?.liquidation_history?.length
-        ? `${liquidity.book.liquidation_history.length} heatmap samples · brighter means stronger modeled activity`
-        : liquidity.book?.status==='Live' ? 'Waiting for the first heatmap sample' : 'Liquidation heatmap needs live trade data to build history'}</span>
-    </div>}
+    {liquidity && enabled?.length ? <div className="liquidation-readout">
+      {enabled.includes('book') && <span className="depth-key">Bids <i/> · Asks <i/> · {coverage.book} sampled {interval} candles</span>}
+      {enabled.includes('liquidations') && <span>Estimated liquidation activity · {coverage.estimates} sampled {interval} candles</span>}
+      {enabled.includes('structure') && <span className="structure-key">Swing highs <i/> · Swing lows <i/> · Sweeps end at the closing candle</span>}
+      {enabled.includes('liquidations') && nearest.map(level=><span key={level.side}>Live est. {level.side} <strong>{level.price.toFixed(precision)}</strong></span>)}
+    </div> : null}
     <div className="chart-cursor-readout">{cursorReadout ? <>
       <span>Cursor price <strong>{cursorReadout.price.toFixed(precision)}</strong></span>
-      <span>Time <strong>{cursorDate.format(cursorReadout.time)} IST</strong></span>
-    </> : <span>Move over the chart to read price and time</span>}</div>
+      <span>Candle open <strong>{cursorDate.format(cursorReadout.time)} IST</strong></span>
+      {cursorReadout.bar && <span>O <strong>{n(cursorReadout.bar.open,precision)}</strong> H <strong>{n(cursorReadout.bar.high,precision)}</strong> L <strong>{n(cursorReadout.bar.low,precision)}</strong> C <strong>{n(cursorReadout.bar.close,precision)}</strong></span>}
+      {cursorReadout.bar?.event && <span><strong>{cursorReadout.bar.event.state}</strong></span>}
+      {cursorReadout.bar && liquidity && enabled?.includes('book') && <span>Depth samples <strong>{barCoverage.book}</strong></span>}
+      {cursorReadout.bar && liquidity && enabled?.includes('liquidations') && <span>Estimate samples <strong>{barCoverage.estimates}</strong></span>}
+    </> : <span>{interval==='1d' ? 'Daily candles · UTC' : 'Chart time · IST'}</span>}</div>
     <div className="chart" ref={host}>{!data?.series.length && <p>{emptyText}</p>}</div>
-    {!signal && data?.series.some(bar=>exitStates.includes(bar.event?.state ?? '')) && <div className="chart-origin">Entry and stop shown for the last completed call</div>}
+    {ready && <div className="chart-tools chart-viewport"><button onClick={()=>{
+      setFitLiquidations(false)
+      resetZoom.current?.()
+    }}>Fit candles</button></div>}
     {signal && <div className="chart-origin">{signalIndex >= 0
       ? <button onClick={()=>jumpToSignal.current?.()}>Go to signal candle</button>
       : <span>The signal candle is outside the loaded chart history.</span>}</div>}
@@ -372,42 +408,46 @@ function ExchangeOrders({orders}:{orders:unknown}) {
     <tbody>{records.map((record,index)=><tr key={index}>{fields.map(field=><td key={field}>{String(record[field]??'—')}</td>)}</tr>)}</tbody></table>
 }
 function useDeskLiquidity(symbol:string|undefined, interval:string|undefined, includeHeatmap:boolean, includeStructure:boolean) {
-  const [book,setBook] = useState<DepthSnapshot|null>(null)
-  const [zones,setZones] = useState<StructureZone[]>([])
-  const [error,setError] = useState('')
+  const minutes=interval ? Math.min(10080,Math.max(20,Math.ceil(64*intervalMs(interval)/60_000))) : 20
+  const bookPath=symbol ? `liquidity/${symbol}${includeHeatmap?`?minutes=${minutes}`:'?latest=true'}` : null
+  const structurePath=symbol && interval && includeStructure ? `liquidity/${symbol}/${interval}/structure` : null
+  const [depth,setDepth] = useState<{path:string;book:DepthSnapshot|null;error:string}|null>(null)
+  const [structure,setStructure] = useState<{path:string;zones:StructureZone[]}|null>(null)
   useEffect(()=>{
-    setBook(null)
-    setError('')
-    if(!symbol)return
+    if(!bookPath)return
     const controller=new AbortController()
     let timer:number
     const load=async()=>{
       try {
-        const value=await api<DepthSnapshot>(`liquidity/${symbol}${includeHeatmap?'':'?latest=true'}`,'GET',undefined,controller.signal)
-        if(!controller.signal.aborted){setBook(value);setError('')}
-      } catch{if(!controller.signal.aborted)setError('Depth unavailable')}
-      if(!controller.signal.aborted)timer=window.setTimeout(load,3000)
+        const book=await api<DepthSnapshot>(bookPath,'GET',undefined,controller.signal)
+        if(!controller.signal.aborted)setDepth({path:bookPath,book,error:''})
+      } catch{
+        if(!controller.signal.aborted)setDepth({path:bookPath,book:null,error:'Depth unavailable'})
+      }
+      if(!controller.signal.aborted)timer=window.setTimeout(load,includeHeatmap?5000:3000)
     }
     void load()
     return ()=>{controller.abort();window.clearTimeout(timer)}
-  },[symbol,includeHeatmap])
+  },[bookPath,includeHeatmap])
 
   useEffect(()=>{
-    setZones([])
-    if(!symbol || !interval || !includeStructure)return
+    if(!structurePath)return
     const controller=new AbortController()
     let timer:number
     const load=async()=>{
       try {
-        const result=await api<{zones:StructureZone[]}>(`liquidity/${symbol}/${interval}/structure`,'GET',undefined,controller.signal)
-        if(!controller.signal.aborted)setZones(result.zones)
-      } catch {if(!controller.signal.aborted)setZones([])}
+        const result=await api<{zones:StructureZone[]}>(structurePath,'GET',undefined,controller.signal)
+        if(!controller.signal.aborted)setStructure({path:structurePath,zones:result.zones})
+      } catch {
+        if(!controller.signal.aborted)setStructure({path:structurePath,zones:[]})
+      }
       if(!controller.signal.aborted)timer=window.setTimeout(load,30_000)
     }
     void load()
     return ()=>{controller.abort();window.clearTimeout(timer)}
-  },[symbol,interval,includeStructure])
-  return {book,zones,error}
+  },[structurePath])
+  return {book:depth?.path===bookPath?depth.book:null,zones:structure?.path===structurePath?structure.zones:[],
+    error:depth?.path===bookPath?depth.error:''}
 }
 
 function DeskLiquidity({book,error,detailed,showMap}:{book:DepthSnapshot|null;error:string;detailed:boolean;showMap:()=>void}) {
@@ -461,6 +501,7 @@ function LiquidityPreferences({symbols}:{symbols:string[]}) {
 
 function App() {
   const [deskLayers,setDeskLayers] = usePreference<LiquidityLayer[]>('binocular.desk.layers',['book','liquidations','structure'])
+  const [deskView,setDeskView] = usePreference('binocular.desk.chart_view','Price')
   const [sideTab,setSideTab] = useState('Scanner')
   const [blotterTab,setBlotterTab] = useState('Positions')
   const [blotterOpen,setBlotterOpen] = usePreference('binocular.blotter.open',true)
@@ -468,6 +509,7 @@ function App() {
   const [chartWidth,setChartWidth] = usePreference('binocular.chart.width',69)
   const [wideChart,setWideChart] = useState(false)
   const [pane,setPane] = useState('Workspace')
+  const [goldSelected,setGoldSelected] = usePreference('binocular.gold.selected',false)
   const [state,setState] = useState<State|null>(null)
   const [error,setError] = useState('')
   const [serviceUnavailable,setServiceUnavailable] = useState(false)
@@ -491,7 +533,7 @@ function App() {
   const [query,setQuery] = useState('')
   const [results,setResults] = useState<Replay|null>(null)
   const [out,setOut] = useState(true)
-  const [replaySettings,setReplaySettings] = useState({start:'',end:'',equity:1000,fee_bps:5,slippage_bps:2,include_funding:true,indicator:'',test_liquidity:false,liquidity_threshold:.55,optimize:false})
+  const [replaySettings,setReplaySettings] = useState({start:'',end:'',equity:1000,fee_bps:5,slippage_bps:2,include_funding:true,test_liquidity:false,liquidity_threshold:.55,optimize:false})
   const [cursor,setCursor] = useState(0)
   const [playing,setPlaying] = useState(false)
   const [speed,setSpeed] = useState(4)
@@ -506,8 +548,11 @@ function App() {
     && state.watchlist.intervals.includes(selected.interval) ? selected : state?.rows[0] ?? null
   const symbol = active?.symbol ?? state?.watchlist.symbols[0]
   const interval = active?.interval ?? state?.watchlist.intervals[0]
-  const deskLiquidity=useDeskLiquidity(pane==='Workspace' ? symbol : undefined,interval,
-    deskLayers.includes('book') || deskLayers.includes('liquidations'),deskLayers.includes('structure'))
+  const liquiditySide=sideTab==='Order book'||sideTab==='Liquidity insights'
+  const showLiquidity=deskView==='Liquidity'
+  const deskLiquidity=useDeskLiquidity(pane==='Workspace' && !goldSelected && (liquiditySide || showLiquidity) ? symbol : undefined,interval,
+    showLiquidity && (deskLayers.includes('book') || deskLayers.includes('liquidations')),
+    (liquiditySide || showLiquidity) && deskLayers.includes('structure'))
   function toggleDeskLayer(layer:LiquidityLayer) {
     setDeskLayers(current=>current.includes(layer)?current.filter(value=>value!==layer):[...current,layer])
   }
@@ -541,7 +586,7 @@ function App() {
   },[pane])
   useEffect(()=>setChart(null),[symbol,interval])
   useEffect(()=>{
-    if(!symbol || !interval || row?.time === undefined || !['Workspace','Order history'].includes(pane)) return
+    if((goldSelected && pane==='Workspace') || !symbol || !interval || row?.time === undefined || !['Workspace','Order history'].includes(pane)) return
     const controller = new AbortController()
     let timer:number
     const path = `chart/${symbol}/${interval}`
@@ -566,13 +611,15 @@ function App() {
     }
     void load().then(()=>{if(!controller.signal.aborted && pane==='Workspace')timer=window.setTimeout(tick,2500)})
     return ()=>{controller.abort();window.clearTimeout(timer)}
-  },[symbol,interval,row?.time,state?.strategy.indicator,pane])
+  },[symbol,interval,row?.time,state?.strategy.indicator,pane,goldSelected])
   async function change(path:string, method:string, value?:unknown) {
     setError('')
     setFeedback('')
     setSaving(true)
     try {
-      setState(await api<State>(path,method,value))
+      const result=await api<State>(path,method,value)
+      setState(result)
+      if(path==='strategy')setConfig(result.strategy)
       if (method === 'PUT') setFeedback('Changes saved')
     } catch(e) {
       report(e)
@@ -613,7 +660,6 @@ function App() {
     const settings=new URLSearchParams({out_of_sample:String(out), equity:String(replaySettings.equity),
       fee_bps:String(replaySettings.fee_bps), slippage_bps:String(replaySettings.slippage_bps), include_funding:String(replaySettings.include_funding),
       test_liquidity:String(replaySettings.test_liquidity), liquidity_threshold:String(replaySettings.liquidity_threshold), optimize:String(replaySettings.optimize)})
-    if(replaySettings.indicator) settings.set('indicator',replaySettings.indicator)
     if(replaySettings.start) settings.set('start_at',String(new Date(replaySettings.start).getTime()))
     if(replaySettings.end) settings.set('end_at',String(new Date(replaySettings.end).getTime()))
     try {const result=await api<Replay>(`backtest/${symbol}/${interval}?${settings}`);setResults(result);setCursor(result.enabled.series.length)}
@@ -631,15 +677,12 @@ function App() {
     if(name==='Strategy' && state) setConfig(state.strategy)
     if(name==='Execution limits' && state) setLimits(state.risk)
   }
-  const gg = state?.strategy.indicator === 'GG Shot'
-  const replayGG = results?.indicator === 'GG Shot' || (!results && (replaySettings.indicator ? replaySettings.indicator==='GG Shot' : gg))
   const configFields:Record<string,string[]> = {
-    General:['indicator','setup','direction','cooldown','follow_through'],
+    General:['setup','direction','cooldown','follow_through'],
     Trend:['fast','slow','major','use_vwap','use_major'],
     Momentum:['rsi_length','rsi_long','rsi_short','adx_length','adx_min','use_volume','volume_length'],
     'Entry and exit':['breakout','pivot','atr_length','atr_multiple','targets','exit_target'],
     Advanced:['tick','hv_length','move_days','indian_session'],
-    'GG Shot':['gg_sensitivity','gg_offset','gg_level_mode','gg_exit_target'],
   }
   const rows = state?.rows ?? []
   const visibleRows = rows.filter(item => item.symbol.includes(scannerQuery.trim().toUpperCase())
@@ -675,12 +718,17 @@ function App() {
       {serviceUnavailable && <div className="notice" role="status">Reconnecting to the local backend…</div>}
       {!state && !error && !serviceUnavailable && <div className="notice" role="status">Loading the local terminal…</div>}
       {pane==='Liquidity map' && state && <LiquidityMap symbols={state.watchlist.symbols} initialSymbol={symbol} initialInterval={interval} request={api}/>}
-      {pane==='Workspace' && <>
+      {['Workspace','Strategy','Replay'].includes(pane) && <div className="actions">
+        <label>Strategy <select value={goldSelected?'gold_asian_volume_profile':'Binocular'}
+          onChange={e=>setGoldSelected(e.target.value==='gold_asian_volume_profile')}>
+          <option>Binocular</option>
+          <option value="gold_asian_volume_profile">Gold Asian Session</option>
+        </select></label>
+      </div>}
+      {goldSelected && (pane==='Workspace' || pane==='Strategy' || pane==='Replay') &&
+        <GoldSession key={pane} request={api} view={pane}/>}
+      {pane==='Workspace' && !goldSelected && <>
         <div className="actions">
-          <label>Indicator <select value={gg?'GG Shot':'Binocular'} disabled={!state || saving || !!state.account.positions.length}
-            onChange={e=>{if(state){setChart(null);setResults(null);void change('strategy','PUT',{...state.strategy,indicator:e.target.value})}}}>
-            <option>Binocular</option><option>GG Shot</option>
-          </select></label>
           <button className="primary" disabled={!state||saving||state.emergency_stop} onClick={()=>void change('scanner/'+(running?'pause':'start'),'POST')}>{running?'Pause scanner':'Start scanner'}</button>
           <button disabled={!state||saving} onClick={()=>void change('scanner/'+(state?.mode==='Paper'?'scan':'paper'),'POST')}>{state?.mode==='Paper'?'Switch to scanner':'Switch to paper'}</button>
 
@@ -690,15 +738,18 @@ function App() {
           <section className="panel chart-panel">
             <div className="panel-title"><div><h2>{symbol ?? 'Price chart'} <span className="timeframe-label">{n((chart?.preview ?? chart?.series.at(-1))?.close,8)}</span></h2><p>{chart?.preview && chart.preview.start > (chart.series.at(-1)?.start ?? 0) ? 'Live candle · Strategy runs at close' : 'Strategy simulation · Completed candles'}</p></div><div className="chart-heading-actions">{row && <TradeState row={row}/>}<button aria-pressed={wideChart} onClick={()=>setWideChart(!wideChart)}>{wideChart?'Split view':'Expand chart'}</button></div></div>
             <div className="desk-chart-controls"><label>Timeframe <select value={interval??''} onChange={e=>{if(symbol)setSelected({symbol,interval:e.target.value})}}>{state?.watchlist.intervals.map(item=><option key={item}>{item}</option>)}</select></label>
+            <div className="chart-view-switch" role="group" aria-label="Chart view">
+              {['Price','Liquidity'].map(view=><button key={view} aria-pressed={deskView===view} onClick={()=>setDeskView(view)}>{view}</button>)}
+            </div>
             {!wideChart && <label>Chart width <input aria-label="Chart panel width" type="range" min="45" max="78" value={chartWidth} onChange={e=>setChartWidth(Number(e.target.value))}/></label>}</div>
-            <Chart key={symbol+':'+interval+':'+gg} gg={gg} data={chart} liquidity={deskLiquidity} interval={interval}
-              enabled={deskLayers} toggleLayer={toggleDeskLayer} emptyText={running?'Loading completed BingX candles…':'Start the scanner to load BingX candles.'}/>
+            <Chart key={symbol+':'+interval} data={chart} liquidity={showLiquidity?deskLiquidity:undefined} interval={interval}
+              openLiquidityMap={()=>navigate('Liquidity map')} enabled={showLiquidity?deskLayers:undefined} toggleLayer={toggleDeskLayer} emptyText={running?'Loading completed BingX candles…':'Start the scanner to load BingX candles.'}/>
           </section>
           <div className="desk-side">
           <Tabs items={['Scanner','Strategy insights','Order book','Liquidity insights']} selected={sideTab} onChange={setSideTab} label="Desk analysis"/>
           {sideTab==='Strategy insights' && <StrategyDetails data={chart} row={row} config={state?.strategy} cashRisk={state?.risk.cash_risk}
             onReplay={()=>{setResults(null);navigate('Replay')}}/>}
-          {(sideTab==='Order book'||sideTab==='Liquidity insights') && <DeskLiquidity {...deskLiquidity} detailed={sideTab==='Order book'} showMap={()=>setDeskLayers(['book','liquidations','structure'])}/>}
+          {(sideTab==='Order book'||sideTab==='Liquidity insights') && <DeskLiquidity {...deskLiquidity} detailed={sideTab==='Order book'} showMap={()=>{setDeskLayers(['book','liquidations','structure']);setDeskView('Liquidity')}}/>}
           {sideTab==='Scanner' &&           <section className="panel scanner">
             <div className="panel-title"><div><h2>Market scanner</h2><p>{visibleRows.length} of {rows.length} streams</p></div><button onClick={()=>navigate('Watchlist')}>Edit watchlist</button></div>
             <div className="scanner-tools">
@@ -756,7 +807,7 @@ function App() {
           {rows.some(item=>item.active) ? <div className="scanner-table"><table>
             <thead><tr><th>Chart</th><th>Timeframe</th><th>State</th><th>Signal price</th><th>Stop</th></tr></thead>
             <tbody>{rows.map(item=>item.active && <tr key={item.symbol+item.interval}>
-              <td><button aria-label={`Open ${item.symbol} ${item.interval} chart`} onClick={()=>{setSelected(item);navigate('Workspace')}}>{item.symbol}</button></td>
+              <td><button aria-label={`Open ${item.symbol} ${item.interval} chart`} onClick={()=>{setGoldSelected(false);setSelected(item);navigate('Workspace')}}>{item.symbol}</button></td>
               <td>{item.interval}</td><td><TradeState row={item}/></td><td>{n(item.active.price,8)}</td><td>{n(item.active.stop,8)}</td>
             </tr>)}</tbody>
           </table></div> : <p>{running ? 'No active strategy calls in the loaded markets.' : 'Start the scanner to load strategy calls.'}</p>}
@@ -808,7 +859,7 @@ function App() {
               return <tr key={item}><td><input type="checkbox" aria-label={`Watch ${item}`} checked={watch.symbols.includes(item)}
                 onChange={e=>setWatch({...watch,symbols:e.target.checked?[...watch.symbols,item]:watch.symbols.filter(value=>value!==item)})}/></td>
                 <td><button aria-label={`Favorite ${item}`} aria-pressed={favorites.includes(item)} onClick={()=>setFavorites(favorites.includes(item)?favorites.filter(value=>value!==item):[...favorites,item])}>{favorites.includes(item)?'★':'☆'}</button></td>
-                <td>{state?.watchlist.symbols.includes(item) ? <button onClick={()=>{setSelected({symbol:item,interval:stream?.interval??state.watchlist.intervals[0]});navigate('Workspace')}}>{item}</button> : item}</td>
+                <td>{state?.watchlist.symbols.includes(item) ? <button onClick={()=>{setGoldSelected(false);setSelected({symbol:item,interval:stream?.interval??state.watchlist.intervals[0]});navigate('Workspace')}}>{item}</button> : item}</td>
                 <td>{n(tickers[item]?.price??stream?.price,8)}</td><td>{tickers[item]?`${n(tickers[item].change,2)}%`:'—'}</td><td>{n(tickers[item]?.volume,0)}</td><td>{stream?stamp(candleClose(stream)):'—'}</td><td>{stream?.status??'—'}</td><td>{stream?.interval??'—'}</td></tr>
             })}</tbody></table></div>
         <div className="watch-actions" aria-label="Timeframe presets">
@@ -827,23 +878,23 @@ function App() {
           void change('watchlist','PUT',settings)
         }}>{subscriptions > watch.subscription_limit && !watchlistProblem ? `Raise limit to ${subscriptions} and save` : 'Save watchlist'}</button>
       </section>}
-      {pane==='Strategy' && config && <section className="panel settings">
+      {pane==='Strategy' && !goldSelected && config && <section className="panel settings">
         <h2>Strategy configuration</h2>
         <div className="watch-actions">
-          <select aria-label="Load strategy profile" value="" onChange={e=>{const profile=profiles[e.target.value];if(profile){setConfig(profile.config);setConfigGroup('General')}}}><option value="">Load saved profile</option>{Object.keys(profiles).sort().map(name=><option key={name}>{name}</option>)}</select>
+          <select aria-label="Load strategy profile" value="" onChange={e=>{const profile=profiles[e.target.value];if(profile && state){setConfig({...state.strategy,...Object.fromEntries(Object.entries(profile.config).filter(([key])=>key!=='indicator' && key in state.strategy))});setConfigGroup('General')}}}><option value="">Load saved profile</option>{Object.keys(profiles).sort().map(name=><option key={name}>{name}</option>)}</select>
           <input aria-label="Profile name" placeholder="Profile name" value={profileName} onChange={e=>setProfileName(e.target.value)}/>
           <button disabled={!profileName.trim()} onClick={()=>{setProfiles({...profiles,[profileName.trim()]:{version:1,config}});setProfileName('')}}>Save profile draft</button>
           <button onClick={()=>void api<Config>('strategy/defaults').then(value=>{setConfig(value);setConfigGroup('General')}).catch(report)}>Load defaults</button>
         </div>
         <Tabs items={Object.keys(configFields)} selected={configGroup} onChange={setConfigGroup} label="Strategy settings"/>
-        <div className="fields">{Object.entries(config).filter(([key])=>configFields[configGroup]?.includes(key)).map(([key,value])=><label key={key}>{key.replace(/^gg_/,'').replaceAll('_',' ')}
+        <div className="fields">{Object.entries(config).filter(([key])=>configFields[configGroup]?.includes(key)).map(([key,value])=><label key={key}>{key.replaceAll('_',' ')}
         {typeof value==='boolean'?<input type="checkbox" checked={value} onChange={e=>setConfig({...config,[key]:e.target.checked})}/>:
-          ['setup','direction','gg_level_mode','indicator'].includes(key)?<select value={String(value)} onChange={e=>setConfig({...config,[key]:e.target.value})}>
-          {({setup:['Breakout','EMA reclaim'],direction:['Both','Long only','Short only'],gg_level_mode:['ATR','Percentage'],indicator:['Binocular','GG Shot']}[key]??[]).map(v=><option key={v}>{v}</option>)}</select>:
+          ['setup','direction'].includes(key)?<select value={String(value)} onChange={e=>setConfig({...config,[key]:e.target.value})}>
+          {({setup:['Breakout','EMA reclaim'],direction:['Both','Long only','Short only']}[key]??[]).map(v=><option key={v}>{v}</option>)}</select>:
           Array.isArray(value)?<span className="targets">{value.map((v,i)=><input key={i} aria-label={'Target '+(i+1)} type="number" min=".1" step=".1" value={v} onChange={e=>setConfig({...config,[key]:value.map((old,j)=>j===i?Number(e.target.value):old)})}/>)}</span>:
           <input type="number" step="any" value={String(value)} onChange={e=>setConfig({...config,[key]:Number(e.target.value)})}/>}
         </label>)}</div><button disabled={saving} onClick={()=>void change('strategy','PUT',config)}>Apply strategy configuration</button></section>}
-      {pane==='Replay' && <section className="panel settings"><h2>Replay market</h2>
+      {pane==='Replay' && !goldSelected && <section className="panel settings"><h2>Replay market</h2>
         <div className="fields">
           <label>Contract<select value={symbol ?? ''} onChange={e=>{setSelected({symbol:e.target.value,interval:interval ?? '5m'});setResults(null)}}>{state?.watchlist.symbols.map(value=><option key={value}>{value}</option>)}</select></label>
           <label>Timeframe<select value={interval ?? ''} onChange={e=>{if(symbol)setSelected({symbol,interval:e.target.value});setResults(null)}}>{state?.watchlist.intervals.map(value=><option key={value}>{value}</option>)}</select></label>
@@ -851,7 +902,6 @@ function App() {
         <div className="fields">
           <label>Start date<input type="datetime-local" value={replaySettings.start} onChange={e=>setReplaySettings({...replaySettings,start:e.target.value})}/></label>
           <label>End date<input type="datetime-local" value={replaySettings.end} onChange={e=>setReplaySettings({...replaySettings,end:e.target.value})}/></label>
-          <label>Strategy<select value={replaySettings.indicator} onChange={e=>setReplaySettings({...replaySettings,indicator:e.target.value})}><option value="">Active profile</option><option>Binocular</option><option>GG Shot</option></select></label>
           {(['equity','fee_bps','slippage_bps'] as const).map(key=><label key={key}>{{equity:'Starting capital',fee_bps:'Commission (bps)',slippage_bps:'Slippage (bps)'}[key]}
             <input type="number" min={key==='equity'?1:0} step="any" value={replaySettings[key]} onChange={e=>setReplaySettings({...replaySettings,[key]:Number(e.target.value)})}/></label>)}
         </div>
@@ -861,7 +911,7 @@ function App() {
         {replaySettings.test_liquidity && <label>Minimum directional depth share <input type="number" min=".5" max="1" step=".01"
           value={replaySettings.liquidity_threshold} onChange={e=>setReplaySettings({...replaySettings,liquidity_threshold:Number(e.target.value)})}/></label>}
         <label><input type="checkbox" checked={replaySettings.optimize} onChange={e=>setReplaySettings({...replaySettings,optimize:e.target.checked})}/> Test a small parameter grid on the training window</label>
-        <button disabled={busy||!symbol||!interval} onClick={()=>void runReplay()}>{busy?'Running…':replayGG?'Run GG Shot replay':'Compare follow-through'}</button>
+        <button disabled={busy||!symbol||!interval} onClick={()=>void runReplay()}>{busy?'Running…':'Compare follow-through'}</button>
         {results?.liquidity_study && <p role="status">Recorded depth covered {results.liquidity_study.covered} of {results.liquidity_study.candidates} candidate signals.
           {!results.liquidity_study.variants && ' A comparison requires a fresh archived snapshot at every candidate.'}</p>}
         {results?.liquidity_study?.variants && <table><thead><tr><th>Replay variant</th><th>Net P&L</th><th>Win rate</th><th>Trades</th></tr></thead>
@@ -874,22 +924,22 @@ function App() {
           {results.optimization.winner == null ? <p>No candidate reached three closed training trades.</p>
             : <p>Selected {results.optimization.winner} · Validation {n(results.optimization.validation?.net_pnl)} USDT · Test {n(results.optimization.test?.net_pnl)} USDT</p>}</>}
         {results && !results.funding_available && <p>Funding data was unavailable for this replay.</p>}
-        {results && <table><thead><tr><th>Metric</th><th>{replayGG?'GG Shot':'Enabled'}</th>{!replayGG && <th>Disabled</th>}</tr></thead><tbody>{Object.entries(results.enabled.metrics).map(([key,value])=><tr key={key}><td>{key.replaceAll('_',' ')}</td><td>{n(value,4)}</td>{!replayGG && <td>{n(results.disabled.metrics[key],4)}</td>}</tr>)}</tbody></table>}
+        {results && <table><thead><tr><th>Metric</th><th>Enabled</th><th>Disabled</th></tr></thead><tbody>{Object.entries(results.enabled.metrics).map(([key,value])=><tr key={key}><td>{key.replaceAll('_',' ')}</td><td>{n(value,4)}</td><td>{n(results.disabled.metrics[key],4)}</td></tr>)}</tbody></table>}
       </section>}
-      {pane==='Replay' && results && <section className="panel settings"><h2>Replay timeline</h2>
+      {pane==='Replay' && !goldSelected && results && <section className="panel settings"><h2>Replay timeline</h2>
         <div className="watch-actions"><button onClick={()=>{if(cursor>=results.enabled.series.length)setCursor(1);setPlaying(!playing)}}>{playing?'Pause':'Play'}</button>
           <button disabled={cursor>=results.enabled.series.length} onClick={()=>{setPlaying(false);setCursor(cursor+1)}}>Step</button>
           <label>Speed <select value={speed} onChange={e=>setSpeed(Number(e.target.value))}>{[1,4,12].map(value=><option key={value} value={value}>{value} bars/sec</option>)}</select></label>
           <input aria-label="Replay candle" type="range" min="1" max={Math.max(1,results.enabled.series.length)} value={cursor} onChange={e=>{setPlaying(false);setCursor(Number(e.target.value))}}/></div>
-        <Chart key={results.indicator} data={{series:results.enabled.series.slice(0,cursor),active:null,preview:null}} emptyText="No replay candles" gg={replayGG}/>
+        <Chart key={results.indicator} data={{series:results.enabled.series.slice(0,cursor),active:null,preview:null}} emptyText="No replay candles" interval={interval}/>
         <EquityCurve values={results.enabled.equity_curve}/>
         <h2>Completed trades</h2>
         {results.enabled.trades.length ? <table><thead><tr><th>Time</th><th>Exit</th><th>P&L</th><th>Fees</th><th>Funding</th></tr></thead>
           <tbody>{results.enabled.trades.map((trade,index)=><tr key={index}><td>{stamp(trade.time)}</td><td>{trade.state}</td><td>{n(trade.pnl)}</td><td>{n(trade.fees)}</td><td>{n(trade.funding)}</td></tr>)}</tbody></table> : <p>No completed trades.</p>}
       </section>}
-      {pane==='Replay' && !!results?.walk_forward.length && <section className="panel settings additional"><h2>Walk-forward windows</h2>
-        <table><thead><tr><th>Evaluation start</th><th>Evaluation end</th><th>{replayGG?'Net P&L':'Net P&L enabled'}</th>{!replayGG && <th>Net P&L disabled</th>}</tr></thead>
-        <tbody>{results.walk_forward.map(result=><tr key={result.start}><td>{stamp(result.start)}</td><td>{stamp(result.end)}</td><td>{n(result.metrics.enabled.net_pnl)}</td>{!replayGG && <td>{n(result.metrics.disabled.net_pnl)}</td>}</tr>)}</tbody></table>
+      {pane==='Replay' && !goldSelected && !!results?.walk_forward.length && <section className="panel settings additional"><h2>Walk-forward windows</h2>
+        <table><thead><tr><th>Evaluation start</th><th>Evaluation end</th><th>Net P&L enabled</th><th>Net P&L disabled</th></tr></thead>
+        <tbody>{results.walk_forward.map(result=><tr key={result.start}><td>{stamp(result.start)}</td><td>{stamp(result.end)}</td><td>{n(result.metrics.enabled.net_pnl)}</td><td>{n(result.metrics.disabled.net_pnl)}</td></tr>)}</tbody></table>
       </section>}
       {pane==='Risk calculator' && <RiskCalculator request={api}/>}
       {pane==='Portfolio overview' && state && <section className="panel settings"><h2>Paper account</h2><dl className="levels">
@@ -898,6 +948,7 @@ function App() {
         {account && <><h2>BingX balances</h2><pre>{JSON.stringify(account.balances,null,2)}</pre></>}</section>}
       {pane==='Open orders' && <section className="panel settings"><h2>BingX open orders</h2><button disabled={busy} onClick={()=>void readAccount()}>Refresh open orders</button>{account && <ExchangeOrders orders={account.open_orders}/>}</section>}
       {pane==='Trade history' && state && <section className="panel settings"><h2>Closed paper trades</h2><PaperRows items={state.account.orders.filter(item=>item.exit_fill!==undefined)}/></section>}
+      {pane==='Telegram' && <TelegramSettings request={api}/>}
       {pane==='Preferences' && <LiquidityPreferences symbols={state?.watchlist.symbols??[]}/>}
       {pane==='Execution limits' && limits && <section className="panel settings additional"><h2>Paper execution limits</h2>
         <div className="fields">{Object.entries(limits).map(([key,value])=><label key={key}>{key.replaceAll('_',' ')}<input type="number" min=".001" step="any" value={value} onChange={e=>setLimits({...limits,[key]:Number(e.target.value)})}/></label>)}</div>

@@ -13,6 +13,7 @@ from .domain import Candle
 
 REST = "https://open-api.bingx.com"
 WS = "wss://open-api-swap.bingx.com/swap-market"
+GOLD_CONTRACT = "NCCOGOLD2USD-USDT"
 NATIVE = {name: minutes * 60_000 for name, minutes in
           {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60,
            "2h": 120, "4h": 240, "6h": 360, "8h": 480, "12h": 720, "1d": 1440}.items()}
@@ -24,6 +25,10 @@ def native_interval(interval):
     duration = INTERVALS[interval]
     return max((name for name, width in NATIVE.items() if duration % width == 0),
                key=NATIVE.get)
+
+
+class BingXRateLimited(ValueError):
+    pass
 
 
 class PublicBingX:
@@ -44,6 +49,7 @@ class PublicBingX:
             payload = response.json()
             if str(payload["code"]) == "100410":
                 self.next_request[path] = monotonic() + 3
+                raise BingXRateLimited("BingX error 100410")
             if str(payload["code"]) != "0":
                 raise ValueError(f"BingX error {payload['code']}")
             return payload["data"]
@@ -55,8 +61,18 @@ class PublicBingX:
         return int((await self.get("/openApi/swap/v2/server/time"))["serverTime"])
 
     async def candles(self, symbol, interval, limit=480, **bounds):
-        rows = await self.get("/openApi/swap/v3/quote/klines", symbol=symbol,
-                              interval=interval, limit=limit, **bounds)
+        version = "v2" if symbol == GOLD_CONTRACT else "v3"
+        for attempt in range(3):
+            try:
+                rows = await self.get(f"/openApi/swap/{version}/quote/klines", symbol=symbol,
+                                      interval=interval, limit=limit, **bounds)
+                break
+            except BingXRateLimited:
+                if attempt == 2:
+                    raise
+            except httpx.HTTPStatusError as error:
+                if attempt == 2 or error.response.status_code != 429:
+                    raise
         return [Candle(int(row["time"]), NATIVE[interval],
                        *(float(row[key]) for key in ("open", "high", "low", "close", "volume")))
                 for row in rows]
@@ -68,6 +84,17 @@ class PublicBingX:
         by_time = {int(row["fundingTime"]): (float(row["markPrice"]), float(row["fundingRate"]))
                    for row in rows}
         return [(stamp, *by_time[stamp]) for stamp in sorted(by_time) if start <= stamp <= end]
+
+
+async def gold_contract(exchange, symbol):
+    """Resolve the Gold display symbol against BingX's public listing."""
+    rows = {row["symbol"]: row for row in await exchange.contracts()}
+    if symbol in rows:
+        return symbol
+    if symbol == "XAU-USDT":
+        if rows.get(GOLD_CONTRACT, {}).get("displayName") == "GOLD(XAU)-USDT":
+            return GOLD_CONTRACT
+    raise ValueError(f"BingX did not list {symbol} as a USDT-M contract")
 
 
 async def notifications(streams, *, socket_connect=connect, delay=asyncio.sleep,

@@ -10,7 +10,7 @@ export type DepthSnapshot={
   liquidation_history?:{time:number;levels:LiquidationLevel[]}[]
 }
 type LiquidationLevel={price:number;weight:number;side:'long'|'short'}
-export type StructureZone={price:number;confirmed:number;swept:number|null;touches:number}
+export type StructureZone={price:number;side:'high'|'low';confirmed:number;swept:number|null;touches:number}
 export const layerColors={
   book:'#4bd4eb',
   liquidations:'#f3a958',
@@ -34,6 +34,39 @@ export function nearbyLiquidations(book:DepthSnapshot|null) {
   })
 }
 
+type HeatLevel = {price:number; strength:number; side:'bid'|'ask'|'long'|'short'}
+type CandleHeat = {levels:Map<string,HeatLevel>; samples:number}
+
+function candleIndex(bars:readonly {start:number}[], stamp:number, interval:number) {
+  let low=0,high=bars.length
+  while(low<high){
+    const middle=(low+high)>>>1
+    if(bars[middle].start<=stamp)low=middle+1
+    else high=middle
+  }
+  const index=low-1
+  return index>=0 && stamp<bars[index].start+interval ? index : -1
+}
+
+function groupSamples<T extends {time:number}>(frames:readonly T[], bars:readonly {start:number}[],
+  interval:number, levels:(frame:T)=>HeatLevel[]) {
+  const columns=new Map<number,CandleHeat>()
+  for(const frame of frames){
+    const index=candleIndex(bars,frame.time,interval)
+    if(index<0)continue
+    const column=columns.get(index)??{levels:new Map<string,HeatLevel>(),samples:0}
+    column.samples++
+    for(const level of levels(frame)){
+      const key=level.side+':'+level.price
+      if(level.strength>(column.levels.get(key)?.strength??0))column.levels.set(key,level)
+    }
+    columns.set(index,column)
+  }
+  return columns
+}
+
+const tones = {bid:'65,205,215',ask:'236,112,152',long:'247,180,68',short:'252,207,102'}
+
 export class ChartLiquidity implements ISeriesPrimitive {
   private attachment?:SeriesAttachedParameter
   private book:DepthSnapshot|null=null
@@ -41,94 +74,75 @@ export class ChartLiquidity implements ISeriesPrimitive {
   private bars:readonly {start:number}[]=[]
   private interval=0
   private fit=false
-  private enabled:readonly LiquidityLayer[]=[]
+  private bookColumns=new Map<number,CandleHeat>()
+  private estimateColumns=new Map<number,CandleHeat>()
+  private estimatePeak=1
   private readonly render:IPrimitivePaneRenderer={draw:target=>target.useMediaCoordinateSpace(({context,mediaSize})=>{
     const source=this.attachment
     if(!source || !this.bars.length || this.interval<=0)return
     const {width,height}=mediaSize
+    const scale=source.chart.timeScale()
+    const x=(index:number)=>scale.logicalToCoordinate(index as Logical)
     const y=(price:number)=>source.series.priceToCoordinate(price)
-    const x=(stamp:number)=>{
-      let left=0,right=this.bars.length
-      while(left<right){
-        const middle=(left+right)>>>1
-        if(this.bars[middle].start<=stamp)left=middle+1
-        else right=middle
-      }
-      if(left===0)return null
-      const bar=this.bars[left-1].start
-      const logical=left-1+(stamp-bar)/this.interval
-      const index=Math.floor(logical)
-      const scale=source.chart.timeScale()
-      // Lightweight Charts maps whole indices only. Interpolate between two indices.
-      const from=scale.logicalToCoordinate(index as Logical)
-      const to=scale.logicalToCoordinate((index+1) as Logical)
-      return from==null||to==null ? null : from+(to-from)*(logical-index)
-    }
-    if(this.enabled.includes('book')){
-      for(const frame of this.book?.book??[]){
-        const center=x(frame.time)
-        if(center==null || center<0 || center>width)continue
-        const next=x(frame.time+1000)
-        const half=Math.max(.5,Math.min(6,(next??center)-center))
-        for(const [levels,tone] of [[frame.bids,'50,209,228'],[frame.asks,'248,98,143']] as const){
-          const bins=new Map<number,number>()
-          for(const [price,quantity] of levels){
-            const level=y(price)
-            if(level==null||level<0||level>height)continue
-            const bin=Math.round(level/3)*3
-            bins.set(bin,(bins.get(bin)??0)+price*quantity)
-          }
-          for(const [bin,notional] of bins){
-            const intensity=Math.min(1,Math.max(0,(Math.log10(Math.max(1,notional))-1)/6))
-            context.fillStyle=`rgba(${tone},${.07+.58*intensity})`
-            const edge=Math.max(0,center-half)
-            context.fillRect(edge,bin-1.5,Math.min(width,center+half)-edge,3)
-          }
+    const first=x(0), second=x(1)
+    if(first==null || second==null)return
+    const half=(second-first)/2
+
+    for(const [columns,mode] of [[this.bookColumns,'book'],[this.estimateColumns,'estimate']] as const){
+      const heightPx=mode==='book'?3:4
+      for(const [index,column] of columns){
+        const center=x(index)
+        if(center==null || center+half<=0 || center-half>=width)continue
+        const left=Math.max(0,center-half)
+        const span=Math.min(width,center+half)-left
+        const cells=new Map<string,{y:number;level:HeatLevel}>()
+        for(const level of column.levels.values()){
+          const priceY=y(level.price)
+          if(priceY==null || priceY<0 || priceY>height)continue
+          const row=Math.round(priceY/heightPx)
+          const key=level.side+':'+row
+          if(level.strength>(cells.get(key)?.level.strength??0))cells.set(key,{y:row*heightPx,level})
+        }
+        for(const cell of cells.values()){
+          const strength=cell.level.strength
+          const opacity=mode==='book' ? .05+.33*Math.min(1,Math.log10(1+strength)/7)
+            : .10+.52*Math.sqrt(strength/this.estimatePeak)
+          context.fillStyle=`rgba(${tones[cell.level.side]},${opacity})`
+          // Leave a thin divider where individual candle columns are legible.
+          context.fillRect(left,cell.y-heightPx/2,Math.max(.5,span-(span>5?.75:0)),heightPx)
         }
       }
     }
-    if(this.enabled.includes('structure')){
-      for(const zone of this.zones){
-        const level=y(zone.price)
-        const end=zone.swept==null?width:x(zone.swept)
-        const start=x(zone.confirmed) ?? (zone.confirmed<this.bars[0].start?0:null)
-        if(start==null||end==null||level==null||end<0||start>width||level<0||level>height)continue
-        context.save()
-        context.setLineDash([4,4])
-        context.strokeStyle=zone.swept?'#805ea980':'#a888ffad'
-        context.lineWidth=zone.touches>1?1.5:1
-        context.beginPath();context.moveTo(Math.max(0,start),level);context.lineTo(Math.min(width,end),level);context.stroke()
-        context.restore()
-      }
+
+    const candleClose=(stamp:number)=>{
+      if(stamp<=this.bars[0].start)return first-half
+      const index=candleIndex(this.bars,stamp-1,this.interval)
+      const center=index<0?null:x(index)
+      return center==null ? null : center+half
     }
-    if(this.enabled.includes('liquidations')){
-      const frames=this.book?.liquidation_history??[]
-      const cells=new Map<string,{x:number;y:number;weight:number}>()
-      for(const frame of frames){
-        const start=x(frame.time)
-        if(start==null||start<0||start>width)continue
-        const end=x(frame.time+5000)??start
-        // Compress samples that land in the same screen bin at this zoom.
-        const column=Math.floor(start/3)*3
-        for(const item of frame.levels){
-          const level=y(item.price)
-          if(level==null||level<0||level>height)continue
-          const row=Math.floor(level/5)*5
-          for(let cellX=column;cellX<Math.max(column+1,Math.min(end,width));cellX+=3){
-            const key=`${cellX}:${row}`
-            const weight=Math.max(item.weight,cells.get(key)?.weight??0)
-            cells.set(key,{x:cellX,y:row,weight})
-          }
-        }
+    const last=x(this.bars.length-1)
+    for(const zone of this.zones){
+      const priceY=y(zone.price)
+      const start=candleClose(zone.confirmed)
+      const end=zone.swept==null ? (last==null?null:last+half) : candleClose(zone.swept)
+      if(priceY==null || start==null || end==null || end<=start || end<0 || start>width || priceY<0 || priceY>height)continue
+      context.save()
+      context.setLineDash(zone.swept!=null?[3,4]:[])
+      const color=zone.side==='high'?'#bca3ff':'#71cec7'
+      context.strokeStyle=color
+      context.fillStyle=color
+      context.globalAlpha=zone.swept==null?.8:.5
+      context.lineWidth=zone.touches>1?1.5:1
+      context.beginPath()
+      context.moveTo(Math.max(0,start),priceY)
+      context.lineTo(Math.min(width,end),priceY)
+      context.stroke()
+      if(zone.swept!=null && end>=0 && end<=width){
+        context.beginPath()
+        context.arc(end,priceY,2.5,0,Math.PI*2)
+        context.fill()
       }
-      let peak=1
-      for(const cell of cells.values())peak=Math.max(peak,cell.weight)
-      for(const cell of cells.values()){
-        const intensity=Math.sqrt(cell.weight/peak)
-        const tone=intensity>=.7?'255,198,91':intensity>=.35?'245,139,52':'184,82,46'
-        context.fillStyle=`rgba(${tone},${.16+.74*intensity})`
-        context.fillRect(cell.x,cell.y,3,5)
-      }
+      context.restore()
     }
   })}
   private readonly views:IPrimitivePaneView[]=[{zOrder:()=> 'bottom',renderer:()=>this.render}]
@@ -137,17 +151,32 @@ export class ChartLiquidity implements ISeriesPrimitive {
   paneViews(){return this.views}
   autoscaleInfo(start:Logical,end:Logical){
     const current=this.bars.length-1
-    if(!this.fit || !this.enabled.includes('liquidations') || current<0 || start>current+1 || end<current)return null
+    if(!this.fit || !this.estimateColumns.has(current) || start>current+1 || end<current)return null
     const prices=nearbyLiquidations(this.book).map(level=>level.price)
     return prices.length?{priceRange:{minValue:Math.min(...prices),maxValue:Math.max(...prices)}}:null
   }
   update(book:DepthSnapshot|null, zones:StructureZone[], bars:readonly {start:number}[], interval:number, enabled:readonly LiquidityLayer[], fit:boolean){
     this.fit=fit
     this.book=book
-    this.zones=zones
+    this.zones=enabled.includes('structure')?zones:[]
     this.bars=bars
     this.interval=interval
-    this.enabled=enabled
+    this.bookColumns=enabled.includes('book')?groupSamples(book?.book??[],bars,interval,
+      frame=>frame.bids.map(([price,size]):HeatLevel=>({price,strength:price*size,side:'bid'}))
+        .concat(frame.asks.map(([price,size]):HeatLevel=>({price,strength:price*size,side:'ask'})))):new Map()
+    this.estimateColumns=enabled.includes('liquidations')?groupSamples(book?.liquidation_history??[],bars,interval,
+      frame=>frame.levels.map(level=>({price:level.price,strength:level.weight,side:level.side}))):new Map()
+    this.estimatePeak=1
+    for(const column of this.estimateColumns.values()){
+      for(const level of column.levels.values())this.estimatePeak=Math.max(this.estimatePeak,level.strength)
+    }
     this.attachment?.requestUpdate()
+  }
+  coverage(start?:number){
+    const index=start==null?-1:candleIndex(this.bars,start,this.interval)
+    return {
+      book:start==null?this.bookColumns.size:this.bookColumns.get(index)?.samples??0,
+      estimates:start==null?this.estimateColumns.size:this.estimateColumns.get(index)?.samples??0,
+    }
   }
 }

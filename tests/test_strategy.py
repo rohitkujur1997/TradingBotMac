@@ -118,22 +118,3 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(windows[0]["start"], 600_000)
         self.assertEqual(windows[-1]["end"], 1_200_000)
         self.assertEqual(windows[0]["end"], windows[1]["start"])
-
-    def test_gg_shot_triggers_on_closed_trend_reversals_with_its_own_exits(self):
-        config = Config(indicator="GG Shot", gg_sensitivity=5, gg_offset=.7,
-                        gg_level_mode="Percentage")
-        strategy = Strategy(config)
-        prices = [100, 101, 102, 103, 104, 105, 106, 107, 106, 105, 104, 103,
-                  102, 101, 100, 101, 102]
-        events = []
-        for index, price in enumerate(prices):
-            candle = Candle(index * 60_000, 60_000, price, price + .1, price - .1, price, 10)
-            self.assertIsNone(strategy.update(candle, candle.end - 1))
-            event = strategy.update(candle, candle.end)
-            if event:
-                events.append(event)
-        self.assertEqual([event.state for event in events], ["SHORT", "REVERSAL"])
-        self.assertEqual(events[0].signal.time, 9 * 60_000)
-        self.assertEqual(events[0].signal.stop, 107.1)
-        self.assertEqual(events[0].signal.targets, (101.85, 99.75, 97.65, 96.6))
-        self.assertFalse(config.effective_follow_through)

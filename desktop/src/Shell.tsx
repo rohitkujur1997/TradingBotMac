@@ -6,7 +6,7 @@ export const modules = [
   {name:'Liquidity Lab', icon:'≋', pages:['Liquidity map']},
   {name:'Portfolio', icon:'▤', pages:['Portfolio overview','Positions','Open orders','Order history','Trade history','Risk calculator']},
   {name:'Strategy Lab', icon:'⌁', pages:['Strategy','Replay']},
-  {name:'Settings', icon:'⚙', pages:['Connection','Execution limits','Preferences','System log']},
+  {name:'Settings', icon:'⚙', pages:['Connection','Execution limits','Preferences','Telegram','System log']},
 ]
 
 const pageTitles: Record<string,string> = { 'Portfolio overview':'Overview', Strategy:'Configuration', Connection:'Exchange connection' }
