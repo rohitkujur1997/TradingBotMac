@@ -89,7 +89,7 @@ The current verification run covered the strategy event rules, indicator fixture
 
 ## Known limitations
 
-- The backend and desktop frontend are development builds. The native Tauri window and macOS installer have not been verified. The Python service launches separately.
+- The Python backend launches separately. The debug Tauri binary builds. The signed installer and native window interactions are outside the current verification run.
 - Binocular paper execution uses completed candles and synthetic fills. Partial exits, trailing stops and manual paper closes are supported. Restart recovery depends on available exchange candles. Restart exit recovery is limited to available replay history. Emergency stop pauses the scanner and freezes simulated order processing until cleared and restarted.
 - The isolated live adapter can be tested against a mock gateway. It is unconnected to the terminal and lacks a production account validator, exchange protective-order verification and lifecycle management, and account-stream reconciliation. The terminal exposes no exchange order submission routes.
 - History and outage recovery are bounded per request. Binocular strategy state updates incrementally within a scanner session and is rebuilt after process restart. Scalable historical pagination, durable candle storage and production market-data load validation are pending.
@@ -118,6 +118,12 @@ The notification worker runs with the backend, including when it is managed by t
 New York defaults to a completed 09:30–10:30 opening-range profile and a 16:00 entry cutoff, all in America/New_York. Breakouts are evaluated on completed 15-minute candles. Both Gold strategies label their OHLCV-based profiles as estimates. [Architecture, migration and verification](docs/ARCHITECTURE_AUDIT.md)
 
 For the current calendar, previous-session profile, staged paper reset, and audit results, see [vNext audit and operations](docs/VNEXT.md).
+
+## SQLite backup and recovery
+
+Startup takes a verified SQLite snapshot in `migration-backups/` beside the configured database before upgrading an existing schema. A failed migration rolls back its schema and data changes. Paper reset creates a separate `paper-backups/` directory and checks the paper database snapshot again on confirmation.
+
+To recover, stop the foreground backend or LaunchAgent. Open the chosen snapshot separately and run `PRAGMA integrity_check`, then check `SELECT version_num FROM alembic_version` and the expected paper records. Keep copies of the current database and its associated `-wal` and `-shm` files together. Move those files out of the active directory before copying the verified snapshot to the configured SQLite filename. Use an app checkout compatible with the restored revision. If restoring the depth snapshot too, follow the same process for the separate depth database. Start the backend and check the portfolio views against the snapshot before starting paper workers. Keychain credentials remain in macOS Keychain.
 
 ## Replay Lab
 

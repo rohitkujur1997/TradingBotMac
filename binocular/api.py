@@ -544,8 +544,7 @@ async def portfolios():
     for identifier, name in ((BINOCULAR, "Binocular"),):
         paper = s.papers[identifier]
         account = paper.account(marks)
-        account["daily"] = s.database.execute("""SELECT COALESCE(SUM(pnl),0) FROM paper_order
-            WHERE day>=? AND json_extract(payload,'$.time')>=?""", (daily_from//DAY,daily_from)).fetchone()[0]
+        account["daily"] = paper.realized(since=daily_from)
         selected = identifier == s.portfolio_id
         accounts.append(dict(id=identifier, name=name, selected=selected,
                              running=selected and s.mode == "Paper" and s.task is not None and not s.task.done(),

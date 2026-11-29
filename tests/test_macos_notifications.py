@@ -1,0 +1,94 @@
+import asyncio
+from datetime import datetime, timezone
+import json
+
+from binocular.macos_notifications import NativeError, NativePreferences
+from binocular.notifications import Notice, NotificationEvent, NotificationService
+from binocular.persistence import database_session
+
+
+class Scanner:
+    def __init__(self, database):
+        self.database = database
+
+    def load(self, key):
+        row = self.database.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def save(self, key, value):
+        with self.database:
+            self.database.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, value))
+
+
+class Bridge:
+    def __init__(self, failures=0):
+        self.failures = failures
+        self.sends = []
+
+    async def invoke(self, command):
+        return {"status": "authorized", "identity": "local.binocular.terminal.notifications"}
+
+    async def send(self, *args):
+        self.sends.append(args)
+        if self.failures:
+            self.failures -= 1
+            raise NativeError("Temporary bridge failure", retry=True)
+
+
+def test_channel_preferences_dedup_permissions_and_click(tmp_path):
+    now = int(datetime(2026, 11, 28, 12, tzinfo=timezone.utc).timestamp())
+    with database_session(tmp_path / "data.sqlite") as connection:
+        db = connection.driver_connection
+        bridge = Bridge()
+        service = NotificationService(Scanner(db), None, None, None, lambda: now, mac_transport=bridge)
+        service.mac.configure(NativePreferences(enabled=True, sound=True, scoped_events={
+            "gold_asian_reversal": {"signal": False},
+        }))
+        accepted = NotificationEvent("confirmed", Notice.SIGNAL, "PAPER · Gold New York", now,
+                                     scope="gold_ny_breakout")
+        filtered = NotificationEvent("filtered", Notice.SIGNAL, "PAPER · Gold Asian", now,
+                                     scope="gold_asian_reversal")
+        with db:
+            assert service.route(accepted, now)
+            assert not service.route(accepted, now)
+            assert not service.route(filtered, now)
+        asyncio.run(service.mac.check())
+        asyncio.run(service.mac.deliver_one(now))
+        result = service.mac.snapshot()
+        assert result["permission"]["identity"] == "local.binocular.terminal.notifications"
+        assert result["history"][0]["status"] == "accepted"
+        assert service.snapshot()["history"] == []
+        assert bridge.sends[0][:4] == ("confirmed", "PAPER · Gold New York", "gold_ny_breakout", True)
+        service.mac.navigation_file = tmp_path / "navigation"
+        service.mac.navigation_file.write_text(bridge.sends[0][-1])
+        assert service.mac.navigation() == {"pane": "Gold New York", "scope": "gold_ny_breakout"}
+        assert service.mac.navigation() is None
+        service.mac.navigation_file.write_text(json.dumps({"pane": "external", "scope": "system"}))
+        assert service.mac.navigation() is None
+
+
+def test_quiet_hours_retries_restart_and_connection_grouping(tmp_path):
+    now = int(datetime(2026, 11, 28, 20, tzinfo=timezone.utc).timestamp())
+    with database_session(tmp_path / "data.sqlite") as connection:
+        db = connection.driver_connection
+        bridge = Bridge(1)
+        scanner = Scanner(db)
+        service = NotificationService(scanner, None, None, None, lambda: now, mac_transport=bridge)
+        service.mac.configure(NativePreferences(enabled=True))
+        with db:
+            assert service.route(NotificationEvent("quiet", Notice.SIGNAL, "PAPER · Signal", now), now)
+        asyncio.run(service.mac.deliver_one(now))
+        with db:
+            first = NotificationEvent("connection", Notice.CONNECTION, "BingX lost", now, True)
+            assert service.route(first, now)
+            assert not service.route(NotificationEvent("another", first.kind, first.text, now, True), now)
+        asyncio.run(service.mac.deliver_one(now))
+        now += 2
+        service = NotificationService(scanner, None, None, None, lambda: now, mac_transport=bridge)
+        asyncio.run(service.mac.deliver_one(now))
+        history = {row["id"]: row for row in service.mac.snapshot()["history"]}
+        assert history["quiet"]["status"] == "quiet_hours"
+        assert history["connection"]["status"] == "accepted"
+        assert history["connection"]["attempts"] == 2
+        with db:
+            assert not service.route(NotificationEvent("stale", Notice.OPENED, "PAPER · Entry", now-901), now)

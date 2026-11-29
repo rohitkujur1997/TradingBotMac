@@ -520,7 +520,8 @@ function App() {
   const [advanced,setAdvanced] = usePreference('binocular.ui.advanced',false)
   const [pane,setPane] = useState('Overview')
   const [alertResource,setAlertResource]=useState<string>()
-  const [strategyView,setStrategyView] = usePreference('binocular.strategy.view','binocular')
+  const [savedStrategy,setStrategyView] = usePreference('binocular.strategy.view','binocular')
+  const strategyView = ['gold_asian_reversal','gold_ny_breakout'].includes(savedStrategy) ? savedStrategy : 'binocular'
   const goldSelected = strategyView!=='binocular'
   const nySelected = strategyView==='gold_ny_breakout'
   const [state,setState] = useState<State|null>(null)
@@ -752,7 +753,7 @@ function App() {
   )
   const recentCalls = (chart?.series ?? []).filter(bar=>bar.event).slice(-25).reverse()
   const running = !!state && !['Paused','Emergency stop'].includes(state.status)
-  return <Shell page={pane} navigate={navigate} status={<>
+  return <Shell page={pane==='Telegram'?'Notifications':pane} navigate={navigate} status={<>
     <span><i className={state?.status==='Connected'?'status-dot online':'status-dot'}/> BingX · {state?.status ?? 'Loading'}</span>
     <span className="badge">{state?.mode ?? 'Scanner'} mode</span>
     <span>{state?.subscriptions ?? 0} subscriptions · {rows.length} strategy streams</span>
@@ -1015,7 +1016,7 @@ function App() {
       {pane==='Trade history' && state && <section className="panel settings"><h2>Closed paper trades</h2><PaperRows items={state.account.orders.filter(item=>item.exit_fill!==undefined && item.state!=='PARTIAL EXIT')}/></section>}
       {['Overview','Portfolio overview','System health','Legacy archive'].includes(pane) && <Suspense fallback={<p>Loading portfolios…</p>}><Portfolios request={api} view={pane} navigate={navigate}/></Suspense>}
       {pane==='Paper reset' && <Suspense fallback={<p>Loading reset…</p>}><PaperReset request={api}/></Suspense>}
-      {pane==='Notifications' && <Suspense fallback={<p>Loading notification settings…</p>}><NotificationSettings request={api}/></Suspense>}
+      {(pane==='Notifications' || pane==='Telegram') && <Suspense fallback={<p>Loading notification settings…</p>}><NotificationSettings request={api} tab={pane==='Telegram'?'telegram':'mac'} onTab={tab=>navigate(tab==='telegram'?'Telegram':'Notifications')}/></Suspense>}
       {pane==='Preferences' && <LiquidityPreferences symbols={state?.watchlist.symbols??[]}/>}
       {pane==='Execution limits' && !advanced && <section className="panel settings"><h2>Execution limits</h2><p>Paper risk and execution assumptions are in Advanced mode.</p><button onClick={()=>setAdvanced(true)}>Show execution limits</button></section>}
       {pane==='Execution limits' && advanced && limits && <section className="panel settings additional"><h2>Paper execution limits</h2>

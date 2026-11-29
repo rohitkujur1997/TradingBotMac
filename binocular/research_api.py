@@ -1,0 +1,122 @@
+"""HTTP entry points for isolated research requests."""
+import asyncio
+from dataclasses import asdict, replace
+import json
+import re
+from threading import Event
+
+import httpx
+from fastapi import APIRouter, HTTPException, Query, Request
+
+from .bingx import INTERVALS, gold_contract
+from .notifications import Notice
+from .research import experiment, history, lab_series
+
+router = APIRouter(prefix="/api/research")
+experiment_slot = asyncio.Lock()
+
+
+@router.get("/replay")
+async def research_replay(request: Request, strategy: str, symbol: str, interval: str,
+                          start: int, end: int, train: int = 0, test: int = 100,
+                          embargo: int = 0, holdout: int = 100, expanding: bool = False,
+                          capital: float = Query(1000, ge=1, le=1e9),
+                          leverage: float = Query(1, ge=1, le=20)):
+    scanner = request.app.state.scanner
+    exchange = scanner.exchange
+    if interval not in INTERVALS or not re.fullmatch(r"[A-Z0-9-]{2,50}-USDT", symbol):
+        raise HTTPException(422, "Select a USDT contract and supported interval")
+    if strategy not in ("binocular", "gold_asian_reversal", "gold_ny_breakout"):
+        raise HTTPException(422, "Unknown replay strategy")
+    notifier = request.app.state.notifier
+    key = f"{strategy}:{symbol}:{interval}:{start}:{end}:{capital}:{leverage}"
+    try:
+        config = scanner.config
+        if strategy != "binocular":
+            runtime = request.app.state.gold if strategy == "gold_asian_reversal" else request.app.state.ny
+            config = runtime.config
+            symbol = await gold_contract(exchange, config.symbol)
+            interval = config.native_interval
+        metadata = next((row for row in await exchange.contracts() if row.get("symbol") == symbol), {})
+        if not metadata:
+            raise ValueError("Select a contract listed by BingX")
+        caps = [float(metadata[key]) for key in ("maxLongLeverage", "maxShortLeverage")
+                if metadata.get(key) and float(metadata[key]) > 0]
+        if caps and leverage > min(caps):
+            raise ValueError(f"Leverage is limited to {min(caps):g}× for this contract")
+        if strategy == "binocular" and metadata.get("pricePrecision") is not None:
+            config = replace(config, tick=10 ** -int(metadata["pricePrecision"]))
+        warmup = max(0, start - 250 * INTERVALS[interval])
+        if strategy != "binocular":
+            prior_day = config.local(start).date()
+            warmup = min(start, config.bounds(prior_day)[0])
+            if config.uses_previous_profile or strategy == "gold_ny_breakout":
+                warmup = min(warmup, config.reference_window(prior_day)[0])
+        if end <= start or start % INTERVALS[interval]:
+            raise ValueError("Align the start and end to the selected candle interval")
+        candles, quality = await history(exchange, scanner.database, symbol, interval, max(0, warmup), end)
+        visible = [row for row in candles if row.start >= start]
+        quality.update(available=len(visible), expected=(end-start)//INTERVALS[interval])
+        if not visible:
+            raise ValueError("No completed candles in this range")
+        daily = None
+        if strategy == "binocular" and start >= 86_400_000:
+            day = 86_400_000
+            first = max(0, start // day * day - (config.hv_length + 2) * day)
+            daily_end = end // day * day
+            if first < daily_end:
+                days, _ = await history(exchange, scanner.database, symbol, "1d", first, daily_end)
+                daily = {row.start // day: row.close for row in days}
+        observed = await exchange.time()
+        if metadata:
+            with scanner.database:
+                scanner.database.execute("INSERT OR IGNORE INTO research_contract VALUES (?,?,?,?)",
+                                         (symbol, observed // 86_400_000, observed,
+                                          json.dumps(metadata, sort_keys=True)))
+        funding, funding_status = (), "Exchange returned no funding records"
+        try:
+            funding = await exchange.funding(symbol, start, end)
+            if funding:
+                funding_status = "BingX funding records returned for the requested range"
+        except (ValueError, KeyError, httpx.HTTPError):
+            funding_status = "Historical funding unavailable"
+        if train:
+            if test < 20 or train < 20 or holdout < 20 or len(visible)//test > 32:
+                raise ValueError("Use at least 20 bars per window and at most 32 evaluation folds")
+            if quality["available"] != quality["expected"]:
+                raise ValueError("Walk-forward requires contiguous evaluation candles. Choose a complete range.")
+            if experiment_slot.locked():
+                raise HTTPException(429, "One walk-forward experiment is already running")
+            async with experiment_slot:
+                stop = Event()
+                worker = asyncio.create_task(asyncio.to_thread(
+                    experiment, visible, config, strategy, train=train, test=test,
+                    embargo=embargo, holdout=holdout, expanding=expanding, funding=funding, daily=daily,
+                    capital=capital, leverage=leverage, cancelled=stop.is_set))
+                try:
+                    while not worker.done():
+                        if await request.is_disconnected():
+                            stop.set()
+                        await asyncio.wait((worker,), timeout=.25)
+                    result = worker.result()
+                    notifier.publish(Notice.WALK_FORWARD, f"PAPER RESEARCH · {strategy} walk-forward completed",
+                                     f"walk-forward:{result['id']}", scope=strategy)
+                    return result
+                finally:
+                    stop.set()
+        events = await asyncio.to_thread(lab_series, candles, config, strategy, start, end, funding, daily, capital, leverage)
+        notifier.publish(Notice.REPLAY, f"PAPER RESEARCH · {symbol} {interval} replay ready",
+                         f"replay:{key}", scope=strategy)
+        return dict(symbol=symbol, interval=interval,
+                    assumptions=dict(capital=capital, leverage=leverage,
+                                     risk_fraction=None if strategy == "binocular" else config.risk_fraction),
+                    candles=[asdict(row) for row in visible],
+                    events=events, quality=quality, funding=funding, funding_status=funding_status, metadata_observed_at=observed,
+                    metadata={key: metadata[key] for key in ("pricePrecision", "quantityPrecision",
+                              "tradeMinQuantity", "tradeMinUSDT", "maxLongLeverage", "maxShortLeverage")
+                              if key in metadata})
+    except (ValueError, KeyError, TypeError, httpx.HTTPError) as error:
+        if train and not await request.is_disconnected():
+            notifier.publish(Notice.OPTIMIZATION_FAILED, f"PAPER RESEARCH · {strategy} experiment failed",
+                             f"experiment-failed:{key}:{train}:{test}:{holdout}:{embargo}", scope=strategy)
+        raise HTTPException(422, str(error)) from error

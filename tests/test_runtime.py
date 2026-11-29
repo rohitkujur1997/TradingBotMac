@@ -342,7 +342,8 @@ def test_removed_strategy_archives_history_and_blocks_new_execution(tmp_path, mo
         assert state["strategy"]["breakout"] == 12
         assert "gg_sensitivity" not in state["strategy"]
         assert state["account"]["positions"] == state["account"]["orders"] == []
-        assert state["account"]["balance"] == 991
+        assert state["account"]["balance"] == 1000
+        assert client.get("/api/portfolios").json()["portfolios"][0]["metrics"]["realized_drawdown"] == 0
         archive = client.get("/api/portfolios/archive").json()
         assert archive["positions"] == [old]
         assert {row["id"] for row in archive["orders"]} == {"dedicated-order", old["id"]}

@@ -53,6 +53,11 @@ class Risk:
             raise ValueError("Risk limits must be finite and positive")
 
 
+# Retired orders remain available through the historical archive.
+ACTIVE_SCANNER_ORDER = """COALESCE(json_array_length(payload,'$.targets'),0) != 4
+    AND COALESCE(json_extract(payload,'$.portfolio_id'),'') != 'gg_shot'"""
+
+
 class Paper:
     """Local account using deterministic event IDs and atomic position updates."""
 
@@ -81,8 +86,7 @@ class Paper:
     def orders(self):
         return [json.loads(row[0]) for row in self.db.execute(
             f"""SELECT payload FROM {self.order_table}
-                WHERE COALESCE(json_array_length(payload,'$.targets'),0) != 4
-                AND COALESCE(json_extract(payload,'$.portfolio_id'),'') != 'gg_shot'
+                WHERE {ACTIVE_SCANNER_ORDER}
                 ORDER BY rowid DESC LIMIT 250""")]
 
     def order(self, symbol, interval, candle, event, now, contract, config=None):
@@ -114,22 +118,21 @@ class Paper:
                     return "Maximum open positions reached"
                 if not 1 <= rules.leverage <= rules.max_leverage:
                     return "Leverage exceeds the paper limit"
-                realized = self.db.execute(f"SELECT COALESCE(SUM(pnl),0) FROM {self.order_table} WHERE day=?",
-                                           (stamp // DAY,)).fetchone()[0]
+                realized = self.realized(day=stamp // DAY)
                 if rules.loss_streak_limit and self.loss_cooldown(stamp, rules):
                     return "Loss cooldown active"
                 if realized <= -rules.daily_loss:
                     return "Daily loss limit reached"
                 trades_today = self.db.execute(
                     f"""SELECT COUNT(*) FROM {self.order_table} WHERE day=?
-                        AND json_extract(payload,'$.state') IN ('LONG','SHORT')""", (stamp // DAY,)).fetchone()[0]
+                        AND {ACTIVE_SCANNER_ORDER} AND json_extract(payload,'$.state') IN ('LONG','SHORT')""", (stamp // DAY,)).fetchone()[0]
                 if trades_today >= rules.max_trades_per_day:
                     return "Daily trade limit reached"
                 exposure = sum(p["fill_price"] * p["quantity"] for p in positions)
                 balance = rules.starting_balance + self.realized()
                 if rules.max_drawdown < 1:
                     peak = self.db.execute(f"""SELECT MAX(equity) FROM (
-                        SELECT SUM(pnl) OVER (ORDER BY rowid) AS equity FROM {self.order_table})""").fetchone()[0]
+                        SELECT SUM(pnl) OVER (ORDER BY rowid) AS equity FROM {self.order_table} WHERE {ACTIVE_SCANNER_ORDER})""").fetchone()[0]
                     peak = rules.starting_balance + max(0, peak or 0)
                     if balance <= peak * (1 - rules.max_drawdown):
                         return "Paper drawdown limit reached"
@@ -192,7 +195,7 @@ class Paper:
         rows = self.db.execute(f"""SELECT payload FROM {self.order_table}
             WHERE json_extract(payload,'$.exit_fill') IS NOT NULL
             AND json_extract(payload,'$.state')!='PARTIAL EXIT'
-            AND COALESCE(json_array_length(payload,'$.targets'),0) != 4
+            AND {ACTIVE_SCANNER_ORDER}
             ORDER BY rowid DESC LIMIT ?""", (rules.loss_streak_limit,)).fetchall()
         if len(rows) != rules.loss_streak_limit:
             return False
@@ -203,7 +206,8 @@ class Paper:
             partial = 0
             if trade.get("entry_id"):
                 partial = self.db.execute(f"""SELECT COALESCE(SUM(pnl),0) FROM {self.order_table}
-                    WHERE json_extract(payload,'$.entry_id')=? AND json_extract(payload,'$.state')='PARTIAL EXIT'""",
+                    WHERE {ACTIVE_SCANNER_ORDER} AND json_extract(payload,'$.entry_id')=?
+                    AND json_extract(payload,'$.state')='PARTIAL EXIT'""",
                     (trade["entry_id"],)).fetchone()[0]
             if trade["pnl"] + partial >= 0:
                 return False
@@ -266,14 +270,20 @@ class Paper:
                      signal=dict(side=side, time=position["signal_time"]))
         self.order(symbol, interval, candle, event, now, None)
 
-    def realized(self):
-        return self.db.execute(f"SELECT COALESCE(SUM(pnl),0) FROM {self.order_table}").fetchone()[0]
+    def realized(self, *, day=None, since=None):
+        query = f"SELECT COALESCE(SUM(pnl),0) FROM {self.order_table} WHERE {ACTIVE_SCANNER_ORDER}"
+        if day is not None:
+            return self.db.execute(query + " AND day=?", (day,)).fetchone()[0]
+        if since is not None:
+            return self.db.execute(query + " AND day>=? AND json_extract(payload,'$.time')>=?",
+                                   (since // DAY, since)).fetchone()[0]
+        return self.db.execute(query).fetchone()[0]
 
     def performance(self):
         last = self.db.execute(f"SELECT MAX(rowid) FROM {self.order_table}").fetchone()[0]
         key = last, self.risk.starting_balance
         if self.metrics_cache is None or self.metrics_cache[0] != key:
-            rows = self.db.execute(f"SELECT payload FROM {self.order_table} ORDER BY rowid")
+            rows = self.db.execute(f"SELECT payload FROM {self.order_table} WHERE {ACTIVE_SCANNER_ORDER} ORDER BY rowid")
             self.metrics_cache = key, performance((json.loads(row[0]) for row in rows), key[1])
         return self.metrics_cache[1]
 
