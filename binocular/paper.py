@@ -138,16 +138,21 @@ class Paper:
                 if per_unit_risk <= 0 or (fill - signal["stop"]) * direction <= 0:
                     return "Stop is invalid after modeled costs"
                 trade_budget = min(rules.cash_risk, rules.daily_loss + realized)
-                quantity = min(trade_budget / per_unit_risk,
-                               (min(balance, rules.max_margin) * rules.leverage - exposure) / fill,
-                               (rules.max_exposure - exposure) / fill)
+                available_notional = min(min(balance, rules.max_margin) * rules.leverage,
+                                         rules.max_exposure) - exposure
+                quantity = min(trade_budget / per_unit_risk, available_notional / fill)
                 precision = int(contract["quantityPrecision"])
                 quantity = float(Decimal(str(quantity)).quantize(
                     Decimal(1).scaleb(-precision), rounding=ROUND_DOWN))
                 minimum_coin = float(contract.get("minSizeCoin", contract.get("tradeMinQuantity")))
                 minimum_usdt = float(contract.get("minSizeUsd", contract.get("tradeMinUSDT")))
                 if quantity <= 0 or quantity < minimum_coin or quantity * fill < minimum_usdt:
-                    return "Position size is below the minimum within paper exposure and risk limits"
+                    minimum_notional = max(minimum_usdt, minimum_coin * fill)
+                    if available_notional < minimum_notional:
+                        return (f"Only {max(0., available_notional):.4f} USDT of paper exposure is available. "
+                                f"This contract requires at least {minimum_notional:.4f} USDT.")
+                    return (f"Risk sizing and quantity precision allow {max(0., quantity * fill):.4f} USDT. "
+                            f"This contract requires at least {minimum_notional:.4f} USDT.")
                 payload = dict(id=identifier, symbol=symbol, interval=interval, state=action,
                                signal_time=signal["time"], time=stamp, side=direction,
                                signal_price=signal["price"], fill_price=fill, stop=signal["stop"],
@@ -338,7 +343,7 @@ class GoldPaper:
         return execution_price(price, side, adverse_fraction(config["slippage_bps"], config["spread_bps"]))
 
     @classmethod
-    def step(cls, state, candle, bounds, config, *, eligible=True, funding=(), reference=None):
+    def step(cls, state, candle, bounds, config, *, eligible=True, funding=(), reference=None, audit_profile=False):
         if (candle.interval != config.candle_interval or candle.start % config.candle_interval
                 or candle.end <= state.get("cursor", 0)):
             return []
@@ -376,6 +381,10 @@ class GoldPaper:
             if kind == "Funding":
                 state["funding_pnl"] = state.get("funding_pnl", 0) + event["pnl"]
 
+        if audit_profile and new_session:
+            record("Session start")
+        if audit_profile and new_session and bounds and config.uses_previous_profile and reference is not None:
+            record("Profile frozen", **{key: state["levels"][key] for key in ("vah", "val", "poc")})
         if new_session and bounds and config.uses_previous_profile and reference is None:
             record("Profile unavailable", reason="Previous configured session is missing completed candles")
 
@@ -446,6 +455,8 @@ class GoldPaper:
             if candle.end == profile_end:
                 try:
                     state["levels"] = config.levels([Candle(**row) for row in state["bars"]], bounds)
+                    if audit_profile and state["levels"]:
+                        record("Profile frozen", **{key: state["levels"][key] for key in ("vah", "val", "poc")})
                 except ValueError as error:
                     record("Profile unavailable", reason=str(error))
                 state["bars"] = []
@@ -469,20 +480,31 @@ class GoldPaper:
         fee_rate = config.fee_bps / 10_000
         risk = side * (fill - stop_fill) + fee_rate * (fill + stop_fill)
         reward = side * (target_fill - fill) - fee_rate * (fill + target_fill)
+        def skip(reason, detail=None):
+            record("Entry skipped", reason=reason, detail=detail, price=candle.close,
+                   stop=stop, target=target, net_reward_per_unit=reward,
+                   net_risk_per_unit=risk)
+
         if getattr(config, "observation_only", False):
-            record("Entry skipped", reason="Observation mode")
+            skip("Observation mode")
         elif not eligible:
-            record("Entry skipped", reason="Historical or stale confirmation")
+            skip("Historical or stale confirmation")
         elif candle.end < state.get("cooldown_until", 0):
-            record("Entry skipped", reason="Loss cooldown active")
+            skip("Loss cooldown active")
         elif equity <= (state["start_balance"] + state.get("peak_realized", 0)) * (1 - config.max_drawdown):
-            record("Entry skipped", reason="Paper drawdown limit reached")
+            skip("Paper drawdown limit reached")
         elif state["trades"] >= config.max_trades or min(equity, remaining_loss) <= 0:
-            record("Entry skipped", reason="Session risk limit")
+            skip("Session risk limit")
         elif min(stop, target) <= 0 or side * (fill - stop) <= 0 or min(risk, reward) <= 0:
-            record("Entry skipped", reason="Invalid stop or nonpositive net reward")
+            if min(stop, target) <= 0 or side * (fill - stop) <= 0 or risk <= 0:
+                detail = "Protective stop is invalid for the modeled entry"
+            elif side * (target - fill) <= 0:
+                detail = "Target is already at or beyond the entry in the wrong direction"
+            else:
+                detail = "The target leaves no positive reward after modeled trading costs"
+            skip("Invalid stop or nonpositive net reward", detail)
         elif reward / risk < config.min_reward_risk:
-            record("Entry skipped", reason="Net reward-to-risk below configured minimum")
+            skip("Net reward-to-risk below configured minimum")
         else:
             quantity = min(equity * config.risk_fraction / risk, remaining_loss / risk,
                            equity * config.leverage / fill)

@@ -10,6 +10,7 @@ from pathlib import Path
 from time import monotonic
 from math import isfinite
 import ssl
+from uuid import uuid4
 import sqlite3
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -26,17 +27,19 @@ from .gold import GoldConfig, MINUTE
 from .gold_runtime import GoldRuntime, minutes
 from .gold_ny import NewYorkConfig
 from .liquidity import LiquidityService, structure
-from .notifications import Notice, NotificationPreferences, NotificationService
+from .notifications import NotificationEvent, Notice, NotificationPreferences, NotificationService, paper_guard
 from .paper import Paper, Risk
 from .paper_reset import PaperReset
 from .sessions import IST
 from .portfolio import BINOCULAR, GOLD_ASIAN, GOLD_NY
+from .macos_notifications import NativePreferences
 from .telegram_keychain import TelegramKeychain, valid_token
 from .telegram_transport import TelegramTransport
 from .persistence import backend_lock, database_session
 from .replay import gold_window_trial, compare, compare_liquidity, optimize_profile, walk_forward
 from .risk_quote import RiskQuote
 from .strategy import Config, DAY, Strategy
+from .research_api import router as research_router
 
 
 class Watchlist(BaseModel):
@@ -243,9 +246,12 @@ class Scanner:
                     position = active_paper.position(symbol)
                     if reason:
                         self.rejections[key] = {"reason": reason, "time": candle.end}
-                        self.notice(Notice.RISK, f"PAPER · {symbol} {interval} entry blocked · {reason}",
-                                    f"risk:{self.generation}:{self.portfolio_id}:{symbol}:{interval}:{candle.end}",
-                                    stamp=candle.end // 1000, critical=True, scope=self.portfolio_id)
+                        stamp = candle.end // 1000
+                        guard = paper_guard(reason, self.portfolio_id, stamp, generation=self.generation)
+                        if guard:
+                            kind, identifier = guard
+                            self.notice(kind, f"PAPER · {config.indicator} risk guard · {reason}",
+                                        identifier, stamp=stamp, critical=True, scope=self.portfolio_id)
         self.engines[key] = engine
         self.data[key] = dict(series=series[-600:], active=asdict(engine.active) if engine.active else None)
         self.watermark[key] = candles[-1].end
@@ -443,6 +449,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title="BinocularTradingTerminal", lifespan=lifespan)
+app.include_router(research_router)
 
 
 ORIGINS = ["http://127.0.0.1:1420", "tauri://localhost", "http://tauri.localhost"]
@@ -748,6 +755,46 @@ async def scanner_action(action: str):
     return await state()
 
 
+@app.get("/api/notifications/mac")
+async def mac_notifications():
+    return app.state.notifier.mac.snapshot()
+
+
+@app.put("/api/notifications/mac")
+async def save_mac_notifications(preferences: NativePreferences):
+    notifier = app.state.notifier
+    with notifier.outbox.db:
+        if preferences.enabled and not (notifier.preferences.enabled or notifier.mac.prefs.enabled):
+            notifier.seed_ledgers()
+    notifier.mac.configure(preferences)
+    return notifier.mac.snapshot()
+
+
+@app.post("/api/notifications/mac/permission")
+async def mac_permission(prompt: bool = False):
+    channel = app.state.notifier.mac
+    await channel.check(prompt)
+    return channel.snapshot()
+
+
+@app.post("/api/notifications/mac/test", status_code=202)
+async def test_mac_notification():
+    notifier = app.state.notifier
+    with notifier.outbox.db:
+        now = int(notifier.clock())
+        last = notifier.outbox.cursor("mac_last_test")
+        if last is not None and now < last + 10:
+            raise HTTPException(429, "Wait ten seconds before another test")
+        notifier.outbox.checkpoint("mac_last_test", now)
+        notifier.mac.enqueue(NotificationEvent(uuid4().hex, Notice.TEST, "macOS notification test", now, True), now)
+    return notifier.mac.snapshot()
+
+
+@app.post("/api/notifications/mac/navigation")
+async def mac_notification_navigation():
+    return app.state.notifier.mac.navigation() or {}
+
+
 @app.get("/api/telegram")
 async def telegram_settings():
     return app.state.notifier.snapshot()
@@ -882,6 +929,9 @@ async def replay_gold_api(gold, start, end, candidate_profile_start, candidate_p
         candles = await minutes(gold.exchange, market, history_start, end, now, width=width, native=config.native_interval)
         runs, folds, cutoff = await asyncio.to_thread(
             gold_window_trial, candles, configs, funding=funding, start=start, end=end, holdout=holdout)
+        app.state.notifier.publish(Notice.BACKTEST, f"PAPER RESEARCH · {gold.label} backtest completed",
+                                   f"gold-backtest:{gold.portfolio}:{start}:{end}:{holdout}:{compare_variants}",
+                                   scope=gold.portfolio)
         result = dict(baseline=runs[0], market_symbol=market, funding_status=funding_status,
                       windows=[item.model_dump(mode="json") for item in configs],
                       walk_forward=folds, evaluation_start=cutoff, holdout=holdout)
@@ -1016,6 +1066,8 @@ async def backtest(symbol: str, interval: str, out_of_sample: bool = True,
                                            threshold=liquidity_threshold, start=start, **assumptions)
         optimization = await asyncio.to_thread(optimize_profile, candles, config,
                                                evaluation_start=evaluation[0].start, **assumptions) if optimize else None
+        app.state.notifier.publish(Notice.BACKTEST, f"PAPER RESEARCH · {symbol} {interval} backtest completed",
+                                   f"backtest:{symbol}:{interval}:{start_at}:{end_at}:{out_of_sample}", scope=BINOCULAR)
         return {**result, "funding_available": funding_available, "walk_forward": folds,
                 "indicator": config.indicator, "liquidity_study": study, "optimization": optimization}
     except (ValueError, httpx.HTTPError) as error:

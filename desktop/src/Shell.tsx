@@ -10,7 +10,7 @@ export const modules = [
   {name:'Positions and History', icon:'≡', pages:['Positions','Open orders','Order history','Trade history','Legacy archive']},
   {name:'Backtesting', icon:'↗', pages:['Replay']},
   {name:'Liquidity Map', icon:'≋', pages:['Liquidity map']},
-  {name:'Telegram and Settings', icon:'⚙', pages:['System health','Connection','Execution limits','Preferences','Telegram','Paper reset','System log']},
+  {name:'Telegram and Settings', icon:'⚙', pages:['System health','Connection','Execution limits','Preferences','Notifications','Paper reset','System log']},
 ]
 
 const pageTitles: Record<string,string> = { 'Portfolio overview':'Accounts', Strategy:'Configuration',

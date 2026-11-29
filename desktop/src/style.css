@@ -164,3 +164,18 @@ button.primary{background:#6ae3be;color:#10251e;border-color:#6ae3be;font-weight
 .virtual-rows{max-height:300px;overflow:auto}
 .virtual-rows th{position:sticky;top:0;z-index:1;background:#141e2c}
 .virtual-rows tbody tr:not([aria-hidden]) td{height:36px;padding-block:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+.replay-lab .replay-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(15rem,19rem); gap:1rem; align-items:start }
+.replay-lab .replay-grid .fields { grid-template-columns:repeat(2,minmax(0,1fr)); margin-top:.75rem }
+.replay-lab details { margin-block:.75rem }
+.replay-lab summary { cursor:pointer }
+@media (max-width: 1060px) { .replay-lab .replay-grid { grid-template-columns:minmax(0,1fr) } }
+
+tr.notification-highlight { background:#1b4043; outline:1px solid #50d9ba; outline-offset:-1px }
+.replay-skip-details { display:block; color:var(--muted,#aab9ce); margin-top:.25rem }
+.ist-date-time { min-width:0; margin:0; padding:.4rem .55rem .55rem; border:1px solid var(--line); border-radius:7px }
+.ist-date-time legend { padding-inline:.2rem }
+.ist-date-time input { width:100% }
+.ist-clock { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.4rem; margin-top:.4rem }
+.ist-clock label { font-size:.8rem }
+.ist-clock select { width:100% }

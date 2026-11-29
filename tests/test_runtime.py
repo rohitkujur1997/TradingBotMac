@@ -519,3 +519,12 @@ def test_scanner_run_intent_resumes_on_backend_restart(tmp_path, monkeypatch):
     with TestClient(app, base_url="http://localhost") as client:
         assert not client.get("/api/portfolios").json()["portfolios"][0]["running"]
     assert starts == ["binocular", "binocular"]
+
+
+def test_paper_minimum_rejection_reports_available_exposure():
+    with sqlite3.connect(":memory:") as db:
+        paper = Paper(db, Risk(max_margin=1, leverage=1))
+        reason = paper.order("BTC-USDT", "1m", BAR, ENTRY, 60_001, RULES)
+        assert reason == ("Only 1.0000 USDT of paper exposure is available. "
+                          "This contract requires at least 2.0000 USDT.")
+        assert not paper.orders()

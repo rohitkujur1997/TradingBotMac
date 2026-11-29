@@ -118,3 +118,11 @@ The notification worker runs with the backend, including when it is managed by t
 New York defaults to a completed 09:30–10:30 opening-range profile and a 16:00 entry cutoff, all in America/New_York. Breakouts are evaluated on completed 15-minute candles. Both Gold strategies label their OHLCV-based profiles as estimates. [Architecture, migration and verification](docs/ARCHITECTURE_AUDIT.md)
 
 For the current calendar, previous-session profile, staged paper reset, and audit results, see [vNext audit and operations](docs/VNEXT.md).
+
+## Replay Lab
+
+Open **Backtesting → Replay** for historical candle playback, a simulated futures ticket, and Advanced-mode walk-forward research. The existing strategy backtests remain available on the same page. [Replay Lab guide and benchmark](docs/REPLAY_LAB.md)
+
+## Native macOS notifications
+
+Open **Telegram and Settings → Notifications** for Mac and Telegram preferences. [Install the macOS helper and set permissions](docs/MAC_NOTIFICATIONS.md).

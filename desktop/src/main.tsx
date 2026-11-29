@@ -1,3 +1,4 @@
+import {IstDateTime} from './IstDateTime'
 import {lazy, Suspense, useEffect, useRef, useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {CandlestickSeries, ColorType, CrosshairMode, LineSeries, LineType, TickMarkType, createChart, createSeriesMarkers, type IChartApi, type Logical, type ISeriesApi, type ISeriesMarkersPluginApi, type SeriesMarker, type UTCTimestamp} from 'lightweight-charts'
@@ -5,14 +6,16 @@ import {Shell, Tabs, usePreference} from './Shell'
 import {EquityCurve, RiskCalculator} from './AnalysisControls'
 import {ChartLiquidity, layerColors, liquidityLabels, nearbyLiquidations, type DepthSnapshot, type LiquidityLayer, type StructureZone} from './ChartLiquidity'
 import {LiquidityMap} from './LiquidityMap'
+import {istStamp} from './backtestTime'
 import {exportCsv} from './exportCsv'
 import './style.css'
 
+const ReplayLab=lazy(()=>import('./ReplayLab'))
 const PaperReset=lazy(()=>import('./PaperReset').then(module=>({default:module.PaperReset})))
 
 const GoldSession=lazy(()=>import('./GoldSession').then(module=>({default:module.GoldSession})))
 const Portfolios=lazy(()=>import('./Portfolios').then(module=>({default:module.Portfolios})))
-const TelegramSettings=lazy(()=>import('./TelegramSettings').then(module=>({default:module.TelegramSettings})))
+const NotificationSettings=lazy(()=>import('./NotificationSettings').then(module=>({default:module.NotificationSettings})))
 
 type Signal = {time:number; side:number; price:number; stop:number; targets:number[]}
 type Row = {price?:number; symbol:string; interval:string; time:number; trend:string; status:string; rsi:number|null; adx:number|null; active:Signal|null}
@@ -516,6 +519,7 @@ function App() {
   const [wideChart,setWideChart] = useState(false)
   const [advanced,setAdvanced] = usePreference('binocular.ui.advanced',false)
   const [pane,setPane] = useState('Overview')
+  const [alertResource,setAlertResource]=useState<string>()
   const [strategyView,setStrategyView] = usePreference('binocular.strategy.view','binocular')
   const goldSelected = strategyView!=='binocular'
   const nySelected = strategyView==='gold_ny_breakout'
@@ -677,14 +681,15 @@ function App() {
     const settings=new URLSearchParams({out_of_sample:String(out), equity:String(replaySettings.equity),
       fee_bps:String(replaySettings.fee_bps), slippage_bps:String(replaySettings.slippage_bps), spread_bps:String(replaySettings.spread_bps), include_funding:String(replaySettings.include_funding),
       test_liquidity:String(replaySettings.test_liquidity), liquidity_threshold:String(replaySettings.liquidity_threshold), optimize:String(replaySettings.optimize)})
-    if(replaySettings.start) settings.set('start_at',String(new Date(replaySettings.start).getTime()))
-    if(replaySettings.end) settings.set('end_at',String(new Date(replaySettings.end).getTime()))
+    if(replaySettings.start) settings.set('start_at',String(istStamp(replaySettings.start)))
+    if(replaySettings.end) settings.set('end_at',String(istStamp(replaySettings.end)))
     try {const result=await api<Replay>(`backtest/${symbol}/${interval}?${settings}`);setResults(result);setCursor(result.enabled.series.length)}
     catch(error){report(error)}
     finally{setBusy(false)}
   }
 
   function navigate(name:string,portfolio?:string) {
+    setAlertResource(undefined)
     if(portfolio)setStrategyView(portfolio)
     if(name==='Gold Asian')setStrategyView('gold_asian_reversal')
     if(name==='Gold New York')setStrategyView('gold_ny_breakout')
@@ -698,6 +703,28 @@ function App() {
     if(name==='Strategy' && state) setConfig(state.strategy)
     if(name==='Execution limits' && state) setLimits(state.risk)
   }
+  useEffect(()=>{
+    if(!('__TAURI_INTERNALS__' in window))return
+    let active=true
+    let inFlight=false
+    async function readLink(){
+      if(!active||inFlight||document.visibilityState!=='visible')return
+      inFlight=true
+      try {
+        const link=await api<{pane?:string;scope?:string;resource?:string}>('notifications/mac/navigation','POST',{})
+        if(!active||!link.pane)return
+        if(link.scope && link.scope!=='system')setStrategyView(link.scope)
+        setAlertResource(link.resource)
+        setPane(link.pane)
+        setFeedback('')
+      } catch { /* The dashboard already reports backend connectivity. */ }
+      finally {inFlight=false}
+    }
+    void readLink()
+    const timer=window.setInterval(readLink,3000)
+    window.addEventListener('focus',readLink)
+    return ()=>{active=false;window.clearInterval(timer);window.removeEventListener('focus',readLink)}
+  },[])
   const configFields:Record<string,string[]> = {
     General:['setup','direction','cooldown','follow_through'],
     Trend:['fast','slow','major','use_vwap','use_major'],
@@ -740,16 +767,19 @@ function App() {
       {serviceUnavailable && <div className="notice" role="status">Reconnecting to the local backend…</div>}
       {!state && !error && !serviceUnavailable && <div className="notice" role="status">Loading the local terminal…</div>}
       {pane==='Liquidity map' && state && <LiquidityMap symbols={state.watchlist.symbols} initialSymbol={symbol} initialInterval={interval} request={api}/>}
-      {['Workspace','Strategy','Replay'].includes(pane) && <div className="actions">
+      {['Workspace','Strategy'].includes(pane) && <div className="actions">
         <label>Strategy <select value={strategyView} onChange={e=>setStrategyView(e.target.value)}>
           <option value="binocular">Binocular</option>
           <option value="gold_asian_reversal">Gold Asian Reversal</option>
           <option value="gold_ny_breakout">Gold New York Breakout</option>
         </select></label>
       </div>}
-      {(pane==='Gold Asian'||pane==='Gold New York'||(goldSelected && ['Workspace','Strategy','Replay'].includes(pane))) &&
+      {pane==='Replay' && <Suspense fallback={<p>Loading Replay Lab…</p>}>
+        <ReplayLab request={api} onStrategy={setStrategyView} watchlist={state?.watchlist.symbols??[]} symbol={symbol || 'BTC-USDT'} interval={interval || '15m'} strategy={strategyView} advanced={advanced}/>
+      </Suspense>}
+      {(pane==='Gold Asian'||pane==='Gold New York'||(goldSelected && ['Workspace','Strategy'].includes(pane))) &&
         <Suspense fallback={<p>Loading Gold…</p>}><GoldSession key={pane+strategyView}
-          request={api} variant={nySelected?'ny':'asian'} advanced={advanced}
+          request={api} variant={nySelected?'ny':'asian'} advanced={advanced} highlightedEvent={alertResource}
           view={pane==='Replay'?'Replay':pane==='Strategy'?'Strategy':'Workspace'}/></Suspense>}
       {pane==='Workspace' && !goldSelected && <>
         <div className="actions">
@@ -811,7 +841,8 @@ function App() {
         <h2>{pane==='Order history' ? 'Paper order history' : 'Paper positions'}</h2>
         <div className="tiles">{([['Balance',state.account.balance],['Realized P&L',state.account.realized],['Unrealized P&L',state.account.unrealized],['Active cash risk',state.account.active_risk]] as const).map(([label,amount])=><article key={label}>{label}<strong>{n(amount)} USDT</strong></article>)}</div>
         <table><thead><tr>{['Time','Contract','Timeframe','State','Signal','Entry fill','Exit fill','Quantity','P&L'].map(h=><th key={h}>{h}</th>)}</tr></thead>
-        <tbody>{(pane==='Positions'?state.account.positions:state.account.orders).map(order=><tr key={order.id}><td>{stamp(order.time)}</td><td>{order.symbol}</td><td>{order.interval}</td><td>{order.state}</td><td>{n(order.signal_price,8)}</td><td>{n(order.fill_price,8)}</td><td>{n(order.exit_fill,8)}</td><td>{n(order.quantity,8)}</td><td>{n(order.pnl)}</td></tr>)}</tbody></table>
+        <tbody>{(pane==='Positions'?state.account.positions:state.account.orders).map(order=><tr key={order.id} className={order.id===alertResource?'notification-highlight':undefined}
+          ref={order.id===alertResource?node=>{if(node)node.scrollIntoView({block:'nearest'})}:undefined}><td>{stamp(order.time)}</td><td>{order.symbol}</td><td>{order.interval}</td><td>{order.state}</td><td>{n(order.signal_price,8)}</td><td>{n(order.fill_price,8)}</td><td>{n(order.exit_fill,8)}</td><td>{n(order.quantity,8)}</td><td>{n(order.pnl)}</td></tr>)}</tbody></table>
         {pane==='Positions' && !state.account.positions.length && <div className="notice" role="status">
           {state.mode==='Scanner' ? 'Scanner mode is active. Switch to Paper to open simulated positions from future eligible calls.' : 'No open paper positions. A new call must pass the paper risk limits to open a position.'}
           {state.mode==='Scanner' && <button disabled={saving || state.emergency_stop} onClick={()=>void change('scanner/paper','POST')}>Switch to paper</button>}
@@ -919,14 +950,18 @@ function App() {
           Array.isArray(value)?<span className="targets">{value.map((v,i)=><input key={i} aria-label={'Target '+(i+1)} type="number" min=".1" step=".1" value={v} onChange={e=>setConfig({...config,[key]:value.map((old,j)=>j===i?Number(e.target.value):old)})}/>)}</span>:
           <input type="number" step="any" value={String(value)} onChange={e=>setConfig({...config,[key]:Number(e.target.value)})}/>}
         </label>)}</div><button disabled={saving} onClick={()=>void change('strategy','PUT',config)}>Apply strategy configuration</button></section>}
-      {pane==='Replay' && !goldSelected && <section className="panel settings"><h2>Replay market</h2>
+      {pane==='Replay' && advanced && <details className="panel settings"><summary>Advanced studies and legacy reports</summary>
+        {goldSelected && <Suspense fallback={<p>Loading Gold study…</p>}><GoldSession request={api}
+          key={strategyView} variant={nySelected?'ny':'asian'} advanced={advanced} view="Replay"/></Suspense>}
+        {!goldSelected && <p>The original follow-through comparison uses one contract unit per trade. Its starting capital is the equity-curve baseline.</p>}
+      {!goldSelected && <section className="panel settings"><h2>Replay market</h2>
         <div className="fields">
           <label>Contract<select value={symbol ?? ''} onChange={e=>{setSelected({symbol:e.target.value,interval:interval ?? '5m'});setResults(null)}}>{state?.watchlist.symbols.map(value=><option key={value}>{value}</option>)}</select></label>
           <label>Timeframe<select value={interval ?? ''} onChange={e=>{if(symbol)setSelected({symbol,interval:e.target.value});setResults(null)}}>{state?.watchlist.intervals.map(value=><option key={value}>{value}</option>)}</select></label>
         </div>
         <div className="fields">
-          <label>Start date<input type="datetime-local" value={replaySettings.start} onChange={e=>setReplaySettings({...replaySettings,start:e.target.value})}/></label>
-          <label>End date<input type="datetime-local" value={replaySettings.end} onChange={e=>setReplaySettings({...replaySettings,end:e.target.value})}/></label>
+          <IstDateTime label="Start" value={replaySettings.start} onChange={value=>setReplaySettings({...replaySettings,start:value})}/>
+          <IstDateTime label="End" value={replaySettings.end} onChange={value=>setReplaySettings({...replaySettings,end:value})}/>
           {(['equity','fee_bps','slippage_bps','spread_bps'] as const).map(key=><label key={key}>{{equity:'Starting capital',fee_bps:'Commission (bps)',slippage_bps:'Slippage (bps)',spread_bps:'Full spread (bps)'}[key]}
             <input type="number" min={key==='equity'?1:0} step="any" value={replaySettings[key]} onChange={e=>setReplaySettings({...replaySettings,[key]:Number(e.target.value)})}/></label>)}
         </div>
@@ -951,7 +986,7 @@ function App() {
         {results && !results.funding_available && <p>Funding data was unavailable for this replay.</p>}
         {results && <table><thead><tr><th>Metric</th><th>Enabled</th><th>Disabled</th></tr></thead><tbody>{Object.entries(results.enabled.metrics).map(([key,value])=><tr key={key}><td>{key.replaceAll('_',' ')}</td><td>{n(value,4)}</td><td>{n(results.disabled.metrics[key],4)}</td></tr>)}</tbody></table>}
       </section>}
-      {pane==='Replay' && !goldSelected && results && <section className="panel settings"><h2>Replay timeline</h2>
+      {!goldSelected && results && <section className="panel settings"><h2>Replay timeline</h2>
         <div className="watch-actions"><button onClick={()=>{if(cursor>=results.enabled.series.length)setCursor(1);setPlaying(!playing)}}>{playing?'Pause':'Play'}</button>
           <button disabled={cursor>=results.enabled.series.length} onClick={()=>{setPlaying(false);setCursor(cursor+1)}}>Step</button>
           <label>Speed <select value={speed} onChange={e=>setSpeed(Number(e.target.value))}>{[1,4,12].map(value=><option key={value} value={value}>{value} bars/sec</option>)}</select></label>
@@ -964,10 +999,11 @@ function App() {
         {results.enabled.trades.length ? <table><thead><tr><th>Time</th><th>Exit</th><th>P&L</th><th>Fees</th><th>Funding</th></tr></thead>
           <tbody>{results.enabled.trades.map((trade,index)=><tr key={index}><td>{stamp(trade.time)}</td><td>{trade.state}</td><td>{n(trade.pnl)}</td><td>{n(trade.fees)}</td><td>{n(trade.funding)}</td></tr>)}</tbody></table> : <p>No completed trades.</p>}
       </section>}
-      {pane==='Replay' && !goldSelected && !!results?.walk_forward.length && <section className="panel settings additional"><h2>Walk-forward windows</h2>
+      {!goldSelected && !!results?.walk_forward.length && <section className="panel settings additional"><h2>Walk-forward windows</h2>
         <table><thead><tr><th>Evaluation start</th><th>Evaluation end</th><th>Net P&L enabled</th><th>Net P&L disabled</th></tr></thead>
         <tbody>{results.walk_forward.map(result=><tr key={result.start}><td>{stamp(result.start)}</td><td>{stamp(result.end)}</td><td>{n(result.metrics.enabled.net_pnl)}</td><td>{n(result.metrics.disabled.net_pnl)}</td></tr>)}</tbody></table>
       </section>}
+      </details>}
       {pane==='Risk calculator' && <RiskCalculator request={api}/>}
 
       {pane==='Portfolio overview' && <section className="panel settings additional">
@@ -979,7 +1015,7 @@ function App() {
       {pane==='Trade history' && state && <section className="panel settings"><h2>Closed paper trades</h2><PaperRows items={state.account.orders.filter(item=>item.exit_fill!==undefined && item.state!=='PARTIAL EXIT')}/></section>}
       {['Overview','Portfolio overview','System health','Legacy archive'].includes(pane) && <Suspense fallback={<p>Loading portfolios…</p>}><Portfolios request={api} view={pane} navigate={navigate}/></Suspense>}
       {pane==='Paper reset' && <Suspense fallback={<p>Loading reset…</p>}><PaperReset request={api}/></Suspense>}
-      {pane==='Telegram' && <Suspense fallback={<p>Loading Telegram settings…</p>}><TelegramSettings request={api}/></Suspense>}
+      {pane==='Notifications' && <Suspense fallback={<p>Loading notification settings…</p>}><NotificationSettings request={api}/></Suspense>}
       {pane==='Preferences' && <LiquidityPreferences symbols={state?.watchlist.symbols??[]}/>}
       {pane==='Execution limits' && !advanced && <section className="panel settings"><h2>Execution limits</h2><p>Paper risk and execution assumptions are in Advanced mode.</p><button onClick={()=>setAdvanced(true)}>Show execution limits</button></section>}
       {pane==='Execution limits' && advanced && limits && <section className="panel settings additional"><h2>Paper execution limits</h2>

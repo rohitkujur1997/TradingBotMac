@@ -18,7 +18,7 @@ def replay_candles(candles, end=None):
 
 
 def replay(candles, config, *, start=0, fee_bps=5, slippage_bps=2, quantity=1,
-           equity=1000, funding=(), daily=None, end=None, entry_filter=None):
+           equity=1000, funding=(), daily=None, end=None, entry_filter=None, leverage=None):
     """Apply the source event sequence and separately price simulated fills."""
     import numpy as np
 
@@ -28,6 +28,7 @@ def replay(candles, config, *, start=0, fee_bps=5, slippage_bps=2, quantity=1,
     trades, series = [], []
     adverse = slippage_bps / 10_000
     fee = fee_bps / 10_000
+    balance_at_entry = equity
     for candle in replay_candles(candles, end):
         event = engine.update(candle, candle.end)
         series.append({**asdict(candle), **engine.indicators,
@@ -37,15 +38,19 @@ def replay(candles, config, *, start=0, fee_bps=5, slippage_bps=2, quantity=1,
         direction = event.signal.side
         if event.state in ("LONG", "SHORT") and candle.start >= start:
             if entry_filter is None or entry_filter(candle.end, direction):
-                positions = event.time, execution_price(event.price, direction, adverse)
+                fill = execution_price(event.price, direction, adverse)
+                size = quantity if leverage is None else max(0, balance_at_entry) * leverage / (fill * (1 + fee * leverage))
+                if size > 0:
+                    positions = event.time, fill, size
         elif event.state in ("STOP LOSS", "TARGET HIT", "EARLY EXIT", "REVERSAL") and positions:
-            entry_time, fill = positions
+            entry_time, fill, size = positions
             exit_fill = execution_price(event.price, -direction, adverse)
-            fees = quantity * (fill + exit_fill) * fee
-            funding_paid = sum(direction * quantity * price * rate for stamp, price, rate in funding
+            fees = size * (fill + exit_fill) * fee
+            funding_paid = sum(direction * size * price * rate for stamp, price, rate in funding
                                if entry_time + candle.interval < stamp <= event.time + candle.interval)
-            pnl = quantity * (exit_fill - fill) * direction - fees - funding_paid
-            trades.append(dict(**asdict(event), signal_price=event.signal.price, fill_price=fill,
+            pnl = size * (exit_fill - fill) * direction - fees - funding_paid
+            balance_at_entry += pnl
+            trades.append(dict(**asdict(event), quantity=size, signal_price=event.signal.price, fill_price=fill,
                                exit_fill=exit_fill, fees=fees, funding=funding_paid, pnl=pnl,
                                holding_minutes=(event.time-entry_time)/MINUTE))
             positions = None
@@ -167,7 +172,7 @@ def optimize_profile(candles, config, *, evaluation_start=0, **settings):
                 test=replay(candles, selected, start=test_start, **settings)["metrics"])
 
 
-def replay_gold(candles, config, *, funding=(), start=None, end=None):
+def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_profile=False, trade_from=None):
     """Replay ordered closed minutes through the same Gold execution rules as the scanner."""
     state, events, sessions = {}, [], {}
     if start is not None and end is not None:
@@ -227,7 +232,8 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None):
                 references[day] = None
         try:
             updates = GoldPaper.step(state, candle, bounds, config,
-                                     funding=funding_by_minute.get(candle.start, ()), reference=references.get(day))
+                                     funding=funding_by_minute.get(candle.start, ()), reference=references.get(day),
+                                     eligible=trade_from is None or candle.start >= trade_from, audit_profile=audit_profile)
         except ValueError as error:
             blocked = str(error)
             summary["status"] = "Blocked by position data gap"
