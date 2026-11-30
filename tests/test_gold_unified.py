@@ -1,0 +1,166 @@
+from datetime import datetime, time, timezone
+import json
+
+from fastapi.testclient import TestClient
+
+from binocular.api import app
+from binocular.domain import Candle
+from binocular.gold import MINUTE
+from binocular.gold_unified import SessionWindow, UnifiedGoldConfig, paper_quantity
+from binocular.paper import GoldPaper
+
+
+TERMS = dict(precision=4, minimum="0.0006", notional="2")
+
+
+def stamp(value):
+    return int(datetime.fromisoformat(value).replace(tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def test_session_dst_and_overnight_identity():
+    ny = SessionWindow(name="New York", opens=time(9, 30), closes=time(16))
+    for day, starts in (("2026-03-06", "14:30"), ("2026-03-09", "13:30")):
+        session = list(ny.occurrences(stamp(day + "T16:00")))[1]
+        assert session["start"] == stamp(day + "T" + starts)
+        assert session["freeze"] - session["start"] == 60 * MINUTE
+    sydney = SessionWindow(name="Sydney", opens=time(22), closes=time(3))
+    prior = list(sydney.occurrences(stamp("2026-07-13T16:00")))[0]
+    assert prior["start"] < stamp("2026-07-13T16:00") < prior["end"]
+    assert prior["end"] - prior["start"] == 300 * MINUTE
+    assert not prior["closed"]
+
+
+def scenario(missing=None):
+    config = UnifiedGoldConfig(sessions=(SessionWindow(name="London", opens=time(8), closes=time(10),
+                                                       opening_minutes=15),))
+    opened = stamp("2026-01-12T08:00")
+    bounds = config.bounds(config.local(opened).date())
+    state, events = {}, []
+    for offset in range(120):
+        if offset == missing:
+            continue
+        price = 100 if offset < 15 else 103 if offset < 30 else 104 if offset < 35 else 100.2
+        radius = .1 if offset >= 35 else 1
+        bar = Candle(opened + offset * MINUTE, MINUTE, price, price + radius, price - radius, price, 20)
+        events += GoldPaper.step(state, bar, bounds, config, contract=TERMS)
+        if offset == 34:
+            state = json.loads(json.dumps(state))
+        assert not GoldPaper.step(state, bar, bounds, config, contract=TERMS)
+    return opened, state, events
+
+
+def test_frozen_profile_breakout_recovery_and_early_exit():
+    opened, state, events = scenario()
+    frozen, = [event for event in events if event["kind"] == "Profile frozen"]
+    entry, = [event for event in events if event["kind"] == "Entry"]
+    exit_, = [event for event in events if event["kind"] == "Early exit"]
+    assert frozen["time"] == opened + 15 * MINUTE
+    assert entry["time"] == opened + 35 * MINUTE
+    assert entry["family"] == "breakout" and entry["session_name"] == "London"
+    assert exit_["entry_id"] == entry["id"]
+    assert state["position"] is None
+    assert state["gold_references"][0]["id"] == frozen["session_id"]
+
+
+def test_gap_disqualifies_session_and_paper_size_rounds_down():
+    _, state, events = scenario(missing=2)
+    assert not state["gold_references"]
+    assert not any(event["kind"] in ("Profile frozen", "Entry") for event in events)
+    assert paper_quantity(.00059, 3660, TERMS) == 0
+    assert paper_quantity(.000699, 3660, TERMS) == .0006
+
+
+def test_unified_api_defaults_to_paused_and_exact_contract(monkeypatch, tmp_path):
+    monkeypatch.setenv("BINOCULAR_DB", str(tmp_path / "paper.sqlite"))
+    with TestClient(app, base_url="http://localhost") as client:
+        info = client.get("/api/gold/unified").json()
+        assert not info["enabled"]
+        assert info["config"]["symbol"] == "NCCOGOLD2USD-USDT"
+        assert len(info["calendar"]["sessions"]) == 4
+        assert client.post("/api/portfolios/gold_ny_breakout/start", json={}).status_code == 409
+        info["config"]["symbol"] = "XAU-USDT"
+        assert client.put("/api/gold/unified", json={"config": info["config"], "enabled": False}).status_code == 422
+
+
+def test_reversal_requires_follow_through_back_inside_value():
+    config = UnifiedGoldConfig()
+    close = stamp("2026-01-12T09:05")
+    bar = Candle(close - MINUTE, MINUTE, 106, 107, 105, 106, 20)
+    previous = dict(side=-1, family="reversal", boundary=110, extreme=111, close=108, expires=close)
+    levels = dict(val=90, vah=110, poc=100)
+    assert config.confirm(dict(levels=levels, pending=previous), [None] * 5, bar, [2] * 14) == dict(
+        side=-1, stop=111.5, target=100, family="reversal", boundary=110)
+    assert config.confirm(dict(levels=levels, pending={**previous, "close": 104}),
+                          [None] * 5, bar, [2] * 14) is None
+
+
+def test_daily_loss_lockout_survives_serialization_and_rolls_at_utc_midnight():
+    config = UnifiedGoldConfig()
+    start = stamp("2026-01-12T12:00")
+    state = {}
+    bar = Candle(start, MINUTE, 100, 101, 99, 100, 2)
+    bounds = config.bounds(config.local(start).date())
+    GoldPaper.step(state, bar, bounds, config, contract=TERMS)
+    state["position"] = dict(side=1, stop=99, target=110, fill=100, quantity=1, partial=False,
+                             costs=config.model_dump(), entry_id="test-risk", trade_pnl=0)
+    crash_gap = Candle(bar.end, MINUTE, 85, 85, 85, 85, 2)
+    events = GoldPaper.step(state, crash_gap, bounds, config, contract=TERMS)
+    assert any(row["kind"] == "Daily loss lockout" for row in events)
+    resumed = json.loads(json.dumps(state))
+    later = Candle(crash_gap.end, MINUTE, 85, 86, 84, 85, 2)
+    GoldPaper.step(resumed, later, bounds, config, contract=TERMS)
+    assert resumed["daily_locked"]
+    midnight = stamp("2026-01-13T00:00")
+    first = Candle(midnight, MINUTE, 85, 86, 84, 85, 2)
+    GoldPaper.step(resumed, first, config.bounds(config.local(midnight).date()), config, contract=TERMS)
+    assert not resumed.get("daily_locked")
+    assert resumed["day_open_equity"] < 1000
+
+
+def test_worker_reconciles_existing_paper_position_after_restart(monkeypatch, tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+    from binocular import gold_runtime
+    from binocular.persistence import database_session
+
+    opened = stamp("2026-01-12T08:00")
+    config = UnifiedGoldConfig(sessions=(SessionWindow(name="London", opens=time(8), closes=time(10),
+                                                       opening_minutes=15),))
+    now = opened + 35 * MINUTE + 1000
+    bars = []
+    for offset in range(-480, 40):
+        price = 100 if offset < 15 else 103 if offset < 30 else 104 if offset < 35 else 100.2
+        radius = .1 if offset >= 35 else 1
+        bars.append(Candle(opened + offset * MINUTE, MINUTE, price, price + radius, price - radius, price, 20))
+
+    class Exchange:
+        async def time(self):
+            return now
+
+        async def contracts(self):
+            return [dict(symbol=config.symbol, status=1, apiStateOpen="true",
+                         quantityPrecision=4, tradeMinQuantity=.0006, tradeMinUSDT=2)]
+
+        async def candles(self, symbol, interval, limit, startTime, endTime):
+            assert (symbol, interval) == (config.symbol, "1m")
+            return [row for row in bars if startTime <= row.start <= endTime][:limit]
+
+        async def funding(self, *_):
+            return []
+
+    monkeypatch.setattr(gold_runtime, "time", lambda: now / 1000)
+    with database_session(tmp_path / "worker.sqlite") as db:
+        scanner = SimpleNamespace(exchange=Exchange(), database=db.driver_connection, stop=False,
+                                  load=lambda key: config.model_dump_json() if key == "gold_unified" else None)
+        socket = SimpleNamespace(attach=lambda *_: None)
+        worker = gold_runtime.GoldRuntime(scanner, socket, UnifiedGoldConfig)
+        asyncio.run(worker.reconcile())
+        asyncio.run(worker.reconcile())
+        assert worker.checkpoint["position"]
+        restored = gold_runtime.GoldRuntime(scanner, socket, UnifiedGoldConfig)
+        now = opened + 40 * MINUTE + 1000
+        asyncio.run(restored.reconcile())
+        asyncio.run(restored.reconcile())
+        assert restored.checkpoint["position"] is None
+        assert [event["kind"] for event in restored.paper.events()].count("Entry") == 1
+        assert [event["kind"] for event in restored.paper.events()].count("Early exit") == 1

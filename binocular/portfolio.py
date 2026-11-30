@@ -4,6 +4,7 @@ from collections import defaultdict
 BINOCULAR = "binocular"
 GOLD_ASIAN = "gold_asian_reversal"
 GOLD_NY = "gold_ny_breakout"
+GOLD_UNIFIED = "gold_unified"
 
 
 def performance(events, balance, *, gold=False):
@@ -18,7 +19,7 @@ def performance(events, balance, *, gold=False):
         peak = max(peak, ledger_equity)
         drawdown = max(drawdown, peak - ledger_equity)
         if gold:
-            if row["kind"] in ("Stop", "Target", "Manual close"):
+            if row["kind"] in ("Stop", "Target", "Manual close", "Early exit"):
                 closed.append(row["trade_pnl"])
         elif ("exit_fill" in row and len(row.get("targets", ())) != 4
               and row.get("portfolio_id") != "gg_shot"):

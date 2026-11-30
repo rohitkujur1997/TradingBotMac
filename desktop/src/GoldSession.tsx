@@ -9,13 +9,15 @@ type Request = <T>(path:string, method?:string, body?:unknown, signal?:AbortSign
 type Settings = Record<string, string|number|boolean>
 type Candle = {start:number;interval:number; open:number; high:number; low:number; close:number}
 type Audit = {id:string; time:number; kind:string; side?:number; pnl?:number; price?:number; fill?:number; fee?:number; slippage?:number; spread?:number; reason?:string; stop?:number; target?:number; quantity?:number; trade_pnl?:number}
-type GoldState = {execution_mode:string; calendar:{next_observation:number|null;next_profile:number|null;next_signal:number|null;current_session:string;skipped:string|null;reference_markets?:{name:string;regular_hours:string;regular_window:boolean}[]}; market_availability:{status:string;reason:string};timeframe:string;interpretation:string;
+type SessionWindow = {id:string; name:string; start:number; freeze:number; end:number; phase:string;
+  levels?:{val:number; vah:number; poc:number}; previous_same?:{start:number}; previous_chronological?:{name:string; start:number}}
+type GoldState = {execution_mode:string; calendar:{sessions?:SessionWindow[];next_observation:number|null;next_profile:number|null;next_signal:number|null;current_session:string;skipped:string|null;reference_markets?:{name:string;regular_hours:string;regular_window:boolean}[]}; market_availability:{status:string;reason:string};timeframe:string;interpretation:string;
   enabled:boolean; market_symbol:string|null; morning_side:number|null; config:Settings; effective_config:Settings; phase:string; local_time:string;
   levels:{side:number; val:number; vah:number; poc:number}|null; confirmation:string|null;
   account:{balance:number; position:{side:number; fill:number; quantity:number; stop:number; target:number; partial:boolean}|null;
-    daily:number; realized:number; unrealized:number; fees:number; spread:number; slippage:number; funding_pnl:number};
+    estimated_margin?:number; daily_locked?:boolean; daily:number; realized:number; unrealized:number; fees:number; spread:number; slippage:number; funding_pnl:number};
   events:Audit[]; candles:Candle[]; heartbeat:number|null; last_market_update:number|null;
-  error:string|null; websocket:boolean; status:string; service:string; funding_status:string; funding_unverified_minutes:number
+  context?:{direction:string; range:number; as_of:number}; error:string|null; websocket:boolean; status:string; service:string; funding_status:string; funding_unverified_minutes:number
 }
 type ReplayRun = {equity_curve:number[];weekday_pnl:Record<string,number>;rejected_signals:Record<string,number>;realized_r:number[];profile_method:string;
   events:Audit[]; sessions:Record<string,{net_pnl:number; trades:number; status:string}>;
@@ -31,13 +33,12 @@ const timestamp = (value:number|null, zone:string) => value == null ? '—' : ne
   undefined,{dateStyle:'short',timeStyle:'medium',timeZone:zone}).format(value)
 const utc = (ms:number) => (ms/1000) as UTCTimestamp
 
-function GoldChart({data}:{data:GoldState}) {
+function GoldChart({data,zone}:{data:GoldState;zone:string}) {
   const host=useRef<HTMLDivElement>(null)
   const chartRef=useRef<IChartApi|null>(null)
   const series=useRef<ISeriesApi<'Candlestick'>|null>(null)
   const markers=useRef<ISeriesMarkersPluginApi<Time>|null>(null)
   const fitted=useRef(false)
-  const zone=String(data.effective_config.timezone)
   const position=data.account.position
   const chartRevision=[data.candles[0]?.start,data.candles.at(-1)?.start,data.events[0]?.id,
     data.levels?.val,data.levels?.vah,data.levels?.poc,position?.stop,position?.target].join(':')
@@ -124,10 +125,11 @@ const labels:Record<string,string> = {
   trailing_atr:'Trailing stop distance (ATR, 0 disables)', signal_end:'Last eligible minute boundary',
 }
 
-export function GoldSession({request,view,variant,advanced,highlightedEvent}:{request:Request;view:'Workspace'|'Strategy'|'Replay';variant:'asian'|'ny';advanced:boolean;highlightedEvent?:string}) {
+export function GoldSession({request,view,variant,advanced,highlightedEvent}:{request:Request;view:'Workspace'|'Strategy'|'Replay';variant:'asian'|'ny'|'unified';advanced:boolean;highlightedEvent?:string}) {
   const isNY=variant==='ny'
-  const endpoint=isNY?'gold/ny':'gold'
-  const title=isNY?'Gold New York Breakout':'Gold Asian Reversal'
+  const unified=variant==='unified'
+  const endpoint=unified?'gold/unified':isNY?'gold/ny':'gold'
+  const title=unified?'Unified Gold Trading Engine':isNY?'Gold New York Breakout':'Gold Asian Reversal'
   const [data,setData]=useState<GoldState|null>(null)
   const [draft,setDraft]=useState<Settings|null>(null)
   const [error,setError]=useState('')
@@ -164,7 +166,7 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
       start:String(istStamp(range.start)),end:String(istStamp(range.end)),holdout:String(range.holdout),
     })
     if(isNY && range.variants)query.set('compare_variants','true')
-    else if(range.compare){
+    else if(!unified && range.compare){
       query.set('candidate_profile_start',range.candidateStart)
       query.set('candidate_profile_end',range.candidateEnd)
     }
@@ -174,7 +176,7 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
   }
   if(!data)return <p role="status">{pollError || 'Loading Gold session…'}</p>
   const settings=draft ?? data.config
-  const zone=String(data.effective_config.timezone)
+  const zone=unified?'Asia/Kolkata':String(data.effective_config.timezone)
   const position=data.account.position
   const canStart=!data.enabled || data.status==='Worker stopped'
   const metrics={
@@ -185,7 +187,7 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
     'Unrealized P&L':number(data.account.unrealized),'Cumulative fees':number(data.account.fees),
     'Cumulative slippage':number(data.account.slippage),'Cumulative spread cost':number(data.account.spread),
     'Funding P&L':number(data.account.funding_pnl),'Virtual position':position?(position.side===1?'Long':'Short')+' · '+number(position.quantity):'—',
-    'Entry fill':number(position?.fill),'Stop-loss':number(position?.stop),'Take-profit':position?.partial?'Partial filled':number(position?.target),
+    'Estimated margin':number(data.account.estimated_margin),'Entry fill':number(position?.fill),'Stop-loss':number(position?.stop),'Take-profit':position?.partial?'Partial filled':number(position?.target),
     'Last market-data update':timestamp(data.last_market_update,zone),'Worker heartbeat':timestamp(data.heartbeat,zone),
     'BingX contract':data.market_symbol ?? '—','Background service':data.service==='launchd'?'LaunchAgent':'Manual backend','Funding':data.funding_status,'Unverified funding minutes':data.funding_unverified_minutes,
   }
@@ -196,7 +198,7 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
     {pollError && <p role="status">{pollError}</p>}
     {view==='Workspace' && <>
       <div className="actions"><strong>{String(data.effective_config.symbol)} · {data.timeframe} · Paper</strong>
-        <button className="primary" disabled={busy || data.status==='Emergency stop'} onClick={()=>void save(data.config,canStart)}>
+        <button hidden={!unified} className="primary" disabled={busy || data.status==='Emergency stop'} onClick={()=>void save(data.config,canStart)}>
           {canStart?'Start Gold paper trading':data.status==='Emergency stop'?'Emergency stop active':'Pause Gold paper trading'}
         </button></div>
       <dl className="levels">
@@ -206,22 +208,32 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
         <div><dt>Next profile (IST)</dt><dd>{timestamp(data.calendar.next_profile,'Asia/Kolkata')}</dd></div>
         <div><dt>Next signal window (IST)</dt><dd>{timestamp(data.calendar.next_signal,'Asia/Kolkata')}</dd></div>
       </dl>
-      {data.calendar.reference_markets?.length ? <details><summary>Gold futures reference hours</summary><ul>
+      {unified && <div className="table-wrap"><table><thead><tr><th>Session</th><th>Status</th><th>Open (IST)</th>
+        <th>Freeze (IST)</th><th>Close (IST)</th><th>VAL</th><th>POC</th><th>VAH</th><th>Previous same session</th><th>Previous across sessions</th></tr></thead>
+        <tbody>{data.calendar.sessions?.map(session=><tr key={session.id}><td>{session.name}</td><td>{session.phase}</td>
+          <td>{timestamp(session.start,zone)}</td><td>{timestamp(session.freeze,zone)}</td><td>{timestamp(session.end,zone)}</td>
+          <td>{number(session.levels?.val)}</td><td>{number(session.levels?.poc)}</td><td>{number(session.levels?.vah)}</td>
+          <td>{timestamp(session.previous_same?.start ?? null,zone)}</td>
+          <td>{session.previous_chronological ? session.previous_chronological.name+' · '+timestamp(session.previous_chronological.start,zone) : '—'}</td>
+        </tr>)}</tbody></table></div>}
+      {!unified && data.calendar.reference_markets?.length ? <details><summary>Gold futures reference hours</summary><ul>
         {data.calendar.reference_markets.map(market=><li key={market.name}>{market.name} · {market.regular_hours} · {market.regular_window?'Inside regular hours':'Outside regular hours'}</li>)}
       </ul></details> : null}
       {data.calendar.skipped && <p role="status">{data.calendar.skipped}</p>}
       <p title={data.market_availability.reason} role="status">{data.status} · {data.phase} · {data.websocket?'WebSocket connected':'REST reconciliation'}</p>
       {data.error && <p role="status">{data.error}</p>}
       <p>{data.effective_config.profile_mode==='trade_level'?'Trade-level profile unavailable':'OHLCV-estimated profile'}</p>
-      <dl className="levels">{Object.entries(metrics).filter(([label])=>!isNY || label!=='Morning direction').map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
-      <GoldChart data={data}/>
+      <dl className="levels">{Object.entries(metrics).filter(([label])=>(!isNY && !unified) || label!=='Morning direction').map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+      {unified && data.context && <p>Last completed hourly candle · {data.context.direction} · range {number(data.context.range)} · {timestamp(data.context.as_of,zone)}</p>}
+      {data.account.daily_locked && <p role="status">Daily loss lockout active until the next UTC trading day</p>}
+      <GoldChart data={data} zone={zone}/>
       <h3>Session and paper events</h3><AuditTable events={data.events} zone={zone} highlighted={highlightedEvent}/>
     </>}
     {view==='Workspace' && advanced && <button aria-expanded={workspaceSettings} onClick={()=>setWorkspaceSettings(!workspaceSettings)}>
       {workspaceSettings?'Hide strategy settings':'Strategy settings'}</button>}
     {advanced && (view==='Strategy'||(view==='Workspace' && workspaceSettings)) && <>
       <p>Changes take effect at the next session after any open position closes. Starting balance applies to a new ledger.</p>
-      <div className="fields">{Object.entries(settings).filter(([key])=>!isNY || !['trend_bps','allow_same_candle','confirmation_closes','atr_buffer'].includes(key)).map(([key,value])=><label key={key}>{labels[key] ?? key.replaceAll('_',' ')}
+      <div className="fields">{Object.entries(settings).filter(([key])=>!unified || !['sessions','news_blackouts','symbol','timezone','observation_start','profile_start','profile_end','signal_end','trend_bps','allow_same_candle','confirmation_closes'].includes(key)).filter(([key])=>!isNY || !['trend_bps','allow_same_candle','confirmation_closes','atr_buffer'].includes(key)).map(([key,value])=><label key={key}>{labels[key] ?? key.replaceAll('_',' ')}
         {key==='profile_variant'?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:e.target.value})}>
           <option value="opening_range">Completed opening range</option><option value="previous_session">Previous completed session</option>
         </select>:key==='profile_mode'?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:e.target.value})}>
@@ -236,28 +248,28 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
       <div className="fields">
         <IstDateTime label="Start" value={range.start} onChange={value=>setRange({...range,start:value})}/>
         <IstDateTime label="End" value={range.end} onChange={value=>setRange({...range,end:value})}/>
-        <label>Compare candidate window<input type="checkbox" checked={range.compare} onChange={e=>setRange({...range,compare:e.target.checked})}/></label>
+        {!unified && <label>Compare candidate window<input type="checkbox" checked={range.compare} onChange={e=>setRange({...range,compare:e.target.checked})}/></label>}
         <label>Final third of complete session windows<input type="checkbox" checked={range.holdout}
           onChange={e=>setRange({...range,holdout:e.target.checked})}/></label>
         {isNY && <label>Compare opening range and previous session<input type="checkbox" checked={range.variants}
           onChange={e=>setRange({...range,variants:e.target.checked})}/></label>}
-        {range.compare && !range.variants && <>
+        {!unified && range.compare && !range.variants && <>
           <label>Candidate profile start<input type="time" value={range.candidateStart} onChange={e=>setRange({...range,candidateStart:e.target.value})}/></label>
           <label>Candidate profile end<input type="time" value={range.candidateEnd} onChange={e=>setRange({...range,candidateEnd:e.target.value})}/></label>
         </>}
       </div>
       <button disabled={busy || !range.start || !range.end} onClick={()=>void runReplay()}>{busy?'Loading historical minutes…':'Run Gold replay'}</button>
-      {replay && <><p>{replay.market_symbol} · {replay.funding_status}</p><ReplayDetails title={isNY && range.variants?'Completed opening range':'Saved window'} run={replay.baseline} zone={String(data.config.timezone)}/>
-        {replay.holdout && <p>Holdout from {timestamp(replay.evaluation_start,String(data.config.timezone))}</p>}
+      {replay && <><p>{replay.market_symbol} · {replay.funding_status}</p><ReplayDetails title={isNY && range.variants?'Completed opening range':'Saved window'} run={replay.baseline} zone={zone}/>
+        {replay.holdout && <p>Holdout from {timestamp(replay.evaluation_start,zone)}</p>}
         {replay.walk_forward.length>0 && <details>
           <summary>Fixed-window chronological folds</summary>
           <div className="table-wrap"><table><thead><tr><th>Session start</th><th>Window</th><th>Complete profiles</th><th>Closed trades</th><th>Net P&L</th></tr></thead>
             <tbody>{replay.walk_forward.flatMap(fold=>fold.windows.map((row,index)=><tr key={fold.start+':'+index}>
-              <td>{timestamp(fold.start,String(data.config.timezone))}</td><td>{index?'Candidate':'Saved'}</td>
+              <td>{timestamp(fold.start,zone)}</td><td>{index?'Candidate':'Saved'}</td>
               <td>{row.blocked?'Blocked':row.complete_profiles}</td><td>{row.closed_trades}</td><td>{number(row.net_pnl)}</td>
             </tr>))}</tbody></table></div>
         </details>}
-        {replay.candidate && <ReplayDetails title={isNY && range.variants?'Previous completed session':'Candidate window'} run={replay.candidate} zone={String(data.config.timezone)}/>}</>}
+        {replay.candidate && <ReplayDetails title={isNY && range.variants?'Previous completed session':'Candidate window'} run={replay.candidate} zone={zone}/>}</>}
     </>}
   </section>
 }

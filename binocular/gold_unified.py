@@ -1,0 +1,222 @@
+"""Session scheduling and closed-candle signals shared by Gold paper and replay."""
+from dataclasses import asdict
+from datetime import datetime, time, timedelta, timezone
+from decimal import Decimal, ROUND_DOWN
+from typing import ClassVar, Literal
+from zoneinfo import ZoneInfo
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .bingx import GOLD_CONTRACT
+from .domain import Candle, aggregate
+from .gold import MINUTE, GoldConfig, volume_profile
+from .portfolio import GOLD_UNIFIED
+
+DAY = 1440 * MINUTE
+
+
+async def instrument_terms(exchange):
+    row = next((item for item in await exchange.contracts() if item["symbol"] == GOLD_CONTRACT), None)
+    if not row or int(row["status"]) != 1 or str(row["apiStateOpen"]).lower() != "true":
+        raise ValueError("Exact BingX Gold contract is unavailable for new entries")
+    precision = int(row["quantityPrecision"])
+    minimum, notional = (Decimal(str(row[key])) for key in ("tradeMinQuantity", "tradeMinUSDT"))
+    if not 0 <= precision <= 12 or not all(value.is_finite() and value > 0 for value in (minimum, notional)):
+        raise ValueError("BingX Gold sizing terms are invalid")
+    return dict(precision=precision, minimum=str(minimum), notional=str(notional))
+
+
+def paper_quantity(quantity, fill, terms):
+    if terms is None:
+        return 0
+    units = Decimal(str(quantity)).quantize(Decimal(1).scaleb(-terms["precision"]), rounding=ROUND_DOWN)
+    if units < Decimal(terms["minimum"]) or units * Decimal(str(fill)) < Decimal(terms["notional"]):
+        return 0
+    return float(units)
+
+
+class SessionWindow(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    name: Literal["Sydney", "Tokyo", "London", "New York"]
+    opens: time
+    closes: time
+    opening_minutes: int = Field(60, ge=15, le=180)
+    enabled: bool = True
+    closed_dates: frozenset[str] = frozenset()
+    zones: ClassVar = dict(Sydney="Australia/Sydney", Tokyo="Asia/Tokyo",
+                           London="Europe/London", **{"New York": "America/New_York"})
+
+    @model_validator(mode="after")
+    def aligned(self):
+        if any(t.tzinfo or t.second or t.microsecond or t.minute % 15 for t in (self.opens, self.closes)):
+            raise ValueError("Session clocks must align to local quarter hours")
+        duration = ((self.closes.hour * 60 + self.closes.minute)
+                    - (self.opens.hour * 60 + self.opens.minute)) % 1440
+        if not self.opening_minutes < duration or self.opening_minutes % 15:
+            raise ValueError("Opening profile must end on a quarter hour before session close")
+        return self
+
+    def occurrences(self, stamp):
+        zone = ZoneInfo(self.zones[self.name])
+        today = datetime.fromtimestamp(stamp / 1000, zone).date()
+        for day in (today - timedelta(days=1), today, today + timedelta(days=1)):
+            end_day = day + timedelta(days=self.closes < self.opens)
+            start = datetime.combine(day, self.opens, zone)
+            end = datetime.combine(end_day, self.closes, zone)
+            if any(value.utcoffset() != value.replace(fold=1).utcoffset() for value in (start, end)):
+                continue
+            first, last = int(start.timestamp() * 1000), int(end.timestamp() * 1000)
+            freeze = first + self.opening_minutes * MINUTE
+            if freeze >= last:
+                continue
+            yield dict(id=f"{self.name}:{first}", name=self.name, start=first,
+                       freeze=freeze, end=last, closed=day.weekday() >= 5 or day.isoformat() in self.closed_dates,
+                       enabled=self.enabled)
+
+
+class UnifiedGoldConfig(GoldConfig):
+    strategy_id: ClassVar[str] = GOLD_UNIFIED
+    morning_reversal: ClassVar[bool] = False
+    symbol: Literal["NCCOGOLD2USD-USDT"] = GOLD_CONTRACT
+    timezone: Literal["UTC"] = "UTC"
+    risk_fraction: float = Field(.0025, gt=0, le=.01)
+    daily_loss_fraction: float = Field(.01, gt=0, le=.03)
+    max_drawdown: float = Field(.10, gt=0, le=.25)
+    margin_fraction: float = Field(.25, gt=0, le=.25)
+    # UTC millisecond intervals from a user-supplied economic calendar.
+    news_blackouts: tuple[tuple[int, int], ...] = ()
+    leverage: float = Field(1, ge=1, le=3)
+    min_reward_risk: float = Field(1.25, gt=0, le=20)
+    max_trades: int = Field(3, ge=1, le=10)
+    break_even_r: float = 1
+    loss_streak_limit: int = 2
+    target_r: float = Field(2, gt=0, le=10)
+    signal_family: Literal["both", "breakout", "reversal"] = "both"
+    session_filter: Literal["all", "Sydney", "Tokyo", "London", "New York"] = "all"
+    sessions: tuple[SessionWindow, ...] = (
+        SessionWindow(name="Sydney", opens=time(8), closes=time(17)),
+        SessionWindow(name="Tokyo", opens=time(9), closes=time(18)),
+        SessionWindow(name="London", opens=time(8), closes=time(17)),
+        SessionWindow(name="New York", opens=time(9, 30), closes=time(16)),
+    )
+
+    @model_validator(mode="after")
+    def unique_sessions(self):
+        if len({item.name for item in self.sessions}) != len(self.sessions):
+            raise ValueError("Session names must be unique")
+        if any(start < 0 or start >= end for start, end in self.news_blackouts):
+            raise ValueError("News blackout intervals must be ordered UTC milliseconds")
+        return self
+
+    def bounds(self, day):
+        midnight = int(datetime.combine(day, time(), timezone.utc).timestamp() * 1000)
+        return midnight, midnight, midnight, midnight + DAY
+
+    def windows(self, stamp):
+        return [item for session in self.sessions for item in session.occurrences(stamp)
+                if self.session_filter in ("all", item["name"])]
+
+    def evaluate(self, state, candle, contiguous):
+        """Update every overlapping session before selecting at most one candidate."""
+        book = state.setdefault("gold_sessions", {})
+        references = state.setdefault("gold_references", [])
+        recent = state.setdefault("gold_minutes", [])
+        if not contiguous:
+            recent.clear()
+            for item in book.values():
+                item.update(valid=False, pending=None)
+        recent.append(asdict(candle))
+        del recent[:-60]
+        active = {w["id"]: w for w in self.windows(candle.start) if w["enabled"] and not w["closed"]
+                  and w["start"] <= candle.start < w["end"]}
+        for key in list(book.keys() - active.keys()):
+            del book[key]
+        events, candidates = [], []
+        for key, window in active.items():
+            if key not in book:
+                completed = [ref for ref in references if ref["end"] <= window["start"]]
+                book[key] = dict(valid=candle.start == window["start"], bars=[], levels=None,
+                                 pending=None, accepted=0,
+                                 previous_same=next((ref for ref in reversed(completed)
+                                                     if ref["name"] == window["name"]), None),
+                                 previous_chronological=completed[-1] if completed else None)
+            session = book[key]
+            if not session["valid"]:
+                continue
+            session["bars"].append(asdict(candle))
+            is_boundary = candle.end in (window["freeze"], window["end"])
+            will_update = candle.end % (15 * MINUTE) == 0
+            if is_boundary or will_update:
+                try:
+                    levels = volume_profile([Candle(**bar) for bar in session["bars"]],
+                                            window["start"], candle.end, self)
+                except ValueError as error:
+                    if is_boundary:
+                        events.append(dict(kind="Profile unavailable", reason=str(error), session_id=key))
+                    continue
+                session["developing"] = levels
+                if candle.end == window["freeze"]:
+                    session["levels"] = levels
+                    events.append(dict(kind="Profile frozen", session_id=key, **levels))
+                if candle.end == window["end"]:
+                    references.append(dict(window, levels=levels))
+                    del references[:-32]
+                    events.append(dict(kind="Session completed", session_id=key, **levels))
+            if candle.start >= window["freeze"] and session["levels"] and candle.end < window["end"]:
+                signal = self.confirm(session, recent, candle, state["ranges"])
+                if signal:
+                    candidates.append(dict(signal, session_id=key, session_name=window["name"]))
+        hourly = aggregate([Candle(**row) for row in recent], 60 * MINUTE, candle.end)
+        if hourly:
+            bar = hourly[-1]
+            change = bar.close - bar.open
+            state["gold_context"] = dict(as_of=bar.end, direction="Bullish" if change > 0 else
+                                         "Bearish" if change < 0 else "Balanced", range=bar.high - bar.low)
+        state["levels"] = next((book[key]["levels"] for key in active if book[key]["valid"] and book[key]["levels"]), None)
+        if len({candidate["side"] for candidate in candidates}) > 1:
+            return events + [dict(kind="Entry skipped", reason="Opposing session signals")], None
+        if not candidates:
+            return events, None
+        chosen = min(candidates, key=lambda candidate: abs(candle.close - candidate["stop"]) /
+                     abs(candidate["target"] - candle.close))
+        return events + [dict(kind="Confirmed", price=candle.close, **chosen)], chosen
+
+    def confirm(self, session, recent, candle, ranges):
+        if len(ranges) < self.atr_period or candle.end % (5 * MINUTE):
+            return None
+        atr = sum(ranges) / len(ranges)
+        levels = session["levels"]
+        val, vah = levels["val"], levels["vah"]
+        pending = session.pop("pending", None)
+        if pending and candle.end == pending["expires"] and len(recent) >= 5:
+            side, boundary = pending["side"], pending["boundary"]
+            continued = side * (candle.close - pending["close"]) > 0
+            within_value = val < candle.close < vah
+            family = pending["family"]
+            if continued and (within_value if family == "reversal" else side * (candle.close - boundary) > 0):
+                stop = pending["extreme"] - side * atr * self.atr_buffer
+                target = (levels["poc"] if family == "reversal" else
+                          candle.close + side * self.target_r * abs(candle.close - stop))
+                if side * (target - candle.close) > 0:
+                    return dict(side=side, stop=stop, target=target, family=family, boundary=boundary)
+        if candle.end % (15 * MINUTE) or len(recent) < 15:
+            return None
+        bars = aggregate([Candle(**bar) for bar in recent[-15:]], 15 * MINUTE, candle.end)
+        if not bars:
+            return None
+        primary = bars[0]
+        outside = 1 if primary.close > vah else -1 if primary.close < val else 0
+        prior = session["accepted"]
+        session["accepted"] = outside
+        swept_high, swept_low = primary.high > vah, primary.low < val
+        if outside and outside != prior and self.signal_family != "reversal":
+            side, family = outside, "breakout"
+        elif not outside and swept_high != swept_low and not prior and self.signal_family != "breakout":
+            side, family = (-1 if swept_high else 1), "reversal"
+        else:
+            return None
+        boundary = vah if (side == 1) == (family == "breakout") else val
+        extreme = boundary if family == "breakout" else primary.low if side == 1 else primary.high
+        session["pending"] = dict(side=side, family=family, boundary=boundary, extreme=extreme,
+                                  close=primary.close, expires=candle.end + 5 * MINUTE)
+        return None

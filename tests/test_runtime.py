@@ -351,7 +351,7 @@ def test_removed_strategy_archives_history_and_blocks_new_execution(tmp_path, mo
         assert client.get("/api/backtest/BTC-USDT/1m", params={"indicator": "GG Shot"}).status_code == 422
         assert client.post("/api/portfolios/gg_shot/start", json={}).status_code == 404
         assert {row["id"] for row in client.get("/api/portfolios").json()["portfolios"]} == {
-            "binocular", "gold_asian_reversal", "gold_ny_breakout"}
+            "binocular", "gold_asian_reversal", "gold_ny_breakout", "gold_unified"}
 
 
 def test_missing_keychain_item_has_actionable_error(tmp_path, monkeypatch):

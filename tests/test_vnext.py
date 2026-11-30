@@ -137,7 +137,7 @@ def test_failed_upgrade_keeps_verified_backup_and_rolls_back_schema(tmp_path):
         with connection.driver_connection as db:
             db.execute("""UPDATE settings SET value='{}' WHERE key='strategy'""")
     with database_session(path) as connection:
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("0009",)
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("0010",)
         assert connection.execute("SELECT id,pnl FROM paper_order").fetchall() == [("history", -10)]
 
 

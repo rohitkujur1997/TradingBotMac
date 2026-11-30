@@ -17,7 +17,7 @@ from .account import KeychainCredentialError
 from .telegram_transport import TelegramError
 from .paper import ACTIVE_SCANNER_ORDER
 from .persistence import expire_pending_overflow
-from .portfolio import GOLD_ASIAN, GOLD_NY
+from .portfolio import GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED
 
 KOLKATA = ZoneInfo("Asia/Kolkata")
 MAX_AGE = 2 * 3600
@@ -88,7 +88,7 @@ class NotificationPreferences(BaseModel):
                for clock in (self.daily_time, self.quiet_start, self.quiet_end)):
             raise ValueError("Use local hours and minutes")
         if (not set(self.events).issubset(TOGGLES)
-                or not set(self.scoped_events).issubset({"binocular", GOLD_ASIAN, GOLD_NY, "system"})
+                or not set(self.scoped_events).issubset({"binocular", GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED, "system"})
                 or any(not set(group).issubset(TOGGLES) for group in self.scoped_events.values())):
             raise ValueError("Unknown event preference")
         return self
@@ -151,7 +151,7 @@ def notice_allowed(prefs, kind, scope):
 
 PAPER_GUARDS = {
     "Daily loss limit reached", "Daily trade limit reached", "Paper drawdown limit reached",
-    "Session risk limit", "Loss cooldown active", "Leverage exceeds the paper limit",
+    "Session risk limit", "Daily loss lockout", "Loss cooldown active", "Leverage exceeds the paper limit",
 }
 
 
@@ -196,7 +196,7 @@ class NotificationService:
                 (self.started, self.started - TRADE_AGE))
 
     def seed_ledgers(self, *, only_new=False):
-        for table in ("paper_order", "gold_event", "ny_gold_event"):
+        for table in ("paper_order", "gold_event", "ny_gold_event", "unified_gold_event"):
             if not only_new or self.outbox.cursor(table) is None:
                 latest = self.outbox.db.execute(f"SELECT COALESCE(MAX(rowid),0) FROM {table}").fetchone()[0]
                 self.outbox.checkpoint(table, latest)
@@ -270,7 +270,7 @@ class NotificationService:
         ).fetchone():
             return False
         quiet_override = ((event.critical and prefs.quiet_critical) or
-                          (event.scope in (GOLD_ASIAN, GOLD_NY) and prefs.quiet_gold) or
+                          (event.scope in (GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED) and prefs.quiet_gold) or
                           event.kind in (Notice.COMMAND, Notice.TEST))
         if quiet_override != event.critical:
             event = NotificationEvent(event.id, event.kind, event.text, event.stamp, quiet_override, event.scope)
@@ -331,7 +331,7 @@ class NotificationService:
 
     def capture(self, now):
         with self.outbox.db:
-            for table in ("paper_order", "gold_event", "ny_gold_event"):
+            for table in ("paper_order", "gold_event", "ny_gold_event", "unified_gold_event"):
                 previous_cursor = after = self.outbox.cursor(table) or 0
                 rows = self.outbox.db.execute(
                     f"SELECT rowid,payload FROM {table} WHERE rowid>? ORDER BY rowid LIMIT 100", (after,))
@@ -349,7 +349,7 @@ class NotificationService:
             scheduled = int(datetime.combine(local.date(), self.preferences.daily_time, KOLKATA).timestamp())
             if self.preferences.enabled and scheduled <= now < scheduled + MAX_AGE and self.preferences.events.get(Notice.DAILY, True):
                 previous = local.date() - timedelta(days=1)
-                for scope in ("binocular", GOLD_ASIAN, GOLD_NY):
+                for scope in ("binocular", GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED):
                     if scope != "binocular" and not self.preferences.scoped_events.get(scope, {}).get(Notice.DAILY):
                         continue
                     if not notice_allowed(self.preferences, Notice.DAILY, scope):
@@ -363,7 +363,7 @@ class NotificationService:
                                                               scope=scope), now)
             native_time = int(datetime.combine(local.date(), self.mac.prefs.daily_time, KOLKATA).timestamp())
             if self.mac.prefs.enabled and native_time <= now < native_time + TRADE_AGE:
-                for scope in ("binocular", GOLD_ASIAN, GOLD_NY):
+                for scope in ("binocular", GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED):
                     identifier = f"daily:{scope}:{local.date()}"
                     if self.mac.prefs.allows(Notice.DAILY, scope) and not self.outbox.db.execute(
                         "SELECT 1 FROM mac_notification WHERE id=?", (identifier,)
@@ -423,7 +423,8 @@ class NotificationService:
         db = self.outbox.db
         accounts = (("binocular", "Binocular", "paper_order", "pnl"),
                     (GOLD_ASIAN, "Gold Asian", "gold_event", "json_extract(payload,'$.pnl')"),
-                    (GOLD_NY, "Gold New York", "ny_gold_event", "json_extract(payload,'$.pnl')"))
+                    (GOLD_NY, "Gold New York", "ny_gold_event", "json_extract(payload,'$.pnl')"),
+                    (GOLD_UNIFIED, "Unified Gold", "unified_gold_event", "json_extract(payload,'$.pnl')"))
         rows = [f"PAPER · {label}"]
         for scope, name, table, amount in accounts:
             if portfolio is None or scope == portfolio:
@@ -585,7 +586,7 @@ class NotificationService:
 
 
 def paper_notice(table, row):
-    gold = table in ("gold_event", "ny_gold_event")
+    gold = table in ("gold_event", "ny_gold_event", "unified_gold_event")
     if not gold and (len(row.get("targets", ())) == 4 or row.get("portfolio_id") == "gg_shot"):
         return None
     symbol = row.get("symbol", "Gold Asian Session") if gold else f"{row['symbol']} {row['interval']}"
@@ -595,12 +596,13 @@ def paper_notice(table, row):
     text = f"PAPER · {symbol}{direction}"
     critical = False
     identifier = f"{table}:{row['id']}"
-    scope = GOLD_NY if table == "ny_gold_event" else GOLD_ASIAN if gold else "binocular"
+    scope = {"ny_gold_event": GOLD_NY, "unified_gold_event": GOLD_UNIFIED,
+             "gold_event": GOLD_ASIAN}.get(table, "binocular")
     if kind in ("Entry", "LONG", "SHORT"):
         notice, text = Notice.OPENED, f"{text} opened at {price:g}"
-    elif kind in ("Stop", "Target", "STOP LOSS", "TARGET HIT", "EARLY EXIT", "REVERSAL"):
+    elif kind in ("Stop", "Target", "STOP LOSS", "TARGET HIT", "EARLY EXIT", "Early exit", "REVERSAL"):
         label = {"Stop": "Stop-loss", "STOP LOSS": "Stop-loss", "Target": "Take-profit",
-                 "TARGET HIT": "Take-profit", "EARLY EXIT": "Early exit", "REVERSAL": "Reversal"}[kind]
+                 "TARGET HIT": "Take-profit", "EARLY EXIT": "Early exit", "Early exit": "Early exit", "REVERSAL": "Reversal"}[kind]
         critical = kind in ("Stop", "STOP LOSS")
         notice = Notice.STOP_LOSS if critical else Notice.TAKE_PROFIT if kind in ("Target", "TARGET HIT") else Notice.CLOSED
         text = f"{text} · {label} at {price:g} · realized {row['pnl']:+.2f} USDT"
@@ -620,11 +622,20 @@ def paper_notice(table, row):
             return None
         notice, identifier = guard
         critical, text = True, f"{text} · paper entries paused · {row['reason']}"
+    elif kind == "Daily loss lockout":
+        notice, identifier = paper_guard(kind, scope, row["time"] // 1000, session=row["session"])
+        critical, text = True, f"{text} · daily loss lockout active"
+    elif kind == "Profile frozen":
+        if scope != GOLD_UNIFIED:
+            return None
+        notice, text = Notice.GOLD_PROFILE, f"{text} · {row['session_id'].split(':')[0]} profile frozen"
+    elif kind == "Session completed":
+        notice, text = Notice.GOLD_COMPLETED, f"{text} · {row['session_id'].split(':')[0]} session completed"
     elif kind == "Profile unavailable":
         notice, text = Notice.MISSING, f"{text} · profile unavailable · {row['reason']}"
     else:
         return None
     if gold:
-        label = "Gold New York" if scope == GOLD_NY else "Gold Asian"
+        label = {GOLD_UNIFIED: "Unified Gold", GOLD_NY: "Gold New York", GOLD_ASIAN: "Gold Asian"}[scope]
         text = text.replace("PAPER · ", f"PAPER · {label} · ", 1)
     return NotificationEvent(identifier, notice, text, row["time"] // 1000, critical, scope, str(row["id"]))

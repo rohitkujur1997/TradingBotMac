@@ -521,8 +521,9 @@ function App() {
   const [pane,setPane] = useState('Overview')
   const [alertResource,setAlertResource]=useState<string>()
   const [savedStrategy,setStrategyView] = usePreference('binocular.strategy.view','binocular')
-  const strategyView = ['gold_asian_reversal','gold_ny_breakout'].includes(savedStrategy) ? savedStrategy : 'binocular'
+  const strategyView = ['gold_asian_reversal','gold_ny_breakout','gold_unified'].includes(savedStrategy) ? savedStrategy : 'binocular'
   const goldSelected = strategyView!=='binocular'
+  const unifiedSelected = strategyView==='gold_unified'
   const nySelected = strategyView==='gold_ny_breakout'
   const [state,setState] = useState<State|null>(null)
   const [error,setError] = useState('')
@@ -692,6 +693,7 @@ function App() {
   function navigate(name:string,portfolio?:string) {
     setAlertResource(undefined)
     if(portfolio)setStrategyView(portfolio)
+    if(name==='Unified Gold')setStrategyView('gold_unified')
     if(name==='Gold Asian')setStrategyView('gold_asian_reversal')
     if(name==='Gold New York')setStrategyView('gold_ny_breakout')
     if((name==='Strategy'||name==='Workspace') && !portfolio)setStrategyView('binocular')
@@ -753,7 +755,7 @@ function App() {
   )
   const recentCalls = (chart?.series ?? []).filter(bar=>bar.event).slice(-25).reverse()
   const running = !!state && !['Paused','Emergency stop'].includes(state.status)
-  return <Shell page={pane==='Telegram'?'Notifications':pane} goldWorkspace={goldSelected&&['Gold Asian','Gold New York','Workspace','Strategy'].includes(pane)} navigate={navigate} status={<>
+  return <Shell page={pane==='Telegram'?'Notifications':pane} goldWorkspace={goldSelected&&['Unified Gold','Gold Asian','Gold New York','Workspace','Strategy'].includes(pane)} navigate={navigate} status={<>
     <span><i className={state?.status==='Connected'?'status-dot online':'status-dot'}/> BingX · {state?.status ?? 'Loading'}</span>
     <span className="badge">{state?.mode ?? 'Scanner'} mode</span>
     <span>{state?.subscriptions ?? 0} subscriptions · {rows.length} strategy streams</span>
@@ -771,16 +773,15 @@ function App() {
       {['Workspace','Strategy'].includes(pane) && <div className="actions">
         <label>Strategy <select value={strategyView} onChange={e=>setStrategyView(e.target.value)}>
           <option value="binocular">Binocular</option>
-          <option value="gold_asian_reversal">Gold Asian Reversal</option>
-          <option value="gold_ny_breakout">Gold New York Breakout</option>
+          <option value="gold_unified">Unified Gold</option>
         </select></label>
       </div>}
-      {pane==='Replay' && <Suspense fallback={<p>Loading Replay Lab…</p>}>
+      {pane==='Replay' && !unifiedSelected && <Suspense fallback={<p>Loading Replay Lab…</p>}>
         <ReplayLab request={api} onStrategy={setStrategyView} watchlist={state?.watchlist.symbols??[]} symbol={symbol || 'BTC-USDT'} interval={interval || '15m'} strategy={strategyView} advanced={advanced}/>
       </Suspense>}
-      {(pane==='Gold Asian'||pane==='Gold New York'||(goldSelected && ['Workspace','Strategy'].includes(pane))) &&
+      {(pane==='Unified Gold'||pane==='Gold Asian'||pane==='Gold New York'||(goldSelected && ['Workspace','Strategy'].includes(pane))) &&
         <Suspense fallback={<p>Loading Gold…</p>}><GoldSession key={pane+strategyView}
-          request={api} variant={nySelected?'ny':'asian'} advanced={advanced} highlightedEvent={alertResource}
+          request={api} variant={unifiedSelected?'unified':nySelected?'ny':'asian'} advanced={advanced} highlightedEvent={alertResource}
           view={pane==='Replay'?'Replay':pane==='Strategy'?'Strategy':'Workspace'}/></Suspense>}
       {pane==='Workspace' && !goldSelected && <>
         <div className="actions">
@@ -951,9 +952,11 @@ function App() {
           Array.isArray(value)?<span className="targets">{value.map((v,i)=><input key={i} aria-label={'Target '+(i+1)} type="number" min=".1" step=".1" value={v} onChange={e=>setConfig({...config,[key]:value.map((old,j)=>j===i?Number(e.target.value):old)})}/>)}</span>:
           <input type="number" step="any" value={String(value)} onChange={e=>setConfig({...config,[key]:Number(e.target.value)})}/>}
         </label>)}</div><button disabled={saving} onClick={()=>void change('strategy','PUT',config)}>Apply strategy configuration</button></section>}
-      {pane==='Replay' && advanced && <details className="panel settings"><summary>Advanced studies and legacy reports</summary>
+      {pane==='Replay' && unifiedSelected && <Suspense fallback={<p>Loading Gold study…</p>}><GoldSession request={api}
+        key={strategyView} variant="unified" advanced={advanced} view="Replay"/></Suspense>}
+      {pane==='Replay' && advanced && !unifiedSelected && <details className="panel settings"><summary>Advanced studies and legacy reports</summary>
         {goldSelected && <Suspense fallback={<p>Loading Gold study…</p>}><GoldSession request={api}
-          key={strategyView} variant={nySelected?'ny':'asian'} advanced={advanced} view="Replay"/></Suspense>}
+          key={strategyView} variant={unifiedSelected?'unified':nySelected?'ny':'asian'} advanced={advanced} view="Replay"/></Suspense>}
         {!goldSelected && <p>The original follow-through comparison uses one contract unit per trade. Its starting capital is the equity-curve baseline.</p>}
       {!goldSelected && <section className="panel settings"><h2>Replay market</h2>
         <div className="fields">

@@ -172,7 +172,7 @@ def optimize_profile(candles, config, *, evaluation_start=0, **settings):
                 test=replay(candles, selected, start=test_start, **settings)["metrics"])
 
 
-def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_profile=False, trade_from=None):
+def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_profile=False, trade_from=None, contract=None):
     """Replay ordered closed minutes through the same Gold execution rules as the scanner."""
     state, events, sessions = {}, [], {}
     if start is not None and end is not None:
@@ -235,7 +235,8 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
         try:
             updates = GoldPaper.step(state, candle, bounds, config,
                                      funding=funding_by_minute.get(candle.start, ()), reference=references.get(day),
-                                     eligible=trade_from is None or candle.start >= trade_from, audit_profile=audit_profile)
+                                     eligible=trade_from is None or candle.start >= trade_from,
+                                     audit_profile=audit_profile, contract=contract)
         except ValueError as error:
             blocked = str(error)
             summary["status"] = "Blocked by position data gap"
@@ -251,7 +252,7 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
                 rejected[event["reason"]] += 1
             if event["kind"] == "Entry":
                 entry_times[event["id"]] = (event["time"], event.get("initial_risk"))
-            if event["kind"] in ("Target", "Stop"):
+            if event["kind"] in ("Target", "Stop", "Early exit"):
                 opened, risk = entry_times.pop(event["entry_id"], (event["time"], None))
                 holding.append(event["time"] - opened)
                 pnl = event["trade_pnl"]
@@ -282,7 +283,7 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
                 profile_method="OHLCV estimate. Volume is spread across each candle's price range.")
 
 
-def gold_window_trial(candles, configs, *, funding, start, end, holdout=False):
+def gold_window_trial(candles, configs, *, funding, start, end, holdout=False, contract=None):
     """Compare fixed windows on identical local-session boundaries."""
     config = configs[0]
     first_day, last_day = config.local(start).date(), config.local(end - 1).date()
@@ -299,13 +300,13 @@ def gold_window_trial(candles, configs, *, funding, start, end, holdout=False):
     if holdout and len(boundaries) < 3:
         raise ValueError("Gold holdout needs at least three full session windows")
     cutoff = boundaries[len(boundaries)*2//3] if holdout else start
-    runs = [replay_gold(candles, settings, funding=funding, start=cutoff, end=end)
+    runs = [replay_gold(candles, settings, funding=funding, start=cutoff, end=end, contract=contract)
             for settings in configs]
     folds = []
     for index in range(1, len(boundaries)):
         first = boundaries[index]
         last = boundaries[index+1] if index+1 < len(boundaries) else end
-        audits = [replay_gold(candles, settings, funding=funding, start=first, end=last)
+        audits = [replay_gold(candles, settings, funding=funding, start=first, end=last, contract=contract)
                   for settings in configs]
         folds.append(dict(start=first, end=last, windows=[
             {key: audit[key] for key in ("net_pnl", "closed_trades", "complete_profiles", "blocked")}

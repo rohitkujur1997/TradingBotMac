@@ -6,7 +6,8 @@ import sqlite3
 
 from .domain import Candle
 from .gold import morning_direction
-from .portfolio import BINOCULAR, GOLD_ASIAN, GOLD_NY, performance
+from .gold_unified import paper_quantity
+from .portfolio import BINOCULAR, GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED, performance
 from .strategy import DAY
 
 
@@ -318,6 +319,7 @@ class GoldPaper:
         self.db = db
         self.state_table, self.event_table, self.candle_table = {
             GOLD_ASIAN: ("gold_state", "gold_event", "gold_candle"),
+            GOLD_UNIFIED: ("unified_gold_state", "unified_gold_event", "unified_gold_candle"),
             GOLD_NY: ("ny_gold_state", "ny_gold_event", "ny_gold_candle"),
         }[portfolio]
         self.metrics_cache = None
@@ -360,18 +362,23 @@ class GoldPaper:
         return execution_price(price, side, adverse_fraction(config["slippage_bps"], config["spread_bps"]))
 
     @classmethod
-    def step(cls, state, candle, bounds, config, *, eligible=True, funding=(), reference=None, audit_profile=False):
+    def step(cls, state, candle, bounds, config, *, eligible=True, funding=(), reference=None, audit_profile=False, contract=None):
         if (candle.interval != config.candle_interval or candle.start % config.candle_interval
                 or candle.end <= state.get("cursor", 0)):
             return []
         day = config.local(candle.start).date().isoformat()
         session_start = bounds[0] if bounds else None
         new_session = state.get("session") != day or state.get("session_start") != session_start
+        unified = config.strategy_id == GOLD_UNIFIED
         position = state.get("position")
         contiguous = state.get("cursor") == candle.start
         if position and not contiguous:
             raise ValueError("Open Gold position requires missing minute recovery")
         if new_session:
+            if unified:
+                state["day_open_equity"] = max(0, state.get("start_balance", config.starting_balance)
+                                               + state.get("realized", 0))
+            state.pop("daily_locked", None)
             state.update(session=day, session_start=session_start, bars=[], ranges=[],
                          levels=reference if config.uses_previous_profile else None, extreme=None,
                          closes=0, breakout_side=0, trades=0, daily=0., gap=False, previous_close=None, morning_side=None)
@@ -391,6 +398,8 @@ class GoldPaper:
             events.append(event)
             state["realized"] += event.get("pnl", 0)
             state["daily"] += event.get("pnl", 0)
+            if unified and state["daily"] <= -state["day_open_equity"] * config.daily_loss_fraction:
+                state["daily_locked"] = True
             state["peak_realized"] = max(state.get("peak_realized", 0), state["realized"])
             for cost in ("fee", "slippage", "spread"):
                 if cost in event:
@@ -398,6 +407,7 @@ class GoldPaper:
             if kind == "Funding":
                 state["funding_pnl"] = state.get("funding_pnl", 0) + event["pnl"]
 
+        previously_locked = state.get("daily_locked", False)
         if audit_profile and new_session:
             record("Session start")
         if audit_profile and new_session and bounds and config.uses_previous_profile and reference is not None:
@@ -424,18 +434,29 @@ class GoldPaper:
                            side=side, quantity=position["quantity"], entry_id=position["entry_id"])
             hit_stop = candle.low <= stop if side == 1 else candle.high >= stop
             hit_target = candle.high >= target if side == 1 else candle.low <= target
-            if hit_stop or (hit_target and not position["partial"]):
-                fraction = costs["partial_fraction"] if not hit_stop else 0
+            failed_breakout = (unified and position.get("family") == "breakout"
+                               and candle.end % (5 * config.candle_interval) == 0
+                               and side * (candle.close - position["boundary"]) <= 0)
+            exit_order = None
+            if hit_stop:
+                price = min(stop, candle.open) if side == 1 else max(stop, candle.open)
+                exit_order = "Stop", price, 0
+            elif hit_target and not position["partial"]:
+                fraction = costs["partial_fraction"]
+                exit_order = ("Partial" if fraction else "Target"), target, fraction
+            elif failed_breakout:
+                exit_order = "Early exit", candle.close, 0
+            if exit_order:
+                kind, price, fraction = exit_order
                 quantity = position["quantity"] * (fraction or 1)
-                price = (min(stop, candle.open) if side == 1 else max(stop, candle.open)) if hit_stop else target
                 fill = cls.fill(price, -side, costs)
                 fee = fill * quantity * costs["fee_bps"] / 10_000
                 pnl = side * quantity * (fill - position["fill"]) - fee
                 position["trade_pnl"] += pnl
-                kind = "Stop" if hit_stop else "Partial" if fraction else "Target"
                 record(kind, fill=fill, price=price, side=side, quantity=quantity, pnl=pnl, fee=fee,
                        slippage=quantity * price * costs["slippage_bps"] / 10_000,
                        spread=quantity * price * costs["spread_bps"] / 20_000,
+                       **{key: position[key] for key in ("session_id", "session_name", "family") if key in position},
                        entry_id=position["entry_id"], trade_pnl=position["trade_pnl"])
                 if fraction:
                     position["quantity"] -= quantity
@@ -449,8 +470,14 @@ class GoldPaper:
                 initial_risk = abs(position["fill"] - position.get("initial_stop", stop))
                 if (initial_risk > 0 and side * (candle.close - position["fill"]) >= initial_risk * costs["break_even_r"]
                         and side * (position["fill"] - position["stop"]) > 0):
-                    position["stop"] = position["fill"]
-                    record("Trail", stop=position["stop"], entry_id=position["entry_id"], reason="Break-even")
+                    protective = position["fill"]
+                    if unified:
+                        fee = costs["fee_bps"] / 10_000
+                        adverse = adverse_fraction(costs["slippage_bps"], costs["spread_bps"])
+                        protective *= (1 + side * fee) / ((1 - side * fee) * (1 - side * adverse))
+                    if side * (candle.close - protective) > 0 and side * (protective - position["stop"]) > 0:
+                        position["stop"] = protective
+                        record("Trail", stop=protective, entry_id=position["entry_id"], reason="Break-even")
             if state.get("position") and position["partial"] and costs["trailing_atr"] > 0 and len(state["ranges"]) == config.atr_period:
                 atr = sum(state["ranges"]) / config.atr_period
                 candidate = candle.close - side * atr * costs["trailing_atr"]
@@ -458,6 +485,16 @@ class GoldPaper:
                     position["stop"] = candidate
                     record("Trail", stop=candidate, entry_id=position["entry_id"])
 
+        if unified:
+            if state.get("daily_locked") and not previously_locked:
+                record("Daily loss lockout")
+            signals, signal = config.evaluate(state, candle, contiguous)
+            for item in signals:
+                record(**item)
+            if position:
+                return events
+        else:
+            signal = None
         if bounds is None:
             return events
         start, profile_start, profile_end, signal_end = bounds
@@ -477,19 +514,20 @@ class GoldPaper:
                 except ValueError as error:
                     record("Profile unavailable", reason=str(error))
                 state["bars"] = []
-        if (position or not config.evaluation_start(bounds) <= candle.start < signal_end
-                or state["gap"] or not state["levels"]):
-            return events
-        signal_state = {**state, **state["levels"]}
-        signals, signal = config.signal(signal_state, candle)
-        for key in ("extreme", "closes", "breakout_side"):
-            state[key] = signal_state.get(key, 0 if key == "breakout_side" else None)
-        for item in signals:
-            record(**item)
+        if not unified:
+            if (position or not config.evaluation_start(bounds) <= candle.start < signal_end
+                    or state["gap"] or not state["levels"]):
+                return events
+            signal_state = {**state, **state["levels"]}
+            signals, signal = config.signal(signal_state, candle)
+            for key in ("extreme", "closes", "breakout_side"):
+                state[key] = signal_state.get(key, 0 if key == "breakout_side" else None)
+            for item in signals:
+                record(**item)
         if not signal:
             return events
         equity = state["start_balance"] + state["realized"]
-        remaining_loss = state["start_balance"] * config.daily_loss_fraction + state["daily"]
+        remaining_loss = state.get("day_open_equity", state["start_balance"]) * config.daily_loss_fraction + state["daily"]
         side, stop, target = signal["side"], signal["stop"], signal["target"]
         costs = config.model_dump(mode="json")
         fill = cls.fill(candle.close, side, costs)
@@ -510,6 +548,10 @@ class GoldPaper:
             skip("Loss cooldown active")
         elif equity <= (state["start_balance"] + state.get("peak_realized", 0)) * (1 - config.max_drawdown):
             skip("Paper drawdown limit reached")
+        elif unified and any(start <= candle.end < end for start, end in config.news_blackouts):
+            skip("Economic news blackout")
+        elif unified and state.get("daily_locked"):
+            skip("Daily loss lockout")
         elif state["trades"] >= config.max_trades or min(equity, remaining_loss) <= 0:
             skip("Session risk limit")
         elif min(stop, target) <= 0 or side * (fill - stop) <= 0 or min(risk, reward) <= 0:
@@ -524,9 +566,15 @@ class GoldPaper:
             skip("Net reward-to-risk below configured minimum")
         else:
             quantity = min(equity * config.risk_fraction / risk, remaining_loss / risk,
-                           equity * config.leverage / fill)
+                           equity * config.leverage * getattr(config, "margin_fraction", 1) / fill)
+            if unified:
+                quantity = paper_quantity(quantity, fill, contract)
+                if not quantity:
+                    skip("BingX paper order minimum or sizing terms unavailable")
+                    return events
             fee = fill * quantity * fee_rate
             record("Entry", fill=fill, price=candle.close, side=side, quantity=quantity,
+                   **{key: signal[key] for key in ("session_id", "session_name", "family") if key in signal},
                    stop=stop, target=target, initial_risk=quantity*risk, fee=fee, pnl=-fee,
                    slippage=quantity * candle.close * config.slippage_bps / 10_000,
                    spread=quantity * candle.close * config.spread_bps / 20_000)

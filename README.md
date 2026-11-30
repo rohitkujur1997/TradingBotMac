@@ -95,11 +95,11 @@ The current verification run covered the strategy event rules, indicator fixture
 - History and outage recovery are bounded per request. Binocular strategy state updates incrementally within a scanner session and is rebuilt after process restart. Scalable historical pagination, durable candle storage and production market-data load validation are pending.
 - Replay offers a final 30% holdout, expanding warm-up walk-forward windows with fixed strategy settings, follow-through comparisons and historical funding when returned by BingX. Parameter fitting and full funding history validation are pending. Metrics use closed trades. The table includes per-trade Sharpe and annualized Sharpe on daily realized returns.
 
-## Gold Asian Reversal
+## Unified Gold
 
-Select **Gold Asian Reversal** in the Strategy dropdown. Open **Strategy** to edit the session and paper-risk defaults, then open **Workspace** and select **Start Gold paper trading**. Gold uses its own virtual account and can run alongside the existing scanner. The Python backend can stay running when the dashboard closes.
+Open **Unified Gold → Start Gold paper trading**. Sydney, Tokyo, London and New York are evaluated automatically. The workspace displays session times in IST and uses the exact BingX `NCCOGOLD2USD-USDT` contract. The Gold paper account is separate from Binocular, and its worker can run while the dashboard is closed.
 
-See the [Gold strategy and LaunchAgent guide](docs/GOLD_ASIAN_SESSION.md) for the setup, exchange symbol, historical comparison, and verification results.
+Use **Strategy** with Unified Gold selected to review risk settings and **Backtesting → Replay** to run a historical range. The legacy Asian Reversal and New York Breakout remain available for research and historical account review. [Implementation report and operating guide](docs/UNIFIED_GOLD.md)
 
 ## Telegram notifications
 
@@ -113,11 +113,7 @@ The notification worker runs with the backend, including when it is managed by t
 
 ## Strategy selection and paper portfolios
 
-**Binocular**, **Gold Asian Reversal**, and **Gold New York Breakout** have independent paper accounts. Start or pause each in **Paper Portfolios → Accounts**. Historical GG Shot positions and orders are available in **Positions and History → Legacy archive**. The archived portfolio has no execution controls.
-
-New York defaults to a completed 09:30–10:30 opening-range profile and a 16:00 entry cutoff, all in America/New_York. Breakouts are evaluated on completed 15-minute candles. Both Gold strategies label their OHLCV-based profiles as estimates. [Architecture, migration and verification](docs/ARCHITECTURE_AUDIT.md)
-
-For the current calendar, previous-session profile, staged paper reset, and audit results, see [vNext audit and operations](docs/VNEXT.md).
+**Binocular** and **Unified Gold** have independent paper accounts. Use **Paper Portfolios → Accounts** to start and pause them. Legacy Gold balances and events remain available for review. An existing enabled legacy Gold worker can finish managing its open paper position and then retires. Historical GG Shot positions and orders remain under **Positions and History → Legacy archive**.
 
 ## SQLite backup and recovery
 

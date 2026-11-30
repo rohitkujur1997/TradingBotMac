@@ -14,7 +14,7 @@ from .persistence import expire_pending_overflow
 
 SUPPORT = Path.home() / "Library/Application Support/BinocularTradingTerminal"
 BRIDGE = Path.home() / "Applications/Binocular Notifications.app/Contents/MacOS/BinocularNotificationBridge"
-SCOPES = {"system", "binocular", "gold_asian_reversal", "gold_ny_breakout"}
+SCOPES = {"system", "binocular", "gold_asian_reversal", "gold_ny_breakout", "gold_unified"}
 RESEARCH_KINDS = {"replay_completed", "backtest_completed", "walk_forward_completed", "optimization_failed"}
 
 
@@ -137,7 +137,7 @@ class MacNotificationChannel:
             return False
         route = "Replay" if event.kind in RESEARCH_KINDS else {
             "gold_asian_reversal": "Gold Asian", "gold_ny_breakout": "Gold New York",
-            "binocular": "Strategy"}.get(event.scope, "System health")
+            "gold_unified": "Unified Gold", "binocular": "Strategy"}.get(event.scope, "System health")
         if event.kind in ("opened", "closed", "stop_loss", "take_profit", "partial", "trailing"):
             if event.scope == "binocular":
                 route = "Order history"
@@ -168,7 +168,7 @@ class MacNotificationChannel:
             return None
         if not isinstance(route, dict) or route.get("scope") not in SCOPES:
             return None
-        if route.get("pane") not in {"Replay", "Gold Asian", "Gold New York", "Strategy",
+        if route.get("pane") not in {"Replay", "Gold Asian", "Gold New York", "Unified Gold", "Strategy",
                                      "System health", "Order history", "Notifications"}:
             return None
         payload = {"pane": route["pane"], "scope": route["scope"]}

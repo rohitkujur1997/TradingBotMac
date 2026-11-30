@@ -22,9 +22,10 @@ const groups:Record<string,string[]> = {
   Binocular:['signal','opened','closed','stop_loss','take_profit','partial','trailing','daily_summary','risk'],
   'Gold Asian Session':['gold_started','gold_profile','gold_sweep','signal','opened','closed','stop_loss','take_profit','partial','trailing','gold_completed','missing_data','daily_summary','risk'],
   System:['scanner','connection','missing_data','service_failure','risk'],
+  'Unified Gold':['signal','opened','closed','stop_loss','take_profit','partial','trailing','gold_profile','gold_completed','missing_data','daily_summary','risk'],
   'Gold New York':['signal','opened','closed','stop_loss','take_profit','partial','trailing','gold_started','gold_profile','gold_completed','missing_data','daily_summary','risk'],
 }
-export const scopes:Record<string,string>={Binocular:'binocular','Gold Asian Session':'gold_asian_reversal','Gold New York':'gold_ny_breakout',System:'system'}
+export const scopes:Record<string,string>={Binocular:'binocular','Gold Asian Session':'gold_asian_reversal','Gold New York':'gold_ny_breakout','Unified Gold':'gold_unified',System:'system'}
 const researchEvents=new Set(['replay_completed','backtest_completed','walk_forward_completed','optimization_failed'])
 const dateFormat = new Intl.DateTimeFormat(undefined,{timeZone:'Asia/Kolkata',dateStyle:'short',timeStyle:'medium'})
 

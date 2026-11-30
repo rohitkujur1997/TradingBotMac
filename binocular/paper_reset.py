@@ -11,9 +11,9 @@ from uuid import uuid4
 from .persistence import backup_sqlite, verify_sqlite_backup
 
 LEDGERS = ("paper_position", "paper_order", "gold_state", "gold_event", "gold_candle",
-           "ny_gold_state", "ny_gold_event", "ny_gold_candle", "gg_paper_position",
+           "ny_gold_state", "ny_gold_event", "ny_gold_candle", "unified_gold_state", "unified_gold_event", "unified_gold_candle", "gg_paper_position",
            "gg_paper_order", "archived_scanner_position")
-ORDER_TABLES = ("paper_order", "gold_event", "ny_gold_event", "gg_paper_order")
+ORDER_TABLES = ("paper_order", "gold_event", "ny_gold_event", "unified_gold_event", "gg_paper_order")
 
 
 def snapshot_database(path: Path, ticket: str):
@@ -101,11 +101,11 @@ class PaperReset:
                 self.db.executemany("DELETE FROM notification_cursor WHERE key=?", ((key,) for key in ORDER_TABLES))
                 self.db.execute("""UPDATE notification_outbox SET status='cancelled', updated=?
                                WHERE status='pending' AND
-                               (scope IN ('binocular','gold_asian_reversal','gold_ny_breakout','gg_shot')
+                               (scope IN ('binocular','gold_asian_reversal','gold_ny_breakout','gold_unified','gg_shot')
                                 OR id LIKE 'paper_order:%' OR id LIKE 'gold_event:%' OR id LIKE 'ny_gold_event:%')""",
                                 (now // 1000,))
                 self.db.execute("""UPDATE mac_notification SET status='cancelled',updated=?
-                    WHERE status='pending' AND scope IN ('binocular','gold_asian_reversal','gold_ny_breakout')""",
+                    WHERE status='pending' AND scope IN ('binocular','gold_asian_reversal','gold_ny_breakout','gold_unified')""",
                                 (now // 1000,))
                 settings = [("paper_generation", generation), ("paper_reset_floor", str(now)),
                             ("risk", json.dumps(asdict(risk))), ("scanner_enabled","false")]

@@ -26,12 +26,13 @@ from .domain import Candle, aggregate
 from .gold import GoldConfig, MINUTE
 from .gold_runtime import GoldRuntime, minutes
 from .gold_ny import NewYorkConfig
+from .gold_unified import UnifiedGoldConfig, instrument_terms
 from .liquidity import LiquidityService, structure
 from .notifications import NotificationEvent, Notice, NotificationPreferences, NotificationService, paper_guard
 from .paper import Paper, Risk
 from .paper_reset import PaperReset
 from .sessions import IST
-from .portfolio import BINOCULAR, GOLD_ASIAN, GOLD_NY
+from .portfolio import BINOCULAR, GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED
 from .macos_notifications import NativePreferences
 from .telegram_keychain import TelegramKeychain, valid_token
 from .telegram_transport import TelegramTransport
@@ -40,6 +41,7 @@ from .replay import gold_window_trial, compare, compare_liquidity, optimize_prof
 from .risk_quote import RiskQuote
 from .strategy import Config, DAY, Strategy
 from .supervision import AutomationSupervisor
+from .research import history as research_history
 from .research_api import router as research_router
 
 
@@ -420,19 +422,26 @@ async def lifespan(app):
                                                    app.state.scanner.load("liquidity_settings"))
             app.state.gold = GoldRuntime(app.state.scanner, market_socket)
             app.state.ny = GoldRuntime(app.state.scanner, market_socket, NewYorkConfig)
+            app.state.unified = GoldRuntime(app.state.scanner, market_socket, UnifiedGoldConfig)
+            for legacy in (app.state.gold, app.state.ny):
+                legacy.retiring = True
+                if legacy.enabled and not legacy.checkpoint.get("position"):
+                    legacy.apply(legacy.config, False)
+            gold_workers = (app.state.gold, app.state.ny, app.state.unified)
             notifier = NotificationService(app.state.scanner, app.state.gold,
                                            TelegramTransport(telegram_client), TelegramKeychain(), ny=app.state.ny)
             app.state.notifier = notifier
-            app.state.paper_reset = PaperReset(path, app.state.scanner, (app.state.gold,app.state.ny), notifier)
+            app.state.paper_reset = PaperReset(path, app.state.scanner, gold_workers, notifier)
             app.state.scanner.notice = notifier.publish
             app.state.gold.start()
             app.state.ny.start()
+            app.state.unified.start()
             runtime = app.state.scanner
             if runtime.load("scanner_enabled") == "true" and not runtime.stop:
                 runtime.task = asyncio.create_task(runtime.run_supervised())
             notifier.start()
             automation = app.state.automation = AutomationSupervisor(
-                runtime, (app.state.gold, app.state.ny), app.state.paper_reset)
+                runtime, gold_workers, app.state.paper_reset)
             automation.task = asyncio.create_task(automation.run())
             if runtime.load("backend_active") == "true":
                 notifier.publish(Notice.SERVICE, "Trading backend recovered after an unexpected shutdown",
@@ -445,6 +454,7 @@ async def lifespan(app):
                 await notifier.close()
                 await app.state.gold.close()
                 await app.state.ny.close()
+                await app.state.unified.close()
                 await app.state.liquidity.close()
                 await app.state.scanner.pause()
                 await market_socket.close()
@@ -538,7 +548,6 @@ async def cancel_paper_reset():
 @app.get("/api/portfolios")
 async def portfolios():
     s = scanner()
-    gold = app.state.gold
     marks = {key: value["series"][-1]["close"] for key, value in s.data.items() if value["series"]}
     accounts = []
     now = int(time() * 1000)
@@ -553,7 +562,8 @@ async def portfolios():
                              running=selected and s.mode == "Paper" and s.task is not None and not s.task.done(),
                              strategy_id=identifier, risk=asdict(paper.risk),
                              account=account, metrics=paper.performance()))
-    for gold, name in ((gold, "Gold Asian Reversal"), (app.state.ny, "Gold New York Breakout")):
+    for gold, name in ((app.state.gold, "Gold Asian Reversal (legacy)"),
+                       (app.state.ny, "Gold New York Breakout (legacy)"), (app.state.unified, "Unified Gold")):
         config = gold.effective_config(now)
         account = gold.paper.account(gold.checkpoint, config)
         account["positions"] = [account["position"]] if account["position"] else []
@@ -562,7 +572,8 @@ async def portfolios():
             FROM {gold.paper.event_table} WHERE stamp>=?""", (daily_from,)).fetchone()[0]
         calendar, availability = gold.session_status(now, config, account["orders"])
         accounts.append(dict(id=gold.portfolio, name=name, strategy_id=gold.portfolio,
-                             running=gold.task is not None and not gold.task.done(), selected=True,
+                             running=gold.task is not None and not gold.task.done(),
+                             selected=not gold.retiring or account["position"] is not None,
                              risk=config, account=account, calendar=calendar, availability=availability,
                              metrics=gold.paper.performance(gold.checkpoint.get("start_balance", config.starting_balance))))
     return dict(portfolios=accounts, scanner=s.status, emergency_stop=s.stop,
@@ -586,8 +597,8 @@ async def portfolio_action(identifier: str, action: str):
     s = scanner()
     if action not in ("start", "pause"):
         raise HTTPException(404, "Unknown portfolio action")
-    if identifier in (GOLD_ASIAN, GOLD_NY, "gold_asian"):
-        worker = app.state.ny if identifier == GOLD_NY else app.state.gold
+    if identifier in (GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED, "gold_asian"):
+        worker = gold_worker(identifier)
         return await apply_gold(worker, worker.config, action == "start")
     if identifier not in s.papers:
         raise HTTPException(404, "Unknown portfolio")
@@ -611,7 +622,7 @@ class ManualPaperClose(BaseModel):
 async def manual_paper_close(identifier: str, request: ManualPaperClose):
     require_paper_unlocked()
     s = scanner()
-    if identifier not in (BINOCULAR, GOLD_ASIAN, GOLD_NY):
+    if identifier not in (BINOCULAR, GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED):
         raise HTTPException(404, "Unknown paper portfolio")
     try:
         now = await s.exchange.time()
@@ -633,7 +644,7 @@ async def manual_paper_close(identifier: str, request: ManualPaperClose):
                        "signal": {"side": position["side"], "time": position["signal_time"]}},
                       now, None)
     else:
-        runtime = app.state.ny if identifier == GOLD_NY else app.state.gold
+        runtime = gold_worker(identifier)
         try:
             runtime.manual_close(request.entry_id, now)
         except ValueError as error:
@@ -747,6 +758,8 @@ async def scanner_action(action: str):
         app.state.gold.apply(app.state.gold.config, False)
         await app.state.ny.close()
         app.state.ny.apply(app.state.ny.config, False)
+        await app.state.unified.close()
+        app.state.unified.apply(app.state.unified.config, False)
         s.notice(Notice.SCANNER, "Binocular scanner stopped · emergency stop", critical=True)
     elif action == "reset":
         s.stop = False
@@ -867,10 +880,36 @@ async def new_york_settings(settings: NewYorkSettings):
     return await apply_gold(app.state.ny, settings.config, settings.enabled)
 
 
+def gold_worker(identifier):
+    return {GOLD_UNIFIED: app.state.unified, GOLD_NY: app.state.ny}.get(identifier, app.state.gold)
+
+
+class UnifiedGoldSettings(BaseModel):
+    config: UnifiedGoldConfig
+    enabled: bool
+
+
+@app.get("/api/gold/unified")
+async def unified_gold_state():
+    return app.state.unified.state()
+
+
+@app.put("/api/gold/unified")
+async def unified_gold_settings(settings: UnifiedGoldSettings):
+    return await apply_gold(app.state.unified, settings.config, settings.enabled)
+
+
+@app.get("/api/gold/unified/replay")
+async def unified_gold_replay(start: int, end: int, holdout: bool = False):
+    return await replay_gold_api(app.state.unified, start, end, None, None, holdout)
+
+
 async def apply_gold(gold, config, enabled):
     require_paper_unlocked()
     if enabled and scanner().stop:
         raise HTTPException(409, "Clear emergency stop before starting Gold")
+    if enabled and gold.retiring and not gold.checkpoint.get("position"):
+        raise HTTPException(409, "Use Unified Gold for new paper trades")
     gold.apply(config, enabled)
     if not enabled:
         await gold.close()
@@ -921,6 +960,7 @@ async def replay_gold_api(gold, start, end, candidate_profile_start, candidate_p
             funding_status = "BingX funding records returned" if funding else "No funding records returned"
         except (ValueError, KeyError, TypeError, httpx.HTTPError):
             funding, funding_status = (), "Funding unavailable"
+        contract = await instrument_terms(gold.exchange) if gold.portfolio == GOLD_UNIFIED else None
         configs = [config]
         if compare_variants:
             configs = [config.model_copy(update={"profile_variant":variant})
@@ -934,9 +974,14 @@ async def replay_gold_api(gold, start, end, candidate_profile_start, candidate_p
         history_start = start
         if any(item.uses_previous_profile for item in configs):
             history_start = max(0, min(start, config.reference_window(config.local(start).date())[0]))
-        candles = await minutes(gold.exchange, market, history_start, end, now, width=width, native=config.native_interval)
+        if gold.portfolio == GOLD_UNIFIED:
+            candles, _ = await research_history(gold.exchange, gold.scanner.database, market, "1m", history_start, end)
+            if not candles:
+                raise ValueError("BingX returned no completed Gold candles for the requested range")
+        else:
+            candles = await minutes(gold.exchange, market, history_start, end, now, width=width, native=config.native_interval)
         runs, folds, cutoff = await asyncio.to_thread(
-            gold_window_trial, candles, configs, funding=funding, start=start, end=end, holdout=holdout)
+            gold_window_trial, candles, configs, funding=funding, start=start, end=end, holdout=holdout, contract=contract)
         app.state.notifier.publish(Notice.BACKTEST, f"PAPER RESEARCH · {gold.label} backtest completed",
                                    f"gold-backtest:{gold.portfolio}:{start}:{end}:{holdout}:{compare_variants}",
                                    scope=gold.portfolio)
