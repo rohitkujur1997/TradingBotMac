@@ -57,17 +57,23 @@ def paper_timeline(candles, config, risk, contract, symbol, interval, start, end
         ledger = Paper(database, risk)
         engine = Strategy(config)
         engine.external_daily = daily or {}
+        entry_audit = []
         for candle in candles:
             if candle.end > end:
                 break
             if cancelled():
                 raise ValueError("Replay cancelled")
             event = engine.update(candle, candle.end)
-            ledger.process_candle(symbol, interval, asdict(candle), asdict(event) if event else None,
-                                  candle.end, contract, config, allow_entry=candle.start >= start)
+            reason = ledger.process_candle(symbol, interval, asdict(candle), asdict(event) if event else None,
+                                  candle.end, contract, config, allow_entry=candle.start >= start, historical=True, atr=engine.indicators.get("atr") if risk.entry_policy != "LEGACY" else None)
+            if reason and risk.entry_policy != "LEGACY":
+                pending = database.execute("SELECT 1 FROM paper_entry_pending WHERE symbol=?", (symbol,)).fetchone()
+                kind = "Entry pending" if pending else "Entry expired" if reason.startswith("Signal expired") else "Entry skipped"
+                entry_audit.append(dict(time=candle.end, kind=kind, reason=reason))
         rows = [json.loads(value) for value, in database.execute(
             "SELECT payload FROM paper_order ORDER BY rowid")]
-        return rows, {**ledger.performance(), "net_pnl": ledger.realized()}
+        return rows, {**ledger.performance(), "net_pnl": ledger.realized(),
+                      "entry_audit": entry_audit}
 
 
 def lab_series(candles, config, strategy, start, end, funding=(), daily=None, capital=None, leverage=None):

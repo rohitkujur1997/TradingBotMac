@@ -24,7 +24,7 @@ type Watch = {symbols:string[]; intervals:string[]; subscription_limit:number}
 type Config = Record<string, string|number|boolean|number[]>
 type PaperOrder = {id:string; time:number; symbol:string; interval:string; state:string; signal_price:number; fill_price:number; exit_fill?:number; quantity:number; pnl:number}
 type Account = {balance:number; realized:number; unrealized:number; exposure:number; active_risk:number; positions:PaperOrder[]; orders:PaperOrder[]}
-type State = {combined:{equity:number;positions:number}; latest_candle:number|null; bingx_connected:boolean; subscriptions?:number; account:Account; mode:string; risk:Record<string,number>; status:string; emergency_stop:boolean; rows:Row[]; logs:string[]; watchlist:Watch; strategy:Config; intervals:string[]}
+type State = {combined:{equity:number;positions:number}; latest_candle:number|null; bingx_connected:boolean; subscriptions?:number; account:Account; mode:string; risk:Record<string,number|string>; status:string; emergency_stop:boolean; rows:Row[]; logs:string[]; watchlist:Watch; strategy:Config; intervals:string[]}
 type Bar = {event?:{state:string; signal:Signal; price:number}|null;
   rsi?:number|null; adx?:number|null; plus_di?:number|null; minus_di?:number|null; atr?:number|null;
   interval?:number; previous_daily_close?:number|null; expected_move?:number|null; support?:number|null; resistance?:number|null; start:number; open:number; high:number; low:number; close:number; ema_fast:number; ema_slow:number; ema_major:number; vwap:number|null}
@@ -557,7 +557,7 @@ function App() {
   const [profiles,setProfiles] = usePreference<Record<string,{version:number;config:Config}>>('binocular.profiles',{})
   const [configGroup,setConfigGroup] = useState('General')
   const [busy,setBusy] = useState(false)
-  const [limits,setLimits] = useState<Record<string,number>|null>(null)
+  const [limits,setLimits] = useState<Record<string,number|string>|null>(null)
   const [exchangePositions,setExchangePositions] = useState<BingXPosition[]|null>(null)
   const [account,setAccount] = useState<BingXSnapshot|null>(null)
   const active = selected && state?.watchlist.symbols.includes(selected.symbol)
@@ -825,7 +825,7 @@ function App() {
           </section>
           <div className="desk-side">
           <Tabs items={['Scanner','Strategy insights','Order book','Liquidity insights']} selected={sideTab} onChange={setSideTab} label="Desk analysis"/>
-          {sideTab==='Strategy insights' && <StrategyDetails data={chart} row={row} config={state?.strategy} cashRisk={state?.risk.cash_risk}
+          {sideTab==='Strategy insights' && <StrategyDetails data={chart} row={row} config={state?.strategy} cashRisk={state?Number(state.risk.cash_risk):undefined}
             onReplay={()=>{setResults(null);navigate('Replay')}}/>}
           {(sideTab==='Order book'||sideTab==='Liquidity insights') && <DeskLiquidity {...deskLiquidity} detailed={sideTab==='Order book'} showMap={()=>{setDeskLayers(['book','liquidations','structure']);setDeskView('Liquidity')}}/>}
           {sideTab==='Scanner' &&           <section className="panel scanner">
@@ -857,7 +857,7 @@ function App() {
             {blotterTab==='Open orders' && account && <ExchangeOrders orders={account.open_orders}/>}
             {blotterTab==='Order history' && <PaperRows items={state?.account.orders??[]}/>}
             {blotterTab==='Strategy events' && <table><thead><tr><th>Candle</th><th>Event</th><th>Signal price</th></tr></thead><tbody>{recentCalls.map(bar=><tr key={bar.start}><td>{stamp(bar.start)}</td><td>{bar.event?.state}</td><td>{n(bar.event?.signal.price,8)}</td></tr>)}</tbody></table>}
-            {blotterTab==='Risk overview' && <dl className="levels"><div><dt>Exposure</dt><dd>{n(state?.account.exposure)} USDT</dd></div><div><dt>Active cash risk</dt><dd>{n(state?.account.active_risk)} USDT</dd></div><div><dt>Per-trade limit</dt><dd>{n(state?.risk.cash_risk)} USDT</dd></div></dl>}
+            {blotterTab==='Risk overview' && <dl className="levels"><div><dt>Exposure</dt><dd>{n(state?.account.exposure)} USDT</dd></div><div><dt>Active cash risk</dt><dd>{n(state?.account.active_risk)} USDT</dd></div><div><dt>Per-trade limit</dt><dd>{n(Number(state?.risk.cash_risk))} USDT</dd></div></dl>}
           </div>}
         </section>
       </>}
@@ -1040,7 +1040,9 @@ function App() {
       {pane==='Preferences' && <LiquidityPreferences symbols={state?.watchlist.symbols??[]}/>}
       {pane==='Execution limits' && !advanced && <section className="panel settings"><h2>Execution limits</h2><p>Paper risk and execution assumptions are in Advanced mode.</p><button onClick={()=>setAdvanced(true)}>Show execution limits</button></section>}
       {pane==='Execution limits' && advanced && limits && <section className="panel settings additional"><h2>Paper execution limits</h2>
-        <div className="fields">{Object.entries(limits).map(([key,value])=><label key={key}>{({max_drawdown:'maximum realized drawdown (fraction)',partial_fraction:'partial exit fraction',trailing_pct:'trailing distance (%)'} as Record<string,string>)[key]??key.replaceAll('_',' ')}<input type="number" min={["fee_bps","spread_bps","slippage_bps","partial_fraction","trailing_pct","break_even_r","loss_streak_limit"].includes(key)?0:.001} step="any" value={value} onChange={e=>setLimits({...limits,[key]:Number(e.target.value)})}/></label>)}</div>
+        <div className="fields">{Object.entries(limits).map(([key,value])=><label key={key}>{({max_drawdown:'maximum realized drawdown (fraction)',partial_fraction:'partial exit fraction',trailing_pct:'trailing distance (%)'} as Record<string,string>)[key]??key.replaceAll('_',' ')}{key==='entry_policy'?<select value={value} onChange={e=>setLimits({...limits,[key]:e.target.value})}>
+          {['LEGACY','LIMIT','MARKET','SMART_HYBRID'].map(policy=><option key={policy}>{policy}</option>)}
+        </select>:<input type="number" min={["fee_bps","spread_bps","slippage_bps","partial_fraction","trailing_pct","break_even_r","loss_streak_limit"].includes(key)?0:.001} step="any" value={value} onChange={e=>setLimits({...limits,[key]:Number(e.target.value)})}/>}</label>)}</div>
         <button disabled={saving} onClick={()=>void change('risk','PUT',limits)}>Save execution limits</button></section>}
       {pane==='Connection' && <section className="panel settings"><h2>BingX read-only account</h2>
         <p>Read balances, positions, open orders and position mode using the API credentials in macOS Keychain.</p>

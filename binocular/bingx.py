@@ -77,6 +77,22 @@ class PublicBingX:
                     self.cache.popitem(last=False)
             return data
 
+    async def entry_quote(self, symbol):
+        from .entry import Quote
+
+        row = await self.get("/openApi/swap/v2/quote/bookTicker", symbol=symbol)
+        if isinstance(row, dict) and "book_ticker" in row:
+            row = row["book_ticker"]
+        if isinstance(row, list):
+            row = next((item for item in row if item.get("symbol") == symbol), None)
+        if not row or row.get("symbol") != symbol:
+            raise ValueError("BingX did not return the requested contract quote")
+        def field(camel, snake):
+            return row[camel] if camel in row else row[snake]
+
+        return Quote(float(field("bidPrice", "bid_price")), float(field("askPrice", "ask_price")),
+                     int(row["time"]), float(field("bidQty", "bid_qty")), float(field("askQty", "ask_qty")))
+
     async def contracts(self):
         return await self.get("/openApi/swap/v2/quote/contracts")
 

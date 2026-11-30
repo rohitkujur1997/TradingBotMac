@@ -179,8 +179,25 @@ class GoldRuntime:
                 state["generation"] = self.generation
                 eligible &= (stamp - candle.end + (monotonic()-fetched_at)*1000 <= 30_000
                              and candle.end > max(self.reset_floor, state.get("manual_close_at", 0)))
+            quote = None
+            quote_now = int(stamp + (monotonic() - fetched_at) * 1000)
+            if (eligible and self.portfolio == GOLD_UNIFIED
+                    and (state.get("pending_entry") or (candle.end % (5 * MINUTE) == 0
+                         and any(getattr(config, f"{family}_execution") != "LEGACY"
+                                 for family in ("breakout", "reversal"))))):
+                try:
+                    quote = await self.exchange.entry_quote(self.market)
+                    quote_now = await self.exchange.time()
+                except (ValueError, KeyError, TypeError, httpx.HTTPError):
+                    quote = None
+                    quote_now = int(stamp + (monotonic() - fetched_at) * 1000)
+                state = json.loads(json.dumps(self.checkpoint))
+                state["generation"] = self.generation
+                eligible = (quote_now - candle.end <= 30_000
+                            and candle.end > max(self.reset_floor, state.get("manual_close_at", 0)))
             events = self.paper.step(state, candle, candle_bounds, config, eligible=eligible,
-                                     funding=funding, reference=references.get(candle_day), contract=contract)
+                                     funding=funding, reference=references.get(candle_day), contract=contract,
+                                     quote=quote, quote_now=quote_now)
             if funding_unavailable and self.checkpoint.get("position"):
                 state["funding_unverified_minutes"] = state.get("funding_unverified_minutes", 0) + candle.interval // MINUTE
             state["config"] = config.model_dump(mode="json")

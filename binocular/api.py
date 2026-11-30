@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field, field_validator
 from .account import AccountReader, KeychainCredentialError, keychain_credentials
 from .bingx import GOLD_CONTRACT, PublicBingX, INTERVALS, MarketSocket, gold_contract, market_candle, native_interval, notifications
 from .domain import Candle, aggregate
+from .entry import Policy
 from .gold import GoldConfig, MINUTE
 from .gold_runtime import GoldRuntime, minutes
 from .gold_ny import NewYorkConfig
@@ -236,12 +237,30 @@ class Scanner:
                             f"signal:{self.generation}:{config.indicator}:{symbol}:{interval}:{event.time}:{event.state}",
                             stamp=candle.end // 1000, scope=self.portfolio_id)
         if self.mode == "Paper":
-            events = {candle["start"]: candle["event"] for candle in series}
+            evaluated = {bar["start"]: bar for bar in series}
             active_paper = self.paper
             for candle in candles:
+                bar = evaluated.get(candle.start, {})
+                signal_event = bar.get("event")
+                quote = None
+                quote_now = now
+                if (active_paper.risk.entry_policy != "LEGACY" and candle.end > watermark
+                        and 0 <= now - candle.end <= active_paper.risk.max_delay_ms
+                        and ((signal_event and signal_event["state"] in ("LONG", "SHORT"))
+                             or active_paper.db.execute(
+                                 "SELECT 1 FROM paper_entry_pending WHERE symbol=? AND interval=?",
+                                 (symbol, interval)).fetchone())):
+                    try:
+                        quote = await self.exchange.entry_quote(symbol)
+                        quote_now = await self.exchange.time()
+                    except (ValueError, KeyError, TypeError, httpx.HTTPError):
+                        quote = None
+                    if self.stop or self.mode != "Paper":
+                        return
                 reason = active_paper.process_candle(
-                    symbol, interval, asdict(candle), events.get(candle.start), now, contract, config,
-                    allow_entry=candle.end > watermark)
+                    symbol, interval, asdict(candle), signal_event, now, contract, config,
+                    allow_entry=candle.end > watermark, quote=quote, quote_now=quote_now,
+                    atr=bar.get("atr"))
                 if reason:
                     self.rejections[key] = {"reason": reason, "time": candle.end}
                     stamp = candle.end // 1000
@@ -931,10 +950,13 @@ async def unified_gold_settings(settings: UnifiedGoldSettings):
 async def unified_gold_replay(start: int, end: int, holdout: bool = False,
                               capital: float | None = Query(None, ge=1, le=1e9),
                               session: Literal["all", "Sydney", "Tokyo", "London", "New York"] = "all",
-                              family: Literal["both", "breakout", "reversal"] = "both"):
+                              family: Literal["both", "breakout", "reversal"] = "both",
+                              entry_policy: Policy | None = None):
     updates = dict(session_filter=session, signal_family=family)
     if capital is not None:
         updates["starting_balance"] = capital
+    if entry_policy is not None:
+        updates.update(breakout_execution=entry_policy, reversal_execution=entry_policy)
     return await replay_gold_api(app.state.unified, start, end, None, None, holdout, updates=updates)
 
 
@@ -1185,6 +1207,9 @@ async def risk(settings: Risk):
     s = scanner()
     if settings.leverage > settings.max_leverage:
         raise HTTPException(422, "Selected leverage exceeds the leverage limit")
+    if settings.entry_policy != s.paper.risk.entry_policy:
+        with s.database:
+            s.database.execute("DELETE FROM paper_entry_pending")
     s.save("risk", json.dumps(asdict(settings)))
     s.paper.risk = settings
     return await state()

@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from .persistence import backup_sqlite, verify_sqlite_backup
 
-LEDGERS = ("paper_position", "paper_order", "gold_state", "gold_event", "gold_candle",
+LEDGERS = ("paper_entry_pending", "paper_position", "paper_order", "gold_state", "gold_event", "gold_candle",
            "ny_gold_state", "ny_gold_event", "ny_gold_candle", "unified_gold_state", "unified_gold_event", "unified_gold_candle", "gg_paper_position",
            "gg_paper_order", "archived_scanner_position")
 ORDER_TABLES = ("paper_order", "gold_event", "ny_gold_event", "unified_gold_event", "gg_paper_order")

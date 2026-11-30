@@ -24,6 +24,8 @@ type GoldState = {execution_mode:string; calendar:{sessions?:SessionWindow[];nex
 }
 type ReplayRun = {equity_curve:number[];weekday_pnl:Record<string,number>;rejected_signals:Record<string,number>;realized_r:number[];profile_method:string;
   events:Audit[]; sessions:Record<string,{net_pnl:number; trades:number; status:string}>;
+  execution?:{confirmed:number;executed:number;rejected:number;expired:number;execution_rate:number|null;
+    average_entry_deviation_bps:number|null;average_entry_slippage_bps:number|null;average_delay_ms:number|null};
   account?:{fees:number;funding_pnl:number}; candles:number; gaps:number; blocked:string|null; closed_trades:number; complete_profiles:number;
   win_rate:number|null; profit_factor:number|null; max_drawdown:number; net_pnl:number;
   expectancy:number|null; average_holding_minutes:number|null; max_consecutive_losses:number; ending_equity:number
@@ -144,6 +146,7 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
   const [capital,setCapital]=useState(1000)
   const [session,setSession]=useState('all')
   const [family,setFamily]=useState('both')
+  const [entryPolicy,setEntryPolicy]=useState('SMART_HYBRID')
   const [range,setRange]=useState({start:istInput(currentMinute-7*86_400_000),end:istInput(currentMinute),candidateStart:isNY?'09:30':'05:15',candidateEnd:isNY?'11:00':'05:30',compare:true,holdout:false,variants:isNY})
   const [replay,setReplay]=useState<ReplayResult|null>(null)
   useEffect(()=>{
@@ -173,7 +176,7 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
     const query=new URLSearchParams({
       start:String(istStamp(range.start)),end:String(istStamp(range.end)),holdout:String(range.holdout),
     })
-    if(unified){query.set('capital',String(capital));query.set('session',session);query.set('family',family)}
+    if(unified){query.set('capital',String(capital));query.set('session',session);query.set('family',family);if(entryPolicy)query.set('entry_policy',entryPolicy)}
     if(isNY && range.variants)query.set('compare_variants','true')
     else if(!unified && range.compare){
       query.set('candidate_profile_start',range.candidateStart)
@@ -246,7 +249,9 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
     {advanced && (view==='Strategy'||(view==='Workspace' && workspaceSettings)) && <>
       <p>Changes take effect at the next session after any open position closes. Starting balance applies to a new ledger.</p>
       <div className="fields">{Object.entries(settings).filter(([key])=>!unified || !['sessions','news_blackouts','symbol','timezone','observation_start','profile_start','profile_end','signal_end','trend_bps','allow_same_candle','confirmation_closes'].includes(key)).filter(([key])=>!isNY || !['trend_bps','allow_same_candle','confirmation_closes','atr_buffer'].includes(key)).map(([key,value])=><label key={key}>{labels[key] ?? key.replaceAll('_',' ')}
-        {key==='profile_variant'?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:e.target.value})}>
+        {key.endsWith('_execution')?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:e.target.value})}>
+          {['LEGACY','LIMIT','MARKET','SMART_HYBRID'].map(policy=><option key={policy}>{policy}</option>)}
+        </select>:key==='profile_variant'?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:e.target.value})}>
           <option value="opening_range">Completed opening range</option><option value="previous_session">Previous completed session</option>
         </select>:key==='profile_mode'?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:e.target.value})}>
           <option value="ohlcv_estimated">OHLCV estimated</option><option value="trade_level">Require complete trades</option>
@@ -281,6 +286,9 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
         <button disabled title="The current history request is limited to seven days">Last 30 days</button>
         <button disabled title="The current history request is limited to seven days">Last 90 days</button>
       </div>
+      {unified&&<label>Backtest execution policy <select value={entryPolicy} onChange={event=>setEntryPolicy(event.target.value)}>
+        <option value="">Saved strategy policies</option>{['LEGACY','LIMIT','MARKET','SMART_HYBRID'].map(policy=><option key={policy}>{policy}</option>)}
+      </select></label>}
       <details><summary>Advanced validation</summary>
         <label><input type="checkbox" checked={range.holdout} onChange={e=>setRange({...range,holdout:e.target.checked})}/>
           Evaluate from the final third of complete {unified?'UTC days':'strategy windows'}</label>
@@ -294,6 +302,12 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
             'Net equity return':((replay.baseline.ending_equity/replay.baseline.equity_curve[0]-1)*100).toFixed(2)+'%',
             'Fees (USDT)':number(replay.baseline.account?.fees),'Funding (USDT)':number(replay.baseline.account?.funding_pnl),
             'Closed trades':number(replay.baseline.closed_trades),
+            'Confirmed signals':number(replay.baseline.execution?.confirmed),'Executed signals':number(replay.baseline.execution?.executed),
+            'Expired entries':number(replay.baseline.execution?.expired),'Rejected entries':number(replay.baseline.execution?.rejected),
+            'Execution rate':replay.baseline.execution?.execution_rate==null?'—':(replay.baseline.execution.execution_rate*100).toFixed(2)+'%',
+            'Average entry deviation (bps)':number(replay.baseline.execution?.average_entry_deviation_bps),
+            'Average modeled slippage (bps)':number(replay.baseline.execution?.average_entry_slippage_bps),
+            'Average modeled delay (ms)':number(replay.baseline.execution?.average_delay_ms),
             'Win rate':replay.baseline.win_rate==null?'—':(replay.baseline.win_rate*100).toFixed(2)+'%',
             'Profit factor':number(replay.baseline.profit_factor),'Expectancy (USDT)':number(replay.baseline.expectancy),
             'Max drawdown (USDT)':number(replay.baseline.max_drawdown),'Consecutive losses':number(replay.baseline.max_consecutive_losses),

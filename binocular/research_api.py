@@ -8,6 +8,7 @@ from threading import Event
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
 
+from .entry import Policy
 from .bingx import INTERVALS, gold_contract
 from .notifications import Notice
 from .research import experiment, history, lab_series, paper_timeline
@@ -36,7 +37,7 @@ async def research_replay(request: Request, strategy: str, symbol: str, interval
                           start: int, end: int, train: int = 0, test: int = 100,
                           embargo: int = 0, holdout: int = 100, expanding: bool = False,
                           capital: float = Query(1000, ge=1, le=1e9),
-                          leverage: float = Query(1, ge=1, le=20), paper_rules: bool = False):
+                          leverage: float = Query(1, ge=1, le=20), paper_rules: bool = False, entry_policy: Policy | None = None):
     scanner = request.app.state.scanner
     exchange = scanner.exchange
     if interval not in INTERVALS or not re.fullmatch(r"[A-Z0-9-]{2,50}-USDT", symbol):
@@ -67,7 +68,8 @@ async def research_replay(request: Request, strategy: str, symbol: str, interval
                             ("minSizeUsd", "tradeMinUSDT")):
                 if not any(metadata.get(key) is not None for key in options):
                     raise ValueError("Paper-rule replay requires exchange quantity precision and order minimums")
-            risk = replace(scanner.paper.risk, starting_balance=capital, leverage=leverage)
+            risk = replace(scanner.paper.risk, starting_balance=capital, leverage=leverage,
+                           entry_policy=entry_policy or scanner.paper.risk.entry_policy)
             if leverage > risk.max_leverage:
                 raise ValueError(f"Leverage exceeds the saved paper limit ({risk.max_leverage:g}×)")
             paper_model = (risk, metadata, symbol, interval)
@@ -132,11 +134,15 @@ async def research_replay(request: Request, strategy: str, symbol: str, interval
                                  f"walk-forward:{result['id']}", scope=strategy)
                 return result
         if paper_model:
-            fills, _ = await run_cancellable(request, paper_timeline, candles, config, *paper_model, start, end, daily)
+            fills, metrics = await run_cancellable(request, paper_timeline, candles, config, *paper_model, start, end, daily)
             events = [dict(time=row["time"], kind=row["state"],
                            price=row.get("exit_fill", row["fill_price"]), pnl=row["pnl"],
-                           closed="exit_fill" in row and row["state"] != "PARTIAL EXIT")
+                           closed="exit_fill" in row and row["state"] != "PARTIAL EXIT",
+                           **{field: row[field] for field in ("execution_type", "execution_source", "intended_entry",
+                               "confirmation_time", "delay_ms", "entry_deviation_bps", "entry_slippage_bps") if field in row})
                       for row in fills]
+            events.extend(metrics["entry_audit"])
+            events.sort(key=lambda event: event["time"])
         else:
             events = await asyncio.to_thread(lab_series, candles, config, strategy, start, end, funding, daily, capital, leverage)
         notifier.publish(Notice.REPLAY, f"PAPER RESEARCH · {symbol} {interval} replay ready",

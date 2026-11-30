@@ -7,6 +7,7 @@ type Levels = {val:number;vah:number;poc:number}
 export type HistoricalEvent = {id:string;time:number;kind:string;session_id?:string;session_name?:string;signal_id?:string;entry_id?:string;
   family?:string;side?:number;reason?:string;price?:number;fill?:number;quantity?:number;stop?:number;target?:number;
   pnl?:number;trade_pnl?:number;fee?:number;initial_risk?:number;range_high?:number;range_low?:number;
+  confirmation_time?:number;execution_type?:string;execution_source?:string;intended_entry?:number;delay_ms?:number;entry_deviation_bps?:number;entry_slippage_bps?:number;
   vah?:number;val?:number;poc?:number;levels?:Levels;context?:{direction:string};signal_interval?:string}
 export type HistoricalCandle = {start:number;interval:number;open:number;high:number;low:number;close:number;volume:number}
 type Window = {id:string;name:string;start:number;freeze:number;end:number;closed:boolean;enabled:boolean;local_date:string}
@@ -25,7 +26,7 @@ const pnlClass=(value:number)=>value>0?'green':value<0?'red':undefined
 const profileColor={vah:'#69b8ff',poc:'#ffcb72',val:'#54dfad',range_high:'#8295b4',range_low:'#8295b4'}
 const utc=(value:number)=>(value/1000) as UTCTimestamp
 const side=(value?:number)=>value===1?'Long':value===-1?'Short':'—'
-const signalKinds=new Set(['Candidate','Confirmed','Expired','Entry skipped'])
+const signalKinds=new Set(['Candidate','Confirmed','Expired','Entry skipped','Entry pending','Entry expired'])
 const executionKinds=new Set(['Entry','Partial','Stop','Target','Early exit'])
 const finalKinds=new Set(['Stop','Target','Early exit'])
 const profileKinds=['Profile frozen','Previous profile','Developing profile']
@@ -329,6 +330,9 @@ export function GoldReplay({rows,run,market,cutoff,summary,initialEquity}:{rows:
     {selectedEvent&&<div className="replay-inspection"><strong>{selectedEvent.kind} · {market} · {selectedEvent.session_name??'—'} · {selectedEvent.family??'—'} · {side(selectedEvent.side)}</strong>
       <p>{date.format(selectedEvent.time)} IST · Configuration {run.configuration_id} · {selectedEvent.reason??'Recorded by the strategy'}</p>
       <p>{detail.map(item=>`${item.kind} ${date.format(item.time)}`).join(' · ')}</p>
+      {selectedEntry?.execution_type&&<p>{selectedEntry.execution_type} · {selectedEntry.execution_source} · Intended {price(selectedEntry.intended_entry)}
+        {' · '}Confirmed {selectedEntry.confirmation_time!=null?date.format(selectedEntry.confirmation_time):'—'} IST
+        {' · '}Delay {price((selectedEntry.delay_ms??0)/1000)} s · Deviation {price(selectedEntry.entry_deviation_bps)} bps · Slippage {price(selectedEntry.entry_slippage_bps)} bps</p>}
       {selectedEntry&&<><p>Entry {price(selectedEntry.fill)} · Quantity {selectedEntry.quantity?.toFixed(4)} · Initial stop {price(selectedEntry.stop)}
         {' · '}Latest stop {price(finalStop)} · Target {price(selectedEntry.target)}
         {selectedExit&&` · Exit ${price(selectedExit.fill)} · ${selectedExit.kind} · ${(selectedExit.time-selectedEntry.time)/minute} min`}</p>
@@ -357,7 +361,7 @@ export function GoldReplay({rows,run,market,cutoff,summary,initialEquity}:{rows:
       <tbody>{pageRows.map(event=>{
         const exit=exits.get(event.id)
         return <tr key={event.id}><td><button onClick={()=>pick(event)}>{date.format(event.time)}</button></td>
-          <td>{event.session_name} {sessionDate(event.session_id)}</td><td>{event.family} {side(event.side)}</td><td>{event.kind}</td>
+          <td>{event.session_name} {sessionDate(event.session_id)}</td><td>{event.family} {side(event.side)}</td><td>{event.execution_type?event.execution_type+' fill':event.kind}</td>
           <td>{price(event.fill??event.price)}</td><td>{price(event.stop)}</td><td>{price(event.target)}</td>
           <td>{exit?`${exit.kind} · ${price(exit.fill)}`:'—'}</td><td className={exit?.trade_pnl==null?undefined:pnlClass(exit.trade_pnl)}>{exit?.trade_pnl==null?'—':pnlText(exit.trade_pnl)}</td><td>{event.reason??'—'}</td></tr>
       })}</tbody></table></div>

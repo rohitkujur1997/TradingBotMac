@@ -5,6 +5,7 @@ from math import isfinite
 import sqlite3
 
 from .domain import Candle
+from .entry import EntryProtection, POLICIES, Quote, decide_entry, may_wait
 from .gold import morning_direction
 from .gold_unified import paper_quantity
 from .portfolio import BINOCULAR, GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED, performance
@@ -41,7 +42,22 @@ class Risk:
     loss_streak_limit: int = 0
     loss_cooldown_minutes: int = 60
 
+    entry_policy: str = "LEGACY"
+    max_entry_deviation_bps: float = 10
+    max_entry_atr: float = .5
+    max_entry_spread_bps: float = 8
+    max_entry_slippage_bps: float = 5
+    min_entry_net_rr: float = .5
+    quote_age_ms: int = 5_000
+
+    def entry_protection(self):
+        return EntryProtection(self.max_entry_deviation_bps, self.max_entry_atr, self.max_entry_spread_bps,
+                               self.max_entry_slippage_bps, self.min_entry_net_rr, self.max_delay_ms, self.quote_age_ms)
+
     def __post_init__(self):
+        self.entry_protection()
+        if self.entry_policy not in POLICIES:
+            raise ValueError("Unknown paper execution policy")
         amounts = (self.cash_risk, self.max_margin, self.leverage, self.max_leverage,
                    self.max_exposure, self.daily_loss, self.starting_balance)
         if (any(not isfinite(value) or value <= 0 for value in amounts)
@@ -76,6 +92,8 @@ class Paper:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS paper_position
                     (symbol TEXT PRIMARY KEY, interval TEXT NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS paper_entry_pending
+                    (symbol TEXT PRIMARY KEY, interval TEXT NOT NULL, payload TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS paper_order
                     (id TEXT PRIMARY KEY, day INTEGER NOT NULL, pnl REAL NOT NULL, payload TEXT NOT NULL);
             """)
@@ -90,12 +108,12 @@ class Paper:
                 WHERE {ACTIVE_SCANNER_ORDER}
                 ORDER BY rowid DESC LIMIT 250""")]
 
-    def order(self, symbol, interval, candle, event, now, contract, config=None):
+    def order(self, symbol, interval, candle, event, now, contract, config=None, *, execution=None, watermark=None):
         action = event["state"]
         if action == "CONFIRMED":
             return
         signal = event["signal"]
-        stamp = candle["start"] + candle["interval"]
+        stamp = execution.quote.time if execution else candle["start"] + candle["interval"]
         legacy_identifier = f"{symbol}:{interval}:{event['time']}:{action}"
         namespace = self.portfolio if self.generation == "legacy" else f"{self.portfolio}:{self.generation}"
         identifier = f"{namespace}:{legacy_identifier}"
@@ -137,14 +155,17 @@ class Paper:
                     peak = rules.starting_balance + max(0, peak or 0)
                     if balance <= peak * (1 - rules.max_drawdown):
                         return "Paper drawdown limit reached"
-                fill = execution_price(event["price"], direction, slippage)
-                per_unit_risk = abs(fill - signal["stop"]) + fee * (fill + signal["stop"])
+                fill = execution.price if execution else execution_price(event["price"], direction, slippage)
+                stop_fill = execution_price(signal["stop"], -direction, slippage) if execution else signal["stop"]
+                per_unit_risk = direction * (fill - stop_fill) + fee * (fill + stop_fill)
                 if per_unit_risk <= 0 or (fill - signal["stop"]) * direction <= 0:
                     return "Stop is invalid after modeled costs"
                 trade_budget = min(rules.cash_risk, rules.daily_loss + realized)
                 available_notional = min(min(balance, rules.max_margin) * rules.leverage,
                                          rules.max_exposure) - exposure
                 quantity = min(trade_budget / per_unit_risk, available_notional / fill)
+                if execution:
+                    quantity = min(quantity, execution.max_quantity)
                 precision = int(contract["quantityPrecision"])
                 quantity = float(Decimal(str(quantity)).quantize(
                     Decimal(1).scaleb(-precision), rounding=ROUND_DOWN))
@@ -167,7 +188,8 @@ class Paper:
                                adverse=slippage, fee_rate=fee, partial_fraction=rules.partial_fraction,
                                trailing_pct=rules.trailing_pct, break_even_r=rules.break_even_r,
                                initial_stop=signal["stop"],
-                               watermark=stamp,
+                               watermark=stamp if watermark is None else watermark,
+                               **({**execution.audit(), "entry_bar": watermark} if execution else {}),
                                active_risk=quantity * per_unit_risk, pnl=0.)
                 self.db.execute(f"INSERT INTO {self.position_table} VALUES (?,?,?)",
                                 (symbol, interval, json.dumps(payload)))
@@ -192,12 +214,104 @@ class Paper:
             self.db.execute(f"INSERT INTO {self.order_table} VALUES (?,?,?,?)",
                             (identifier, stamp // DAY, pnl, json.dumps(payload)))
 
-    def process_candle(self, symbol, interval, candle, event, now, contract, config, *, allow_entry):
-        """Apply the same settlement-before-signal ordering in runtime and research."""
-        self.settle(symbol, interval, candle, now)
-        if event and (event["state"] == "REVERSAL" or
-                      (allow_entry and contract and event["state"] in ("LONG", "SHORT"))):
-            return self.order(symbol, interval, candle, event, now, contract, config)
+    def process_candle(self, symbol, interval, candle, event, now, contract, config, *, allow_entry,
+                       quote=None, quote_now=None, historical=False, atr=None):
+        """Apply fills at a causal execution time, then settle positions in candle order."""
+        policy = self.risk.entry_policy
+        if policy == "LEGACY":
+            self.settle(symbol, interval, candle, now)
+            if event and (event["state"] == "REVERSAL" or
+                          (allow_entry and contract and event["state"] in ("LONG", "SHORT"))):
+                return self.order(symbol, interval, candle, event, now, contract, config)
+            return None
+
+        close = candle["start"] + candle["interval"]
+        row = self.db.execute("SELECT interval,payload FROM paper_entry_pending WHERE symbol=?", (symbol,)).fetchone()
+        intent = json.loads(row[1]) if row else None
+        if intent and (intent["generation"] != self.generation or intent.get("policy") != policy
+                       or (row[0] != interval and now - intent["confirmed"] > self.risk.max_delay_ms)):
+            with self.db:
+                self.db.execute("DELETE FROM paper_entry_pending WHERE symbol=?", (symbol,))
+            row = intent = None
+        pending = intent if row and row[0] == interval else None
+        market_time = quote_now if quote_now is not None else now
+
+        def attempt(intent, snapshot, observed, cursor):
+            original = intent["event"]
+            setup = original["signal"]
+            result, reason = decide_entry(policy, snapshot, now=observed, confirmed=intent["confirmed"],
+                side=setup["side"], intended=original["price"], stop=setup["stop"],
+                target=setup["targets"][config.exit_target - 1], slippage_bps=self.risk.slippage_bps,
+                fee_bps=self.risk.fee_bps, exit_adverse=adverse_fraction(self.risk.slippage_bps, self.risk.spread_bps),
+                atr=intent["atr"], protection=self.risk.entry_protection(), waiting=intent.get("waiting", False))
+            if result:
+                return self.order(symbol, interval, candle, original, observed, contract, config,
+                                  execution=result, watermark=cursor), False
+            return reason, may_wait(policy, reason)
+
+        def save_pending(intent):
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO paper_entry_pending VALUES (?,?,?)",
+                                (symbol, interval, json.dumps(intent)))
+
+        if not historical:
+            self.settle(symbol, interval, candle, now)
+        reason = None
+        invalidated = bool(pending and event and event["state"] in
+                           ("REVERSAL", "STOP LOSS", "TARGET HIT", "EARLY EXIT") and
+                           event["signal"]["time"] == pending["event"]["signal"]["time"])
+        if invalidated and not historical:
+            with self.db:
+                self.db.execute("DELETE FROM paper_entry_pending WHERE symbol=?", (symbol,))
+            pending = None
+            reason = "Signal invalidated by strategy exit"
+        if pending and historical and candle["start"] != pending.get("next_open", pending["confirmed"]):
+            with self.db:
+                self.db.execute("DELETE FROM paper_entry_pending WHERE symbol=?", (symbol,))
+            pending = None
+            reason = "Signal expired across missing market data"
+        if pending and (historical or allow_entry):
+            snapshot = Quote.historical(candle["open"], candle["start"], self.risk.spread_bps) if historical else quote
+            if contract and not self.position(symbol):
+                reason, waiting = attempt(pending, snapshot, candle["start"] if historical else market_time,
+                                          candle["start"] if historical else close)
+            else:
+                reason, waiting = "Entry unavailable during pending reconciliation", False
+            if waiting:
+                save_pending(dict(pending, waiting=True, next_open=close))
+            if not waiting:
+                with self.db:
+                    self.db.execute("DELETE FROM paper_entry_pending WHERE symbol=?", (symbol,))
+                pending = None
+        if historical:
+            self.settle(symbol, interval, candle, now)
+        if invalidated and pending:
+            with self.db:
+                self.db.execute("DELETE FROM paper_entry_pending WHERE symbol=?", (symbol,))
+            pending = None
+            reason = "Signal invalidated by strategy exit"
+        if event and event["state"] == "REVERSAL":
+            self.order(symbol, interval, candle, event, now, contract, config)
+        if not allow_entry or not event or event["state"] not in ("LONG", "SHORT"):
+            return reason
+        if not contract:
+            return "Contract sizing metadata unavailable"
+        if self.position(symbol):
+            return "Position already open for this symbol"
+        if row and row[0] != interval:
+            return "Another timeframe has a pending signal for this symbol"
+        if pending:
+            return reason or "A valid retest is already pending"
+        if not 0 <= now - close <= self.risk.max_delay_ms:
+            return "Signal expired"
+        intent = dict(event=event, confirmed=close, atr=atr, generation=self.generation, policy=policy)
+        if not historical:
+            reason, waiting = attempt(intent, quote, market_time, close)
+            if not waiting:
+                return reason
+            intent["waiting"] = True
+        save_pending(intent)
+        return reason
 
     def loss_cooldown(self, stamp, rules):
         rows = self.db.execute(f"""SELECT payload FROM {self.order_table}
@@ -244,10 +358,11 @@ class Paper:
         if candle["low"] <= stop if side == 1 else candle["high"] >= stop:
             gap_open = candle.get("open", stop)
             state, price = "STOP LOSS", min(stop, gap_open) if side == 1 else max(stop, gap_open)
-        elif not position.get("partial") and (candle["high"] >= target if side == 1 else candle["low"] <= target):
+        elif (not position.get("partial") and candle["start"] >= position["time"]
+              and (candle["high"] >= target if side == 1 else candle["low"] <= target)):
             state = "PARTIAL EXIT" if position.get("partial_fraction") else "TARGET HIT"
             price = target
-        elif (position.get("follow_through", True) and candle["start"] == position["time"]
+        elif (position.get("follow_through", True) and candle["start"] == position.get("entry_bar", position["time"])
               and side * (close - position["signal_price"]) <= 0):
             state, price = "EARLY EXIT", close
         else:
@@ -362,7 +477,7 @@ class GoldPaper:
         return execution_price(price, side, adverse_fraction(config["slippage_bps"], config["spread_bps"]))
 
     @classmethod
-    def step(cls, state, candle, bounds, config, *, eligible=True, funding=(), reference=None, audit_profile=False, contract=None):
+    def step(cls, state, candle, bounds, config, *, eligible=True, funding=(), reference=None, audit_profile=False, contract=None, quote=None, quote_now=None, historical=False):
         if (candle.interval != config.candle_interval or candle.start % config.candle_interval
                 or candle.end <= state.get("cursor", 0)):
             return []
@@ -390,11 +505,11 @@ class GoldPaper:
         state.setdefault("start_balance", config.starting_balance)
         events = []
 
-        def record(kind, **fields):
+        def record(kind, *, at=None, **fields):
             generation = state.get("generation")
             namespace = f"{config.strategy_id}:{generation}" if generation and generation != "legacy" else config.strategy_id
             event = dict(id=f"{namespace}:{day}:{candle.start}:{len(events)}",
-                         session=day, time=candle.end, kind=kind, **fields)
+                         session=day, time=candle.end if at is None else at, kind=kind, **fields)
             events.append(event)
             state["realized"] += event.get("pnl", 0)
             state["daily"] += event.get("pnl", 0)
@@ -414,6 +529,114 @@ class GoldPaper:
             record("Profile frozen", **{key: state["levels"][key] for key in ("vah", "val", "poc")})
         if new_session and bounds and config.uses_previous_profile and reference is None:
             record("Profile unavailable", reason="Previous configured session is missing completed candles")
+
+        def entry_link(signal):
+            return {key: signal[key] for key in ("session_id", "session_name", "family", "signal_id", "side")
+                    if key in signal}
+
+        def execute(signal, eligible, execution=None):
+            entry_time = execution.quote.time if execution else candle.end
+            equity = state["start_balance"] + state["realized"]
+            remaining_loss = state.get("day_open_equity", state["start_balance"]) * config.daily_loss_fraction + state["daily"]
+            side, stop, target = signal["side"], signal["stop"], signal["target"]
+            costs = config.model_dump(mode="json")
+            fill = execution.price if execution else cls.fill(candle.close, side, costs)
+            stop_fill, target_fill = (cls.fill(price, -side, costs) for price in (stop, target))
+            fee_rate = config.fee_bps / 10_000
+            risk = side * (fill - stop_fill) + fee_rate * (fill + stop_fill)
+            reward = side * (target_fill - fill) - fee_rate * (fill + target_fill)
+            signal_link = {key: signal[key] for key in ("session_id", "session_name", "family", "signal_id", "side")
+                           if key in signal} if state.get("visual") or execution else {}
+            def skip(reason, detail=None):
+                record("Entry skipped", reason=reason, detail=detail, price=candle.close,
+                       stop=stop, target=target, net_reward_per_unit=reward,
+                       net_risk_per_unit=risk, **signal_link)
+
+            if getattr(config, "observation_only", False):
+                skip("Observation mode")
+            elif not eligible:
+                skip("Historical or stale confirmation")
+            elif entry_time < state.get("cooldown_until", 0):
+                skip("Loss cooldown active")
+            elif equity <= (state["start_balance"] + state.get("peak_realized", 0)) * (1 - config.max_drawdown):
+                skip("Paper drawdown limit reached")
+            elif unified and any(start <= entry_time < end for start, end in config.news_blackouts):
+                skip("Economic news blackout")
+            elif unified and state.get("daily_locked"):
+                skip("Daily loss lockout")
+            elif state["trades"] >= config.max_trades or min(equity, remaining_loss) <= 0:
+                skip("Session risk limit")
+            elif min(stop, target) <= 0 or side * (fill - stop) <= 0 or min(risk, reward) <= 0:
+                if min(stop, target) <= 0 or side * (fill - stop) <= 0 or risk <= 0:
+                    detail = "Protective stop is invalid for the modeled entry"
+                elif side * (target - fill) <= 0:
+                    detail = "Target is already at or beyond the entry in the wrong direction"
+                else:
+                    detail = "The target leaves no positive reward after modeled trading costs"
+                skip("Invalid stop or nonpositive net reward", detail)
+            elif reward / risk < config.min_reward_risk:
+                skip("Net reward-to-risk below configured minimum")
+            else:
+                quantity = min(equity * config.risk_fraction / risk, remaining_loss / risk,
+                               equity * config.leverage * getattr(config, "margin_fraction", 1) / fill)
+                if execution:
+                    quantity = min(quantity, execution.max_quantity)
+                if unified:
+                    quantity = paper_quantity(quantity, fill, contract)
+                    if not quantity:
+                        skip("BingX paper order minimum or sizing terms unavailable")
+                        return
+                fee = fill * quantity * fee_rate
+                record("Entry", at=entry_time, fill=fill, price=execution.intended if execution else candle.close,
+                       side=side, quantity=quantity, **(execution.audit() if execution else {}),
+                       **{key: signal[key] for key in ("session_id", "session_name", "family", "signal_id") if key in signal},
+                       stop=stop, target=target, initial_risk=quantity*risk, fee=fee, pnl=-fee,
+                       slippage=quantity * (abs(fill-(execution.quote.ask if side == 1 else execution.quote.bid))
+                                            if execution and execution.kind == "MARKET" else
+                                            0 if execution else candle.close * config.slippage_bps / 10_000),
+                       spread=quantity * ((execution.quote.ask-execution.quote.bid)/2
+                                          if execution and execution.kind == "MARKET" else
+                                          0 if execution else candle.close * config.spread_bps / 20_000))
+                state["position"] = dict(**signal, fill=fill, quantity=quantity, costs=costs,
+                                         partial=False, initial_stop=stop, trade_pnl=-fee, opened_at=entry_time, entry_id=events[-1]["id"])
+                state["trades"] += 1
+
+        def attempt(pending, executable, now):
+            signal = pending["signal"]
+            policy = pending["policy"]
+            protection = EntryProtection(
+                config.max_entry_deviation_bps, config.max_entry_atr, config.max_entry_spread_bps,
+                config.max_entry_slippage_bps, config.min_reward_risk,
+                config.max_entry_age_ms, config.quote_age_ms)
+            window_open = any(window["id"] == signal.get("session_id") and now < window["end"]
+                              for window in config.windows(now))
+            if not window_open or now - pending["confirmed"] > protection.max_age_ms:
+                record("Entry expired", price=pending["intended"], reason="Signal lifetime or session ended",
+                       **entry_link(signal))
+                return
+            result, reason = decide_entry(policy, executable, now=now, confirmed=pending["confirmed"],
+                side=signal["side"], intended=pending["intended"], stop=signal["stop"],
+                target=signal["target"], slippage_bps=config.slippage_bps, fee_bps=config.fee_bps,
+                exit_adverse=adverse_fraction(config.slippage_bps, config.spread_bps),
+                atr=pending["atr"], boundary=signal.get("boundary"), protection=protection, waiting=pending["waiting"])
+            if result:
+                execute(signal, True, result)
+            elif may_wait(policy, reason):
+                state["pending_entry"] = dict(pending, waiting=True)
+                record("Entry pending", price=pending["intended"], reason=reason, **entry_link(signal))
+            else:
+                record("Entry skipped", price=pending["intended"], reason=reason, **entry_link(signal))
+
+        pending = state.pop("pending_entry", None)
+        if pending and not position:
+            if not contiguous or not eligible:
+                record("Entry expired", price=pending["intended"], reason="Entry recovery unavailable or stale",
+                       **entry_link(pending["signal"]))
+            elif historical:
+                attempt(pending, Quote.historical(candle.open, candle.start, config.spread_bps), candle.start)
+                position = state.get("position")
+            else:
+                attempt(pending, quote, quote_now if quote_now is not None else candle.end)
 
         previous = state["previous_close"]
         true_range = candle.high - candle.low
@@ -441,7 +664,7 @@ class GoldPaper:
             if hit_stop:
                 price = min(stop, candle.open) if side == 1 else max(stop, candle.open)
                 exit_order = "Stop", price, 0
-            elif hit_target and not position["partial"]:
+            elif hit_target and not position["partial"] and position.get("opened_at", candle.start) <= candle.start:
                 fraction = costs["partial_fraction"]
                 exit_order = ("Partial" if fraction else "Target"), target, fraction
             elif failed_breakout:
@@ -491,7 +714,7 @@ class GoldPaper:
             signals, signal = config.evaluate(state, candle, contiguous)
             for item in signals:
                 record(**item)
-            if position:
+            if position or state.get("position") or state.get("pending_entry"):
                 if signal and state.get("visual"):
                     record("Entry skipped", reason="Position already open", price=candle.close, **signal)
                 return events
@@ -528,63 +751,18 @@ class GoldPaper:
                 record(**item)
         if not signal:
             return events
-        equity = state["start_balance"] + state["realized"]
-        remaining_loss = state.get("day_open_equity", state["start_balance"]) * config.daily_loss_fraction + state["daily"]
-        side, stop, target = signal["side"], signal["stop"], signal["target"]
-        costs = config.model_dump(mode="json")
-        fill = cls.fill(candle.close, side, costs)
-        stop_fill, target_fill = (cls.fill(price, -side, costs) for price in (stop, target))
-        fee_rate = config.fee_bps / 10_000
-        risk = side * (fill - stop_fill) + fee_rate * (fill + stop_fill)
-        reward = side * (target_fill - fill) - fee_rate * (fill + target_fill)
-        signal_link = {key: signal[key] for key in ("session_id", "session_name", "family", "signal_id", "side")
-                       if key in signal} if state.get("visual") else {}
-        def skip(reason, detail=None):
-            record("Entry skipped", reason=reason, detail=detail, price=candle.close,
-                   stop=stop, target=target, net_reward_per_unit=reward,
-                   net_risk_per_unit=risk, **signal_link)
-
-        if getattr(config, "observation_only", False):
-            skip("Observation mode")
-        elif not eligible:
-            skip("Historical or stale confirmation")
-        elif candle.end < state.get("cooldown_until", 0):
-            skip("Loss cooldown active")
-        elif equity <= (state["start_balance"] + state.get("peak_realized", 0)) * (1 - config.max_drawdown):
-            skip("Paper drawdown limit reached")
-        elif unified and any(start <= candle.end < end for start, end in config.news_blackouts):
-            skip("Economic news blackout")
-        elif unified and state.get("daily_locked"):
-            skip("Daily loss lockout")
-        elif state["trades"] >= config.max_trades or min(equity, remaining_loss) <= 0:
-            skip("Session risk limit")
-        elif min(stop, target) <= 0 or side * (fill - stop) <= 0 or min(risk, reward) <= 0:
-            if min(stop, target) <= 0 or side * (fill - stop) <= 0 or risk <= 0:
-                detail = "Protective stop is invalid for the modeled entry"
-            elif side * (target - fill) <= 0:
-                detail = "Target is already at or beyond the entry in the wrong direction"
-            else:
-                detail = "The target leaves no positive reward after modeled trading costs"
-            skip("Invalid stop or nonpositive net reward", detail)
-        elif reward / risk < config.min_reward_risk:
-            skip("Net reward-to-risk below configured minimum")
+        policy = getattr(config, f"{signal.get('family')}_execution", "LEGACY")
+        if policy == "LEGACY" or not eligible:
+            execute(signal, eligible)
         else:
-            quantity = min(equity * config.risk_fraction / risk, remaining_loss / risk,
-                           equity * config.leverage * getattr(config, "margin_fraction", 1) / fill)
-            if unified:
-                quantity = paper_quantity(quantity, fill, contract)
-                if not quantity:
-                    skip("BingX paper order minimum or sizing terms unavailable")
-                    return events
-            fee = fill * quantity * fee_rate
-            record("Entry", fill=fill, price=candle.close, side=side, quantity=quantity,
-                   **{key: signal[key] for key in ("session_id", "session_name", "family", "signal_id") if key in signal},
-                   stop=stop, target=target, initial_risk=quantity*risk, fee=fee, pnl=-fee,
-                   slippage=quantity * candle.close * config.slippage_bps / 10_000,
-                   spread=quantity * candle.close * config.spread_bps / 20_000)
-            state["position"] = dict(**signal, fill=fill, quantity=quantity, costs=costs,
-                                     partial=False, initial_stop=stop, trade_pnl=-fee, opened_at=candle.end, entry_id=events[-1]["id"])
-            state["trades"] += 1
+            intended = candle.close
+            atr = sum(state["ranges"]) / len(state["ranges"]) if state["ranges"] else None
+            pending = dict(signal=signal, intended=intended, confirmed=candle.end, atr=atr, policy=policy, waiting=False)
+            if historical:
+                state["pending_entry"] = pending
+                record("Entry pending", price=intended, **entry_link(signal), execution_policy=policy)
+            else:
+                attempt(pending, quote, quote_now if quote_now is not None else candle.end)
         return events
 
     @classmethod

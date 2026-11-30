@@ -8,7 +8,8 @@ import {CandlestickSeries, HistogramSeries, LineSeries, createChart, createSerie
 import {completedBuckets, quote, scenarioStudy, simulate, type Action, type Bar, type Funding, type Ticket} from './replaySimulation'
 
 type Request = <T>(path:string,method?:string,value?:unknown,signal?:AbortSignal)=>Promise<T>
-type Event = {time:number;kind:string;price?:number;pnl?:number;reason?:string;detail?:string|null;target?:number;stop?:number;net_reward_per_unit?:number;closed?:boolean;vah?:number;val?:number;poc?:number}
+type Event = {execution_type?:string;execution_source?:string;intended_entry?:number;delay_ms?:number;entry_slippage_bps?:number;
+  time:number;kind:string;price?:number;pnl?:number;reason?:string;detail?:string|null;target?:number;stop?:number;net_reward_per_unit?:number;closed?:boolean;vah?:number;val?:number;poc?:number}
 type Tape = {assumptions?:{capital:number;leverage:number;risk_fraction:number|null;paper_rules?:boolean};symbol:string; interval:string; candles:Bar[]; events:Event[]; funding:Funding[]; funding_status:string;
   quality:{available:number;expected:number;cached_native:number;source:string;gap_count?:number};
   metadata:{maxLongLeverage?:number;maxShortLeverage?:number;tradeMinQuantity?:number;tradeMinUSDT?:number}}
@@ -167,6 +168,7 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
   const [start,setStart]=useState(dateInput(yesterday)),[end,setEnd]=useState(dateInput(yesterday+86400000))
   const [market,setMarket]=useState(symbol),[tf,setTf]=useState(interval),[capital,setCapital]=useState(1000),[leverage,setLeverage]=useState(1)
   const [paperRules,setPaperRules]=useState(true)
+  const [entryPolicy,setEntryPolicy]=useState('')
   const choice=strategy
   const [mode,setMode]=useState<'strategy'|'manual'>('strategy')
   const [contracts,setContracts]=useState<string[]>([])
@@ -255,6 +257,7 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
     const params=new URLSearchParams({symbol:choice==='binocular'?contract:'NCCOGOLD2USD-USDT',interval:effectiveTf,strategy:choice,
       start:String(range.start),end:String(range.end),capital:String(capital),leverage:String(leverage),
       paper_rules:String(choice==='binocular'&&mode==='strategy'&&paperRules)})
+    if(entryPolicy&&choice==='binocular'&&paperRules&&mode==='strategy')params.set('entry_policy',entryPolicy)
     if(walk) for(const [key,value] of Object.entries(windows))params.set(key,String(value))
     try {
       if(walk){
@@ -343,6 +346,9 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
       {mode==='strategy' && <>
         {choice==='binocular' && <label>Execution model<select value={paperRules?'paper':'historical'} onChange={e=>{cancelLoad();setTape(null);setResults(null);setPaperRules(e.target.value==='paper')}}>
           <option value="paper">Binocular paper limits</option><option value="historical">Historical equity sizing</option>
+        </select></label>}
+        {choice==='binocular'&&paperRules&&<label>Entry policy<select value={entryPolicy} onChange={event=>setEntryPolicy(event.target.value)}>
+          <option value="">Saved paper policy</option>{['LEGACY','LIMIT','MARKET','SMART_HYBRID'].map(policy=><option key={policy}>{policy}</option>)}
         </select></label>}
         <label>Starting capital (USDT)<input type="number" min="1" value={capital} onChange={e=>setCapital(+e.target.value)}/></label>
         <label>{choice==='binocular'?'Position leverage':'Leverage cap'}<input type="number" min="1" max="20" step="0.1"
@@ -454,10 +460,12 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
           {' '}{strategyTotals.opened} opened · {strategyTotals.closed} closed · {strategyTotals.skipped} skipped</p>
         {strategyTotals.opened===0 && <p>No strategy entries have filled through this candle. Sweeps and confirmations alone do not produce P&amp;L.</p>}</>}
         <table><thead><tr><th>IST</th><th>Source</th><th>Event</th><th>Price</th><th>P&amp;L (USDT)</th><th>Reason</th></tr></thead>
-          <tbody>{(mode==='strategy'?shown.map(event=>({...event,source:'Strategy'})):ledger.events.map(event=>({...event,source:'Manual',reason:undefined,detail:undefined,stop:undefined,target:undefined,net_reward_per_unit:undefined})))
+          <tbody>{(mode==='strategy'?shown.map(event=>({...event,source:'Strategy'})):ledger.events.map(event=>({...event,source:'Manual',reason:undefined,detail:undefined,stop:undefined,target:undefined,net_reward_per_unit:undefined,execution_type:undefined,execution_source:undefined,intended_entry:undefined,delay_ms:undefined,entry_slippage_bps:undefined})))
             .sort((a,b)=>a.time-b.time).slice(-40).reverse().map((event,index)=><tr key={index}>
               <td>{time(event.time)}</td><td>{event.source}</td><td>{event.kind}</td><td>{num(event.price)}</td>
-              <td>{num(event.pnl)}</td><td>{event.detail||event.reason||'—'}
+              <td>{num(event.pnl)}</td><td>{event.execution_type
+                ?`${event.execution_type} · ${event.execution_source} · Intended ${num(event.intended_entry)} · ${num(event.delay_ms)} ms · ${num(event.entry_slippage_bps)} bps slippage`
+                :event.detail||event.reason||'—'}
                 {event.kind==='Entry skipped' && event.net_reward_per_unit!=null && <small className="replay-skip-details">
                   Stop {num(event.stop)} · Target {num(event.target)} · Net reward per unit {num(event.net_reward_per_unit)} USDT
                 </small>}

@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .bingx import GOLD_CONTRACT
 from .domain import Candle, aggregate
+from .entry import Policy
 from .gold import MINUTE, GoldConfig, volume_profile
 from .portfolio import GOLD_UNIFIED
 
@@ -91,6 +92,14 @@ class UnifiedGoldConfig(GoldConfig):
     break_even_r: float = 1
     loss_streak_limit: int = 2
     target_r: float = Field(2, gt=0, le=10)
+    breakout_execution: Policy = "LEGACY"
+    reversal_execution: Policy = "LEGACY"
+    max_entry_deviation_bps: float = Field(10, ge=0, le=100)
+    max_entry_atr: float = Field(.5, ge=0, le=5)
+    max_entry_spread_bps: float = Field(8, ge=0, le=100)
+    max_entry_slippage_bps: float = Field(5, ge=0, le=100)
+    max_entry_age_ms: int = Field(120_000, ge=1, le=300_000)
+    quote_age_ms: int = Field(5_000, ge=1, le=30_000)
     signal_family: Literal["both", "breakout", "reversal"] = "both"
     session_filter: Literal["all", "Sydney", "Tokyo", "London", "New York"] = "all"
     sessions: tuple[SessionWindow, ...] = (

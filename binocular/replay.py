@@ -249,7 +249,7 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
             updates = GoldPaper.step(state, candle, bounds, config,
                                      funding=funding_by_minute.get(candle.start, ()), reference=references.get(day),
                                      eligible=trade_from is None or candle.start >= trade_from,
-                                     audit_profile=audit_profile, contract=contract)
+                                     audit_profile=audit_profile, contract=contract, historical=True)
         except ValueError as error:
             blocked = str(error)
             summary["status"] = "Blocked by position data gap"
@@ -287,8 +287,18 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
     count = len(outcomes)
     presentation = {}
     if visual:
+        entries = [event for event in events if event["kind"] == "Entry"]
+        confirmations = sum(event["kind"] == "Confirmed" for event in events)
+        execution = dict(confirmed=confirmations, executed=len(entries),
+                         rejected=sum(event["kind"] == "Entry skipped" for event in events),
+                         expired=sum(event["kind"] == "Entry expired" for event in events),
+                         pending_at_end=bool(state.get("pending_entry")),
+                         execution_rate=len(entries) / confirmations if confirmations else None)
+        for key in ("entry_deviation_bps", "entry_slippage_bps", "delay_ms"):
+            values = [event[key] for event in entries if key in event]
+            execution[f"average_{key}"] = mean(values) if values else None
         presentation = dict(session_instances=sorted(windows.values(), key=lambda row: (row["start"], row["name"])),
-                            equity_points=equity_points, configuration_id=configuration_id,
+                            equity_points=equity_points, configuration_id=configuration_id, execution=execution,
                             breakdown=gold_breakdown(events, config))
     return dict(**presentation, events=events, sessions=sessions, candles=sum((start is None or row.start >= start) and (end is None or row.end <= end) for row in candles), gaps=gap_count,
                 blocked=blocked, account=GoldPaper.account(state, config), closed_trades=count,
