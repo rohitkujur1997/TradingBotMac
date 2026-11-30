@@ -1,6 +1,8 @@
 from collections import defaultdict
 from dataclasses import asdict, replace
 from datetime import timedelta
+from hashlib import sha256
+import json
 from math import sqrt
 from statistics import mean, stdev
 
@@ -172,9 +174,16 @@ def optimize_profile(candles, config, *, evaluation_start=0, **settings):
                 test=replay(candles, selected, start=test_start, **settings)["metrics"])
 
 
-def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_profile=False, trade_from=None, contract=None):
+def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_profile=False, trade_from=None, contract=None, visual=False):
     """Replay ordered closed minutes through the same Gold execution rules as the scanner."""
-    state, events, sessions = {}, [], {}
+    state, events, sessions = {"visual": True} if visual else {}, [], {}
+    windows, equity_points = {}, []
+    configuration_id = None
+    if visual:
+        snapshot = config.model_dump(mode="json")
+        for session in snapshot["sessions"]:
+            session["closed_dates"].sort()
+        configuration_id = sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()[:16]
     if start is not None and end is not None:
         day = config.local(start).date()
         last_day = config.local(end - 1).date()
@@ -213,6 +222,10 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
         if previous and previous.end != candle.start:
             gap_count += 1
         previous = candle
+        if visual and (candle.start % (60 * MINUTE) == 0 or not windows):
+            for window in config.windows(candle.start):
+                if (start is None or window["end"] > start) and (end is None or window["start"] < end):
+                    windows[window["id"]] = window
         day = config.local(candle.start).date()
         key = day.isoformat()
         try:
@@ -265,12 +278,19 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
         account = GoldPaper.account(state, config)
         equity = account["balance"] + account["unrealized"]
         equity_curve.append(equity)
+        if visual:
+            equity_points.append(dict(time=candle.end, equity=equity, realized=account["balance"]))
         peak = max(peak, equity)
         drawdown = max(drawdown, peak - equity)
     gain = sum(p for p in outcomes if p > 0)
     loss = -sum(p for p in outcomes if p < 0)
     count = len(outcomes)
-    return dict(events=events, sessions=sessions, candles=sum((start is None or row.start >= start) and (end is None or row.end <= end) for row in candles), gaps=gap_count,
+    presentation = {}
+    if visual:
+        presentation = dict(session_instances=sorted(windows.values(), key=lambda row: (row["start"], row["name"])),
+                            equity_points=equity_points, configuration_id=configuration_id,
+                            breakdown=gold_breakdown(events, config))
+    return dict(**presentation, events=events, sessions=sessions, candles=sum((start is None or row.start >= start) and (end is None or row.end <= end) for row in candles), gaps=gap_count,
                 blocked=blocked, account=GoldPaper.account(state, config), closed_trades=count,
                 complete_profiles=sum(row["status"] == "Profile available" for row in sessions.values()),
                 win_rate=sum(p > 0 for p in outcomes) / count if count else None,
@@ -283,7 +303,49 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
                 profile_method="OHLCV estimate. Volume is spread across each candle's price range.")
 
 
-def gold_window_trial(candles, configs, *, funding, start, end, holdout=False, contract=None):
+def gold_breakdown(events, config):
+    groups = {(session.name, family): dict(session=session.name, family=family, candidates=0,
+              confirmed=0, rejected=0, entries=0, wins=0, losses=0, net=0., fees=0., gross=0.,
+              profit_factor=None, expectancy=None, win_rate=None, realized_r=None, max_drawdown=None)
+              for session in config.sessions for family in ("breakout", "reversal")}
+    entries, outcomes, multiples = {}, defaultdict(list), defaultdict(list)
+    for event in events:
+        kind = event["kind"]
+        if kind == "Entry":
+            entries[event["id"]] = event
+        entry = entries.get(event.get("entry_id"), event)
+        key = entry.get("session_name"), entry.get("family")
+        if key not in groups:
+            continue
+        group = groups[key]
+        name = {"Candidate": "candidates", "Confirmed": "confirmed", "Entry skipped": "rejected", "Entry": "entries"}.get(kind)
+        if name:
+            group[name] += 1
+        group["net"] += event.get("pnl", 0)
+        group["peak"] = max(group.get("peak", 0), group["net"])
+        group["max_drawdown"] = max(group["max_drawdown"] or 0, group["peak"] - group["net"])
+        group["fees"] += event.get("fee", 0)
+        if kind != "Funding":
+            group["gross"] += event.get("pnl", 0) + event.get("fee", 0)
+        if kind in ("Stop", "Target", "Early exit"):
+            pnl = event["trade_pnl"]
+            group["wins"] += pnl > 0
+            group["losses"] += pnl < 0
+            outcomes[key].append(pnl)
+            if entry.get("initial_risk"):
+                multiples[key].append(pnl / entry["initial_risk"])
+    for key, pnl in outcomes.items():
+        loss = -sum(value for value in pnl if value < 0)
+        groups[key]["profit_factor"] = sum(value for value in pnl if value > 0) / loss if loss else None
+        groups[key]["expectancy"] = mean(pnl)
+        groups[key]["win_rate"] = groups[key]["wins"] / len(pnl)
+        groups[key]["realized_r"] = mean(multiples[key]) if multiples[key] else None
+    for group in groups.values():
+        group.pop("peak", None)
+    return list(groups.values())
+
+
+def gold_window_trial(candles, configs, *, funding, start, end, holdout=False, contract=None, visual=False):
     """Compare fixed windows on identical local-session boundaries."""
     config = configs[0]
     first_day, last_day = config.local(start).date(), config.local(end - 1).date()
@@ -300,7 +362,7 @@ def gold_window_trial(candles, configs, *, funding, start, end, holdout=False, c
     if holdout and len(boundaries) < 3:
         raise ValueError("Gold holdout needs at least three full session windows")
     cutoff = boundaries[len(boundaries)*2//3] if holdout else start
-    runs = [replay_gold(candles, settings, funding=funding, start=cutoff, end=end, contract=contract)
+    runs = [replay_gold(candles, settings, funding=funding, start=cutoff, end=end, contract=contract, visual=visual)
             for settings in configs]
     folds = []
     for index in range(1, len(boundaries)):

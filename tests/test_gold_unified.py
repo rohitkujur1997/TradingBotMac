@@ -164,3 +164,67 @@ def test_worker_reconciles_existing_paper_position_after_restart(monkeypatch, tm
         assert restored.checkpoint["position"] is None
         assert [event["kind"] for event in restored.paper.events()].count("Entry") == 1
         assert [event["kind"] for event in restored.paper.events()].count("Early exit") == 1
+
+
+def test_active_wallet_totals_exclude_archived_cash_and_keep_history(monkeypatch, tmp_path):
+    from binocular.persistence import database_session
+
+    path = tmp_path / "wallets.sqlite"
+    monkeypatch.setenv("BINOCULAR_DB", str(path))
+    with database_session(path) as connection:
+        with connection.driver_connection as db:
+            for table in ("gold", "ny_gold"):
+                db.execute(f"INSERT INTO {table}_state VALUES (1, ?)", ('{"start_balance":5000,"realized":-40}',))
+                event = dict(id=table, time=1, kind="Target", pnl=35, trade_pnl=35)
+                db.execute(f"INSERT INTO {table}_event VALUES (?,?,?,?)", (table, "2026-01-12", 1, json.dumps(event)))
+            db.execute("INSERT INTO settings VALUES ('gold_enabled','true')")
+    with TestClient(app, base_url="http://localhost") as client:
+        dashboard = client.get("/api/portfolios").json()
+        state = client.get("/api/state").json()
+        assert state["combined"] == dashboard["combined"]
+        assert dashboard["combined"]["equity"] == 2000
+        assert dashboard["combined"]["realized"] == 0
+        assert {item["id"] for item in dashboard["portfolios"]} == {"binocular", "gold_unified"}
+        archive = client.get("/api/portfolios/archive/gold").json()
+        assert all(item["account"]["balance"] == 4960 for item in archive)
+        assert {item["orders"][0]["id"] for item in archive} == {"gold", "ny_gold"}
+        assert all(not item["running"] for item in archive)
+        assert not client.app.state.gold.socket.clients
+        assert all(not row["orders"] for row in client.get("/api/portfolios/archive/gold?offset=1").json())
+        assert client.post("/api/portfolios/gold_asian_reversal/start", json={}).status_code == 409
+
+
+def test_visual_replay_matches_execution_and_links_profile_signal_and_trade():
+    from binocular.replay import replay_gold
+
+    opened = stamp("2026-01-12T08:00")
+    config = UnifiedGoldConfig(sessions=(SessionWindow(name="London", opens=time(8), closes=time(10),
+                                                       opening_minutes=15),))
+    rows = []
+    for offset in range(120):
+        price = 100 if offset < 15 else 103 if offset < 30 else 104 if offset < 35 else 100.2
+        radius = .1 if offset >= 35 else 1
+        rows.append(Candle(opened+offset*MINUTE, MINUTE, price, price+radius, price-radius, price, 20))
+    params = dict(start=opened, end=rows[-1].end, contract=TERMS)
+    run = replay_gold(rows, config, **params, visual=True)
+    assert run == replay_gold(rows, config, **params, visual=True)
+    baseline = replay_gold(rows, config, **params)
+    assert run["equity_curve"] == baseline["equity_curve"]
+    assert run["closed_trades"] == baseline["closed_trades"] == 1
+    profile, = [event for event in run["events"] if event["kind"] == "Profile frozen"]
+    setup, = [event for event in run["events"] if event["kind"] == "Candidate"]
+    fill, = [event for event in run["events"] if event["kind"] == "Entry"]
+    exit_, = [event for event in run["events"] if event["kind"] == "Early exit"]
+    assert profile["time"] == opened + 15 * MINUTE < setup["time"]
+    assert setup["levels"] == {key: profile[key] for key in ("val", "vah", "poc")}
+    assert fill["signal_id"] == setup["signal_id"]
+    assert exit_["entry_id"] == fill["id"]
+    assert fill["stop"] < fill["fill"] < fill["target"]
+    assert run["breakdown"][0]["entries"] == 1
+    prefix = replay_gold(rows, config, **{**params, "end": setup["time"]}, visual=True)
+    assert prefix["events"] == [event for event in run["events"] if event["time"] <= setup["time"]]
+    assert prefix["equity_points"] == [point for point in run["equity_points"] if point["time"] <= setup["time"]]
+    rejected = replay_gold(rows, config, **{**params, "contract": None}, visual=True)
+    skip, = [event for event in rejected["events"] if event["kind"] == "Entry skipped"]
+    assert skip["signal_id"] == setup["signal_id"]
+    assert not any(event["kind"] == "Entry" for event in rejected["events"])

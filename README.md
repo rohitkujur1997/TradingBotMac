@@ -1,6 +1,6 @@
 # Binocular Trading Terminal
 
-Local macOS scanner and paper-trading workspace for BingX USDT-M perpetuals. New installations start paused in Paper mode. Open **Markets and Charts → Trading Desk** and select **Start scanner** to connect to public market data, or **Switch to scanner** to use analysis mode. Existing installations keep their saved mode. Each paper account starts with a configurable 1,000 virtual USDT. [Architecture audit and upgrade notes](docs/ARCHITECTURE_AUDIT.md)
+Local macOS scanner and paper-trading workspace for BingX USDT-M perpetuals. New installations start paused in Paper mode. Open **Markets → Trading Desk** and select **Start scanner** to connect to public market data, or **Switch to scanner** to use analysis mode. Existing installations keep their saved mode. Each paper account starts with a configurable 1,000 virtual USDT. [Architecture audit and upgrade notes](docs/ARCHITECTURE_AUDIT.md)
 
 ## Run on macOS
 
@@ -97,13 +97,13 @@ The current verification run covered the strategy event rules, indicator fixture
 
 ## Unified Gold
 
-Open **Unified Gold → Start Gold paper trading**. Sydney, Tokyo, London and New York are evaluated automatically. The workspace displays session times in IST and uses the exact BingX `NCCOGOLD2USD-USDT` contract. The Gold paper account is separate from Binocular, and its worker can run while the dashboard is closed.
+Open **Gold Engine → Start Gold paper trading**. Sydney, Tokyo, London and New York are evaluated automatically. The workspace displays session times in IST and uses the exact BingX `NCCOGOLD2USD-USDT` contract. The Gold paper account is separate from Binocular, and its worker can run while the dashboard is closed.
 
 Use **Strategy** with Unified Gold selected to review risk settings and **Backtesting → Replay** to run a historical range. The legacy Asian Reversal and New York Breakout remain available for research and historical account review. [Implementation report and operating guide](docs/UNIFIED_GOLD.md)
 
 ## Telegram notifications
 
-Open **Telegram and Settings → Notifications → Telegram**. Create a bot with [BotFather](https://t.me/BotFather), open a private chat with your bot, and send it `/start`. Enter the bot token and the numeric ID of that chat, then save. The token is written to macOS Keychain. Select **Send test notification** and check **Delivery history**. Enable automatic messages after the test succeeds.
+Open **Settings → Notifications → Telegram**. Create a bot with [BotFather](https://t.me/BotFather), open a private chat with your bot, and send it `/start`. Enter the bot token and the numeric ID of that chat, then save. The token is written to macOS Keychain. Select **Send test notification** and check **Delivery history**. Enable automatic messages after the test succeeds.
 
 Telegram and its read-only commands start disabled. If you enable commands, the bot answers `/status`, `/positions`, `/today`, `/performance`, and `/help` only in the exact saved chat. Use a private chat for account information. A bot already used by a webhook or another polling client may reject command polling. Command replies show paper account data.
 
@@ -113,7 +113,7 @@ The notification worker runs with the backend, including when it is managed by t
 
 ## Strategy selection and paper portfolios
 
-**Binocular** and **Unified Gold** have independent paper accounts. Use **Paper Portfolios → Accounts** to start and pause them. Legacy Gold balances and events remain available for review. An existing enabled legacy Gold worker can finish managing its open paper position and then retires. Historical GG Shot positions and orders remain under **Positions and History → Legacy archive**.
+**Binocular** and **Unified Gold** have independent paper accounts. Use **Overview** to start and pause them. Legacy Gold balances and events remain available for review. An existing enabled legacy Gold worker can finish managing its open paper position and then retires. Historical GG Shot positions and orders remain under **Positions & History → Legacy archive**.
 
 ## SQLite backup and recovery
 
@@ -123,12 +123,12 @@ To recover, stop the foreground backend or LaunchAgent. Open the chosen snapshot
 
 ## Replay Lab
 
-Open **Backtesting → Replay** for historical candle playback, a simulated futures ticket, and Advanced-mode walk-forward research. Binocular defaults to saved paper limits, with the historical equity-sizing model available in the execution-model selector. In Advanced mode, choose a higher timeframe and enable **Compare timeframes** to share the replay cursor and time axis across chart panes. In manual practice, drag the simulated stop or target on the base chart or use the ticket fields. The existing strategy backtests remain available on the same page. [Replay Lab guide and benchmark](docs/REPLAY_LAB.md)
+Open **Backtesting → Replay** for historical candle playback, a simulated futures ticket, and Advanced-mode walk-forward research. Binocular defaults to saved paper limits, with the historical equity-sizing model available in the execution-model selector. In Advanced mode, choose a higher timeframe and enable **Compare timeframes** to share the replay cursor and time axis across chart panes. In manual practice, drag the simulated stop or target on the base chart or use the ticket fields. The existing strategy backtests remain available on the same page. [Replay Lab guide and benchmark](docs/REPLAY_LAB.md) · [Unified Gold visual replay and portfolio consolidation](docs/VISUAL_REPLAY_UPGRADE.md)
 
 ## Native macOS notifications
 
-Open **Telegram and Settings → Notifications** for Mac and Telegram preferences. [Install the macOS helper and set permissions](docs/MAC_NOTIFICATIONS.md).
+Open **Settings → Notifications** for Mac and Telegram preferences. [Install the macOS helper and set permissions](docs/MAC_NOTIFICATIONS.md).
 
 ## Automation and workspace navigation
 
-Open **Telegram and Settings → System health** for worker heartbeats, last data, restart counts, WebSocket reconnects, backend CPU and peak RAM, and pending notifications. Only explicitly enabled paper workers are supervised. The supervisor monitors them independently and respects emergency stop and paper-reset preparation. Press **⌘K** on macOS or **Ctrl+K** to search pages.
+Open **Settings → System health** for worker heartbeats, last data, restart counts, WebSocket reconnects, backend CPU and peak RAM, and pending notifications. Only explicitly enabled paper workers are supervised. The supervisor monitors them independently and respects emergency stop and paper-reset preparation. Press **⌘K** on macOS or **Ctrl+K** to search pages.

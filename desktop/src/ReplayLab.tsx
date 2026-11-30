@@ -87,10 +87,11 @@ function ReplayChart({bars, count, events, levels, height, drawings, onDraw,onPr
     prior.current={bars,count}
   },[bars,count])
   useEffect(()=>{
-    const map=new Map(bars.slice(0,count).map(bar=>[bar.start+bar.interval,bar.start]))
+    const starts=new Set(bars.slice(0,count).map(bar=>bar.start))
+    const width=bars[0]?.interval??1
     markers.current?.setMarkers(events.flatMap(event=>{
-      const stamp=map.get(event.time)
-      if(stamp==null || event.kind==='Profile frozen')return []
+      const stamp=Math.floor((event.time-1)/width)*width
+      if(!starts.has(stamp) || event.kind==='Profile frozen')return []
       return [{time:utc(stamp),position:'aboveBar' as const,shape:'circle' as const,
         color:event.kind.includes('Stop')?'#fa718d':'#64c9ec',text:event.kind}]
     }).sort((a,b)=>a.time-b.time))
@@ -184,6 +185,9 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
   const range=candleRange(start,end,effectiveTf)
   const validRange=Number.isFinite(range.start)&&range.start<range.end&&range.end<=Date.now()
   const adjusted=validRange&&(range.start!==istStamp(start)||range.end!==istStamp(end))
+  const executionMinutes=Number(effectiveTf.slice(0,-1))*({m:1,h:60,d:1440}[effectiveTf.slice(-1)]??1)
+  const nativeMinutes=effectiveTf==='10m'?5:effectiveTf==='45m'?15:executionMinutes
+  const supportsDays=(days:number)=>days*1440/nativeMinutes+250*executionMinutes/nativeMinutes<=12_000
   const [tape,setTape]=useState<Tape|null>(null),[cursor,setCursor]=useState(1),[origin,setOrigin]=useState(1)
   const [playing,setPlaying]=useState(false),[speed,setSpeed]=useState(1)
   const [height,setHeight]=usePreference('binocular.replay.height',520)
@@ -203,6 +207,7 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
   const flight=useRef<AbortController|null>(null)
   useEffect(()=>()=>flight.current?.abort(),[])
   const bars=tape?.candles
+  const tapeMinutes=bars?.length?bars[0].interval/60_000:executionMinutes
   const limit=bars?.length||1
   const upper=useMemo(()=>multiplier>1?completedBuckets(bars||[],cursor,multiplier):[],[bars,cursor,multiplier])
   const bar=bars?.[cursor-1]
@@ -326,15 +331,11 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
     <p>{mode==='strategy'?'Choose a market and date range to see the strategy’s simulated results. Play the chart to inspect how trades unfolded.':
       'Place your own simulated orders and step through historical candles. The practice balance and trades are separate from the strategy results.'}</p>
     <div className="fields">
-      <label>Strategy<select value={choice} onChange={e=>{cancelLoad();onStrategy(e.target.value);setTape(null);setResults(null);setPlaying(false);setMessage('')}}>
-        <option value="binocular">Binocular</option><option value="gold_asian_reversal">Gold Asian Reversal</option>
-        <option value="gold_ny_breakout">Gold New York Breakout</option>
-      </select></label>
       {choice==='binocular'?<label>BingX contract<input list="backtest-contracts" value={market}
         onChange={e=>setMarket(e.target.value.toUpperCase())} placeholder="Type a symbol, e.g. BTC-USDT"/>
         <datalist id="backtest-contracts">{[...new Set([...watchlist,...contracts])].map(value=><option key={value} value={value}/>)}</datalist>
       </label>:<label>BingX contract<input readOnly value="Gold (XAUUSDT)"/></label>}
-      <label>Timeframe<select disabled={choice!=='binocular'} value={effectiveTf} onChange={e=>setTf(e.target.value)}>
+      <label>Execution timeframe<select disabled={choice!=='binocular'} value={effectiveTf} onChange={e=>setTf(e.target.value)}>
         {['1m','3m','5m','10m','15m','30m','45m','1h','2h','4h','6h','8h','12h','1d'].map(value=><option key={value}>{value}</option>)}
       </select></label>
       <IstDateTime label="Start" value={start} onChange={value=>setStart(value)}/>
@@ -348,12 +349,14 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
           value={leverage} onChange={e=>setLeverage(+e.target.value)}/></label>
       </>}
     </div>
-    {choice!=='binocular' && <p>Gold strategies use their dedicated XAUUSDT contract and timeframe.</p>}
+    {choice!=='binocular' && <p>The baseline uses its saved Gold symbol and execution timeframe.</p>}
     {choice==='binocular' && contractStatus && <p>{contractStatus}</p>}
     {adjusted && <p>Complete candles inside your range run from {time(range.start)} to {time(range.end)}.</p>}
     <div className="actions">
       <button type="button" onClick={()=>{setStart(istInput(today-86400000));setEnd(istInput(today))}}>Yesterday</button>
-      <button type="button" onClick={()=>{setStart(istInput(today-7*86400000));setEnd(istInput(today))}}>Last 7 days</button>
+      {[7,30,90].map(days=><button type="button" key={days} disabled={!supportsDays(days)}
+        title={!supportsDays(days)?'Range exceeds the native candle request budget':undefined}
+        onClick={()=>{setStart(istInput(today-days*86400000));setEnd(istInput(today))}}>Last {days} days</button>)}
       <button className="primary" onClick={()=>void load()} disabled={busy}>{mode==='strategy'?'Run backtest':'Load practice chart'}</button>
       {busy && <button onClick={()=>flight.current?.abort()}>Cancel request</button>}
       {(advanced||mode==='manual') && <><button disabled={!tape||busy} onClick={save}>Save replay</button><button disabled={busy} onClick={restore}>Restore replay</button></>}
@@ -374,12 +377,16 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
         <button onClick={()=>{if(cursor===limit){setCursor(origin);setPlaying(true)}else setPlaying(!playing)}}>{playing&&cursor<limit?'Pause':cursor===limit?'Play from start':'Play'}</button>
         {mode==='strategy' && cursor<limit && <button onClick={()=>{setPlaying(false);setCursor(limit)}}>Show final result</button>}
         <button onClick={()=>{setPlaying(false);setCursor(origin)}}>Reset cursor</button>
-        <button disabled={cursor>=limit} onClick={()=>{setPlaying(false);setCursor(cursor+1)}}>Step</button>
+        <button disabled={cursor<=1} onClick={()=>{setPlaying(false);setCursor(cursor-1)}}>Previous candle</button>
+        <button disabled={cursor>=limit} onClick={()=>{setPlaying(false);setCursor(cursor+1)}}>Next candle</button>
         {(advanced||mode==='manual') && <button onClick={()=>setOrigin(cursor)}>Start here</button>}
         {mode==='strategy' && <button disabled={cursor>=limit} onClick={()=>{setPlaying(false);jump()}}>Next strategy event</button>}
         <label>Speed <select value={speed} onChange={e=>setSpeed(+e.target.value)}>{[1,2,5,10,25,50].map(value=><option key={value} value={value}>{value}×</option>)}</select></label>
         <label>Replay candle <input type="range" min={1} max={limit} value={cursor} onChange={e=>{setPlaying(false);setCursor(+e.target.value)}}/></label>
-        {advanced && <><label>Chart candles <select value={multiplier} onChange={e=>setMultiplier(+e.target.value)}>{[1,3,4,12].map(value=><option key={value} value={value}>{value===1?'Base timeframe':value+'× completed buckets'}</option>)}</select></label>
+        <label>Display timeframe <select value={multiplier} onChange={e=>setMultiplier(+e.target.value)}>
+          {[...new Set([1,...[5,15,60].map(minutes=>minutes/tapeMinutes).filter(value=>value>1&&Number.isInteger(value)),multiplier])].map(value=>
+            <option key={value} value={value}>{value===1?`Execution (${tape.interval})`:`${value*tapeMinutes} min`}</option>)}</select></label>
+        {advanced && <>
         {multiplier>1&&<label>Compare timeframes <input type="checkbox" checked={split} onChange={e=>setSplit(e.target.checked)}/></label>}
         <label>Chart height <input type="range" min={320} max={820} value={height} onChange={e=>setHeight(+e.target.value)}/></label></>}
       </div>

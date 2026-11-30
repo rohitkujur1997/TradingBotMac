@@ -70,7 +70,7 @@ class SessionWindow(BaseModel):
             if freeze >= last:
                 continue
             yield dict(id=f"{self.name}:{first}", name=self.name, start=first,
-                       freeze=freeze, end=last, closed=day.weekday() >= 5 or day.isoformat() in self.closed_dates,
+                       freeze=freeze, end=last, local_date=day.isoformat(), closed=day.weekday() >= 5 or day.isoformat() in self.closed_dates,
                        enabled=self.enabled)
 
 
@@ -121,8 +121,13 @@ class UnifiedGoldConfig(GoldConfig):
         book = state.setdefault("gold_sessions", {})
         references = state.setdefault("gold_references", [])
         recent = state.setdefault("gold_minutes", [])
+        visual = state.get("visual")
+        events, candidates = [], []
         if not contiguous:
             recent.clear()
+            if visual:
+                events.extend(dict(kind="Profile invalidated", session_id=key, reason="Missing candles")
+                              for key in book)
             for item in book.values():
                 item.update(valid=False, pending=None)
         recent.append(asdict(candle))
@@ -131,7 +136,6 @@ class UnifiedGoldConfig(GoldConfig):
                   and w["start"] <= candle.start < w["end"]}
         for key in list(book.keys() - active.keys()):
             del book[key]
-        events, candidates = [], []
         for key, window in active.items():
             if key not in book:
                 completed = [ref for ref in references if ref["end"] <= window["start"]]
@@ -140,6 +144,12 @@ class UnifiedGoldConfig(GoldConfig):
                                  previous_same=next((ref for ref in reversed(completed)
                                                      if ref["name"] == window["name"]), None),
                                  previous_chronological=completed[-1] if completed else None)
+                if visual and not book[key]["valid"]:
+                    events.append(dict(kind="Profile unavailable", session_id=key, reason="Missing opening candles"))
+                if visual and completed:
+                    prior = completed[-1]
+                    events.append(dict(kind="Previous profile", session_id=key, reference_session_id=prior["id"],
+                                       **prior["levels"]))
             session = book[key]
             if not session["valid"]:
                 continue
@@ -155,17 +165,39 @@ class UnifiedGoldConfig(GoldConfig):
                         events.append(dict(kind="Profile unavailable", reason=str(error), session_id=key))
                     continue
                 session["developing"] = levels
+                if visual:
+                    events.append(dict(kind="Developing profile", session_id=key, **levels))
                 if candle.end == window["freeze"]:
                     session["levels"] = levels
-                    events.append(dict(kind="Profile frozen", session_id=key, **levels))
+                    opening_range = {}
+                    if visual:
+                        opening_range = dict(range_high=max(bar["high"] for bar in session["bars"]),
+                                             range_low=min(bar["low"] for bar in session["bars"]))
+                    events.append(dict(kind="Profile frozen", session_id=key, **levels, **opening_range))
                 if candle.end == window["end"]:
                     references.append(dict(window, levels=levels))
                     del references[:-32]
                     events.append(dict(kind="Session completed", session_id=key, **levels))
             if candle.start >= window["freeze"] and session["levels"] and candle.end < window["end"]:
+                pending = session.get("pending")
                 signal = self.confirm(session, recent, candle, state["ranges"])
+                next_pending = session.get("pending")
+                trace = dict(session_id=key, session_name=window["name"])
+                if visual:
+                    trace.update(levels=session["levels"], context=state.get("gold_context"), signal_interval="15m")
+                    if next_pending and next_pending is not pending:
+                        signal_id = f"{key}:{candle.end}:{next_pending['family']}"
+                        next_pending["signal_id"] = signal_id
+                        events.append(dict(kind="Candidate", **trace, signal_id=signal_id,
+                                           price=candle.close, side=next_pending["side"], family=next_pending["family"]))
+                    if pending and next_pending is not pending and not signal:
+                        events.append(dict(kind="Expired", **trace, signal_id=pending["signal_id"], price=candle.close,
+                                           side=pending["side"], family=pending["family"],
+                                           reason="Five-minute follow-through or valid target missing"))
+                    if signal and pending:
+                        trace["signal_id"] = pending["signal_id"]
                 if signal:
-                    candidates.append(dict(signal, session_id=key, session_name=window["name"]))
+                    candidates.append(dict(signal, **trace))
         hourly = aggregate([Candle(**row) for row in recent], 60 * MINUTE, candle.end)
         if hourly:
             bar = hourly[-1]
@@ -174,11 +206,20 @@ class UnifiedGoldConfig(GoldConfig):
                                          "Bearish" if change < 0 else "Balanced", range=bar.high - bar.low)
         state["levels"] = next((book[key]["levels"] for key in active if book[key]["valid"] and book[key]["levels"]), None)
         if len({candidate["side"] for candidate in candidates}) > 1:
+            if visual:
+                events.extend(dict(kind="Confirmed", price=candle.close, **candidate) for candidate in candidates)
+                return events + [dict(kind="Entry skipped", reason="Opposing session signals",
+                                      price=candle.close, **candidate) for candidate in candidates], None
             return events + [dict(kind="Entry skipped", reason="Opposing session signals")], None
         if not candidates:
             return events, None
         chosen = min(candidates, key=lambda candidate: abs(candle.close - candidate["stop"]) /
                      abs(candidate["target"] - candle.close))
+        if visual:
+            events.extend(dict(kind="Confirmed", price=candle.close, **candidate) for candidate in candidates)
+            events.extend(dict(kind="Entry skipped", reason="Higher reward-to-risk candidate selected",
+                               price=candle.close, **candidate) for candidate in candidates if candidate is not chosen)
+            return events, chosen
         return events + [dict(kind="Confirmed", price=candle.close, **chosen)], chosen
 
     def confirm(self, session, recent, candle, ranges):

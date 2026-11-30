@@ -292,6 +292,10 @@ class GoldRuntime:
             tracked = self.checkpoint.get("gold_sessions", {})
             profiles = self.checkpoint.get("gold_references", [])
             visible = []
+            signals = {}
+            for event in events:
+                if event["kind"] == "Confirmed" and event.get("session_id"):
+                    signals.setdefault(event["session_id"], event)
             for session in config.sessions:
                 occurrences = [w for w in windows if w["name"] == session.name and w["start"] <= now]
                 if not occurrences:
@@ -312,6 +316,7 @@ class GoldRuntime:
                 completed = [ref for ref in profiles if ref["end"] <= window["start"]]
                 same = next((ref for ref in reversed(completed) if ref["name"] == window["name"]), None)
                 visible.append(dict(window, phase=phase, levels=progress.get("levels"), previous_same=same,
+                                    latest_signal=signals.get(window["id"]),
                                     developing=progress.get("developing"), previous_chronological=max(
                                         completed, key=lambda ref: ref["end"], default=None)))
             future = [w for w in windows if w["enabled"] and not w["closed"]]

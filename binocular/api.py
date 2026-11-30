@@ -12,6 +12,7 @@ from math import isfinite
 import ssl
 from uuid import uuid4
 import sqlite3
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -485,6 +486,25 @@ def scanner():
     return app.state.scanner
 
 
+def active_paper_summary(s, scanner_account, gold_account, daily_from):
+    """Each active strategy owns one independent virtual wallet."""
+    scanner_daily = s.paper.realized(since=daily_from)
+    gold_daily = s.database.execute("""SELECT COALESCE(SUM(json_extract(payload,'$.pnl')),0)
+        FROM unified_gold_event WHERE stamp>=?""", (daily_from,)).fetchone()[0]
+    position = gold_account.get("position")
+    totals = {key: scanner_account[key] + gold_account[key]
+              for key in ("balance", "realized", "unrealized")}
+    return dict(**totals, equity=totals["balance"] + totals["unrealized"],
+                daily=scanner_daily + gold_daily, positions=len(scanner_account["positions"]) + bool(position),
+                exposure=scanner_account["exposure"] + (position["quantity"] * position["fill"] if position else 0),
+                wallet_scope="independent_virtual_wallets")
+
+
+def paper_day_start(now):
+    return int(datetime.combine(datetime.fromtimestamp(now / 1000, IST).date(),
+                                clock_time(), IST).timestamp() * 1000)
+
+
 @app.get("/api/state")
 async def state():
     s = scanner()
@@ -504,7 +524,13 @@ async def state():
                          rsi=last["rsi"], adx=last["adx"], status=status, active=active,
                          price=last["close"]))
     marks = {k: v["series"][-1]["close"] for k, v in s.data.items() if v["series"]}
-    return dict(mode=s.mode, account=s.paper.account(marks), risk=asdict(s.paper.risk), status=s.status, emergency_stop=s.stop, rows=rows,
+    account = s.paper.account(marks)
+    gold = app.state.unified
+    now = int(time() * 1000)
+    gold_account = gold.paper.account(gold.checkpoint, gold.effective_config(now))
+    latest = max([gold.checkpoint.get("cursor", 0), *s.watermark.values()])
+    return dict(mode=s.mode, account=account, combined=active_paper_summary(s, account, gold_account, paper_day_start(now)),
+                latest_candle=latest or None, bingx_connected=bool(s.market_socket and s.market_socket.connected), risk=asdict(s.paper.risk), status=s.status, emergency_stop=s.stop, rows=rows,
                 logs=s.logs, watchlist=s.watchlist, strategy=asdict(s.config),
                 intervals=list(INTERVALS), subscriptions=len(s.watchlist.subscriptions()) if s.task and not s.task.done() else 0)
 
@@ -551,26 +577,27 @@ async def portfolios():
     marks = {key: value["series"][-1]["close"] for key, value in s.data.items() if value["series"]}
     accounts = []
     now = int(time() * 1000)
-    india_day = datetime.fromtimestamp(now / 1000, IST).date()
-    daily_from = int(datetime.combine(india_day, clock_time(), IST).timestamp() * 1000)
+    daily_from = paper_day_start(now)
     for identifier, name in ((BINOCULAR, "Binocular"),):
         paper = s.papers[identifier]
-        account = paper.account(marks)
+        account = paper.account(marks, include_orders=False)
         account["daily"] = paper.realized(since=daily_from)
         selected = identifier == s.portfolio_id
         accounts.append(dict(id=identifier, name=name, selected=selected,
                              running=selected and s.mode == "Paper" and s.task is not None and not s.task.done(),
                              strategy_id=identifier, risk=asdict(paper.risk),
                              account=account, metrics=paper.performance()))
-    for gold, name in ((app.state.gold, "Gold Asian Reversal (legacy)"),
-                       (app.state.ny, "Gold New York Breakout (legacy)"), (app.state.unified, "Unified Gold")):
+    for gold, name in ((app.state.unified, "Unified Gold"),):
         config = gold.effective_config(now)
         account = gold.paper.account(gold.checkpoint, config)
+        if account["position"]:
+            account["position"] = dict(account["position"], symbol=config.symbol)
         account["positions"] = [account["position"]] if account["position"] else []
         account["orders"] = gold.paper.events()
         account["daily"] = s.database.execute(f"""SELECT COALESCE(SUM(json_extract(payload,'$.pnl')),0)
             FROM {gold.paper.event_table} WHERE stamp>=?""", (daily_from,)).fetchone()[0]
         calendar, availability = gold.session_status(now, config, account["orders"])
+        account["orders"] = []
         accounts.append(dict(id=gold.portfolio, name=name, strategy_id=gold.portfolio,
                              running=gold.task is not None and not gold.task.done(),
                              selected=not gold.retiring or account["position"] is not None,
@@ -579,6 +606,8 @@ async def portfolios():
     return dict(portfolios=accounts, scanner=s.status, emergency_stop=s.stop,
                 service=os.getenv("BINOCULAR_SERVICE", "manual"),
                 websocket=bool(s.market_socket and s.market_socket.connected),
+                subscriptions=len(s.watchlist.subscriptions()) if s.task and not s.task.done() else 0,
+                strategy_streams=len(s.data),
                 rest_requests=getattr(s.exchange, "requests", 0),
                 rest_cache_hits=getattr(s.exchange, "cache_hits", 0),
                 gold_heartbeat=app.state.gold.heartbeat, ny_heartbeat=app.state.ny.heartbeat,
@@ -588,8 +617,7 @@ async def portfolios():
                 pending_deliveries={table: s.database.execute(
                     f"SELECT COUNT(*) FROM {table} WHERE status='pending'").fetchone()[0]
                     for table in ("notification_outbox", "mac_notification")},
-                combined={key: sum(item["account"][key] for item in accounts)
-                          for key in ("balance", "realized", "unrealized", "daily")})
+                combined=active_paper_summary(s, accounts[0]["account"], accounts[1]["account"], daily_from))
 
 
 @app.post("/api/portfolios/{identifier}/{action}")
@@ -900,8 +928,14 @@ async def unified_gold_settings(settings: UnifiedGoldSettings):
 
 
 @app.get("/api/gold/unified/replay")
-async def unified_gold_replay(start: int, end: int, holdout: bool = False):
-    return await replay_gold_api(app.state.unified, start, end, None, None, holdout)
+async def unified_gold_replay(start: int, end: int, holdout: bool = False,
+                              capital: float | None = Query(None, ge=1, le=1e9),
+                              session: Literal["all", "Sydney", "Tokyo", "London", "New York"] = "all",
+                              family: Literal["both", "breakout", "reversal"] = "both"):
+    updates = dict(session_filter=session, signal_family=family)
+    if capital is not None:
+        updates["starting_balance"] = capital
+    return await replay_gold_api(app.state.unified, start, end, None, None, holdout, updates=updates)
 
 
 async def apply_gold(gold, config, enabled):
@@ -930,6 +964,21 @@ async def archived_scanner():
                     "SELECT payload FROM gg_paper_position UNION ALL SELECT payload FROM archived_scanner_position")])
 
 
+@app.get("/api/portfolios/archive/gold")
+async def archived_gold(offset: int = Query(0, ge=0), limit: int = Query(200, ge=1, le=500)):
+    now = int(time() * 1000)
+    rows = []
+    for worker in (app.state.gold, app.state.ny):
+        config = worker.effective_config(now)
+        account = worker.paper.account(worker.checkpoint, config)
+        rows.append(dict(id=worker.portfolio, name=worker.label, running=bool(worker.task and not worker.task.done()),
+                         account=account, symbol=config.symbol,
+                         orders=[json.loads(row[0]) for row in scanner().database.execute(
+                             f"SELECT payload FROM {worker.paper.event_table} ORDER BY stamp DESC, rowid DESC LIMIT ? OFFSET ?",
+                             (limit, offset))]))
+    return rows
+
+
 @app.get("/api/gold/replay")
 async def gold_replay(start: int, end: int, candidate_profile_start: str | None = None,
                       candidate_profile_end: str | None = None, holdout: bool = False):
@@ -945,7 +994,7 @@ async def new_york_replay(start: int, end: int, candidate_profile_start: str | N
 
 
 async def replay_gold_api(gold, start, end, candidate_profile_start, candidate_profile_end, holdout,
-                          *, compare_variants=False):
+                          *, compare_variants=False, updates=None):
     width = gold.config.candle_interval
     if start < 0 or start % width or end % width or not 0 < end - start <= 7 * DAY:
         raise HTTPException(422, f"Choose UTC {gold.config.native_interval} boundaries within a seven-day range")
@@ -953,7 +1002,7 @@ async def replay_gold_api(gold, start, end, candidate_profile_start, candidate_p
         now = await gold.exchange.time()
         if end > now:
             raise ValueError("Replay end must be in the past")
-        config = gold.config
+        config = gold.config.model_copy(update=updates or {})
         market = await gold_contract(gold.exchange, config.symbol)
         try:
             funding = await gold.exchange.funding(market, start, end - 1)
@@ -974,20 +1023,24 @@ async def replay_gold_api(gold, start, end, candidate_profile_start, candidate_p
         history_start = start
         if any(item.uses_previous_profile for item in configs):
             history_start = max(0, min(start, config.reference_window(config.local(start).date())[0]))
-        if gold.portfolio == GOLD_UNIFIED:
-            candles, _ = await research_history(gold.exchange, gold.scanner.database, market, "1m", history_start, end)
+        visual = gold.portfolio == GOLD_UNIFIED
+        if visual:
+            candles, quality = await research_history(gold.exchange, gold.scanner.database, market, "1m", history_start, end)
             if not candles:
                 raise ValueError("BingX returned no completed Gold candles for the requested range")
         else:
             candles = await minutes(gold.exchange, market, history_start, end, now, width=width, native=config.native_interval)
         runs, folds, cutoff = await asyncio.to_thread(
-            gold_window_trial, candles, configs, funding=funding, start=start, end=end, holdout=holdout, contract=contract)
+            gold_window_trial, candles, configs, funding=funding, start=start, end=end, holdout=holdout, contract=contract, visual=visual)
         app.state.notifier.publish(Notice.BACKTEST, f"PAPER RESEARCH · {gold.label} backtest completed",
                                    f"gold-backtest:{gold.portfolio}:{start}:{end}:{holdout}:{compare_variants}",
                                    scope=gold.portfolio)
         result = dict(baseline=runs[0], market_symbol=market, funding_status=funding_status,
                       windows=[item.model_dump(mode="json") for item in configs],
                       walk_forward=folds, evaluation_start=cutoff, holdout=holdout)
+        if visual:
+            result.update(candles=[asdict(bar) for bar in candles], quality=quality,
+                          execution_interval="1m", start=start, end=end)
         if len(runs) == 2:
             result["candidate"] = runs[1]
         return result

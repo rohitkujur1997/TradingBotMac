@@ -295,7 +295,7 @@ class Paper:
             self.metrics_cache = key, performance((json.loads(row[0]) for row in rows), key[1])
         return self.metrics_cache[1]
 
-    def account(self, marks):
+    def account(self, marks, *, include_orders=True):
         positions = self.positions()
         realized = self.realized()
         unrealized = 0.
@@ -306,7 +306,7 @@ class Paper:
             exit_fill = execution_price(mark, -side, position.get("adverse", .0002))
             unrealized += position["quantity"] * ((exit_fill - entry) * side
                           - position.get("fee_rate", .0005) * (exit_fill + entry))
-        return dict(positions=positions, orders=self.orders(), balance=self.risk.starting_balance + realized,
+        return dict(positions=positions, orders=self.orders() if include_orders else [], balance=self.risk.starting_balance + realized,
                     realized=realized, unrealized=unrealized,
                     exposure=sum(p["quantity"] * p["fill_price"] for p in positions),
                     active_risk=sum(p["active_risk"] for p in positions))
@@ -492,6 +492,8 @@ class GoldPaper:
             for item in signals:
                 record(**item)
             if position:
+                if signal and state.get("visual"):
+                    record("Entry skipped", reason="Position already open", price=candle.close, **signal)
                 return events
         else:
             signal = None
@@ -535,10 +537,12 @@ class GoldPaper:
         fee_rate = config.fee_bps / 10_000
         risk = side * (fill - stop_fill) + fee_rate * (fill + stop_fill)
         reward = side * (target_fill - fill) - fee_rate * (fill + target_fill)
+        signal_link = {key: signal[key] for key in ("session_id", "session_name", "family", "signal_id", "side")
+                       if key in signal} if state.get("visual") else {}
         def skip(reason, detail=None):
             record("Entry skipped", reason=reason, detail=detail, price=candle.close,
                    stop=stop, target=target, net_reward_per_unit=reward,
-                   net_risk_per_unit=risk)
+                   net_risk_per_unit=risk, **signal_link)
 
         if getattr(config, "observation_only", False):
             skip("Observation mode")
@@ -574,7 +578,7 @@ class GoldPaper:
                     return events
             fee = fill * quantity * fee_rate
             record("Entry", fill=fill, price=candle.close, side=side, quantity=quantity,
-                   **{key: signal[key] for key in ("session_id", "session_name", "family") if key in signal},
+                   **{key: signal[key] for key in ("session_id", "session_name", "family", "signal_id") if key in signal},
                    stop=stop, target=target, initial_risk=quantity*risk, fee=fee, pnl=-fee,
                    slippage=quantity * candle.close * config.slippage_bps / 10_000,
                    spread=quantity * candle.close * config.spread_bps / 20_000)

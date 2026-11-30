@@ -2,14 +2,12 @@ import {useEffect, useRef, useState, type ReactNode} from 'react'
 
 export const modules = [
   {name:'Overview', icon:'◈', pages:['Overview']},
-  {name:'Markets and Charts', icon:'▦', pages:['Workspace','Watchlist']},
+  {name:'Markets', icon:'▦', pages:['Workspace','Watchlist','Liquidity map']},
   {name:'Binocular', icon:'⌁', pages:['Strategy']},
-  {name:'Unified Gold', icon:'◈', pages:['Unified Gold']},
-  {name:'Paper Portfolios', icon:'▤', pages:['Portfolio overview','Risk calculator']},
-  {name:'Positions and History', icon:'≡', pages:['Positions','Open orders','Order history','Trade history','Legacy archive']},
+  {name:'Gold Engine', icon:'◈', pages:['Unified Gold']},
+  {name:'Positions & History', icon:'≡', pages:['Positions','Open orders','Order history','Trade history','Legacy archive']},
   {name:'Backtesting', icon:'↗', pages:['Replay']},
-  {name:'Liquidity Map', icon:'≋', pages:['Liquidity map']},
-  {name:'Telegram and Settings', icon:'⚙', pages:['System health','Connection','Execution limits','Preferences','Notifications','Paper reset','System log']},
+  {name:'Settings', icon:'⚙', pages:['System health','Risk calculator','Connection','Execution limits','Preferences','Notifications','Paper reset','System log']},
 ]
 
 const pageTitles: Record<string,string> = { 'Portfolio overview':'Accounts', Strategy:'Configuration',
@@ -30,12 +28,11 @@ export function Tabs({items,selected,onChange,label}:{items:string[];selected:st
   </div>
 }
 
-export function Shell({page,goldWorkspace,navigate,status,children}:{page:string;goldWorkspace:boolean;navigate:(page:string)=>void;status:ReactNode;children:ReactNode}) {
+export function Shell({page,navigate,status,children}:{page:string;navigate:(page:string)=>void;status:ReactNode;children:ReactNode}) {
   const [collapsed,setCollapsed] = usePreference('binocular.sidebar',false)
   const palette=useRef<HTMLDialogElement>(null)
   const [query,setQuery]=useState('')
-  const inGold=goldWorkspace
-  const available=modules.filter(item=>!inGold||item.name!=='Liquidity Map')
+  const available=modules
   const pages=available.flatMap(item=>item.pages.map(page=>({page,label:pageTitles[page]??page})))
     .filter(item=>item.label.toLowerCase().includes(query.toLowerCase()))
   function openPalette(){
@@ -54,11 +51,11 @@ export function Shell({page,goldWorkspace,navigate,status,children}:{page:string
       if (!event.altKey || event.metaKey || event.ctrlKey || (event.target instanceof HTMLElement &&
         (['INPUT','SELECT','TEXTAREA'].includes(event.target.tagName) || event.target.isContentEditable))) return
       const item = modules[Number(event.code.replace('Digit',''))-1]
-      if (item && (!inGold||item.name!=='Liquidity Map')) {event.preventDefault();navigate(item.pages[0])}
+      if (item) {event.preventDefault();navigate(item.pages[0])}
     }
     window.addEventListener('keydown',shortcut)
     return ()=>window.removeEventListener('keydown',shortcut)
-  },[navigate,inGold])
+  },[navigate])
   return <main className={collapsed?'terminal-shell collapsed':'terminal-shell'}>
     <aside className="terminal-sidebar">
       <button className="brand terminal-brand" onClick={()=>setCollapsed(!collapsed)} aria-label={collapsed?'Expand sidebar':'Collapse sidebar'} title={collapsed?'Expand sidebar':'Collapse sidebar'}><span>◈</span>{!collapsed && ' BINOCULAR'}</button>

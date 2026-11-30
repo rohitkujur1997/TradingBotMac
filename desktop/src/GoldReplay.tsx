@@ -1,0 +1,389 @@
+import {useEffect,useMemo,useRef,useState} from 'react'
+import {CandlestickSeries,HistogramSeries,LineSeries,LineStyle,TickMarkType,createChart,createSeriesMarkers,type Time,type UTCTimestamp,type ISeriesApi} from 'lightweight-charts'
+import {exportCsv} from './exportCsv'
+import {istStamp} from './backtestTime'
+
+type Levels = {val:number;vah:number;poc:number}
+export type HistoricalEvent = {id:string;time:number;kind:string;session_id?:string;session_name?:string;signal_id?:string;entry_id?:string;
+  family?:string;side?:number;reason?:string;price?:number;fill?:number;quantity?:number;stop?:number;target?:number;
+  pnl?:number;trade_pnl?:number;fee?:number;initial_risk?:number;range_high?:number;range_low?:number;
+  vah?:number;val?:number;poc?:number;levels?:Levels;context?:{direction:string};signal_interval?:string}
+export type HistoricalCandle = {start:number;interval:number;open:number;high:number;low:number;close:number;volume:number}
+type Window = {id:string;name:string;start:number;freeze:number;end:number;closed:boolean;enabled:boolean;local_date:string}
+type Breakdown = {session:string;family:string;candidates:number;confirmed:number;rejected:number;entries:number;wins:number;losses:number;
+  gross:number;net:number;fees:number;profit_factor:number|null;expectancy:number|null;win_rate:number|null;realized_r:number|null;max_drawdown:number|null}
+export type VisualRun = {events:HistoricalEvent[];session_instances:Window[];equity_points:{time:number;equity:number;realized:number}[];
+  configuration_id:string;breakdown:Breakdown[]}
+const minute=60_000
+const color:Record<string,string>={Sydney:'#53cabb',Tokyo:'#8a9df5',London:'#eab66d','New York':'#ef8fab'}
+const date=new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',dateStyle:'short',timeStyle:'short'})
+const tickDay=new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',month:'short',day:'numeric'})
+const tickHour=new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',hourCycle:'h23'})
+const price=(value?:number|null)=>value==null?'—':value.toFixed(2)
+const pnlText=(value:number)=>`${value>0?'+':''}${value.toFixed(2)} USDT`
+const pnlClass=(value:number)=>value>0?'green':value<0?'red':undefined
+const profileColor={vah:'#69b8ff',poc:'#ffcb72',val:'#54dfad',range_high:'#8295b4',range_low:'#8295b4'}
+const utc=(value:number)=>(value/1000) as UTCTimestamp
+const side=(value?:number)=>value===1?'Long':value===-1?'Short':'—'
+const signalKinds=new Set(['Candidate','Confirmed','Expired','Entry skipped'])
+const executionKinds=new Set(['Entry','Partial','Stop','Target','Early exit'])
+const finalKinds=new Set(['Stop','Target','Early exit'])
+const profileKinds=['Profile frozen','Previous profile','Developing profile']
+type OverlayKey = 'opening'|'previous'|'developing'|'execution'
+
+export function displayBuckets(rows:HistoricalCandle[],width:number) {
+  const buckets:HistoricalCandle[]=[]
+  let group:HistoricalCandle[]=[]
+  for(const row of rows){
+    if(row.start%width===0)group=[]
+    if(row.start%width===group.length*row.interval)group.push(row)
+    if(group.length*row.interval!==width)continue
+    buckets.push({...group[0],interval:width,close:row.close,high:Math.max(...group.map(bar=>bar.high)),
+      low:Math.min(...group.map(bar=>bar.low)),volume:group.reduce((total,bar)=>total+bar.volume,0)})
+    group=[]
+  }
+  return buckets
+}
+
+export function GoldReplay({rows,run,market,cutoff,summary,initialEquity}:{rows:HistoricalCandle[];run:VisualRun;market:string;cutoff:number;summary:Record<string,string>;initialEquity:number}) {
+  const host=useRef<HTMLDivElement>(null)
+  const shades=useRef<HTMLDivElement>(null)
+  const equityHost=useRef<HTMLDivElement>(null)
+  const chart=useRef<ReturnType<typeof createChart>|null>(null)
+  const series=useRef<{render:(bars:HistoricalCandle[],events:HistoricalEvent[])=>void}|null>(null)
+  const [width,setWidth]=useState(rows.length>2000?15*minute:minute)
+  const [cursor,setCursor]=useState(rows.length)
+  const [playing,setPlaying]=useState(false)
+  const [speed,setSpeed]=useState(8)
+  const [selected,setSelected]=useState<string>()
+  const [hoveredTime,setHoveredTime]=useState<number>()
+  const [jump,setJump]=useState('')
+  const [only,setOnly]=useState('all')
+  const [view,setView]=useState<'signals'|'trades'>('signals')
+  const [newest,setNewest]=useState(true)
+  const [page,setPage]=useState(0)
+  const [overlay,setOverlay]=useState<Record<OverlayKey,boolean>>({opening:true,previous:false,developing:false,execution:true})
+  const [sessions,setSessions]=useState(Object.keys(color))
+  const [showSignals,setShowSignals]=useState(true)
+  const [focus,setFocus]=useState<number>()
+  const limit=rows[cursor-1] ? rows[cursor-1].start+rows[cursor-1].interval : -Infinity
+  const complete=cursor===rows.length
+  const allBars=useMemo(()=>displayBuckets(rows,width),[rows,width])
+  const bars=useMemo(()=>allBars.filter(bar=>bar.start+width<=limit),[allBars,width,limit])
+  const hover=bars.find(bar=>bar.start===hoveredTime)
+  const visible=useMemo(()=>run.events.filter(event=>event.time<=limit),[run,limit])
+  const windows=useMemo(()=>new Map(run.session_instances.map(window=>[window.id,window])),[run])
+  const sessionDate=(id?:string)=>id?windows.get(id)?.local_date??'—':'—'
+  const markTime=hover ? hover.start+hover.interval : limit
+  let lower=0,upper=run.equity_points.length
+  while(lower<upper){
+    const middle=Math.floor((lower+upper)/2)
+    if(run.equity_points[middle].time<=markTime)lower=middle+1
+    else upper=middle
+  }
+  const balance=run.equity_points[lower-1]
+  const realized=(balance?.realized??initialEquity)-initialEquity
+  const net=(balance?.equity??initialEquity)-initialEquity
+  const highlightedProfiles=new Map<string,HistoricalEvent>()
+  for(const event of visible){
+    if(event.time>markTime||!event.session_id)continue
+    const window=windows.get(event.session_id)
+    if(!window||!sessions.includes(window.name))continue
+    if(event.kind==='Profile frozen'&&(!hover||markTime<=window.end))highlightedProfiles.set(window.name,event)
+    if(event.kind==='Profile invalidated'&&highlightedProfiles.get(window.name)?.session_id===window.id)
+      highlightedProfiles.delete(window.name)
+  }
+  const selectedEvent=visible.find(event=>event.id===selected)
+  const history=useMemo(()=>{
+    const items=visible.filter(event=>(view==='signals'?signalKinds.has(event.kind):event.kind==='Entry') &&
+      (only==='all'||event.session_name===only))
+    return newest?[...items].reverse():items
+  },[visible,view,only,newest])
+  const lifecycles=useMemo(()=>{
+    const result=new Map<string,HistoricalEvent[]>()
+    for(const event of visible){
+      if(!event.entry_id)continue
+      const lifecycle=result.get(event.entry_id)??[]
+      lifecycle.push(event);result.set(event.entry_id,lifecycle)
+    }
+    return result
+  },[visible])
+  const eventsBySession=useMemo(()=>{
+    const result=new Map<string,HistoricalEvent[]>()
+    for(const event of visible){
+      if(!event.session_id)continue
+      const items=result.get(event.session_id)??[]
+      items.push(event);result.set(event.session_id,items)
+    }
+    return result
+  },[visible])
+  const exits=useMemo(()=>new Map(visible.filter(event=>event.entry_id&&finalKinds.has(event.kind)).map(event=>[event.entry_id!,event])),[visible])
+  const [mode,setMode]=useState<'completed'|'chronological'>('completed')
+  const selectedEntry=selectedEvent?.kind==='Entry'?selectedEvent:visible.find(event=>event.id===selectedEvent?.entry_id)
+  const selectedExit=selectedEntry?exits.get(selectedEntry.id):undefined
+  const lifecycle=selectedEntry?lifecycles.get(selectedEntry.id)??[]:[]
+  const finalStop=[...lifecycle].reverse().find(event=>event.kind==='Trail')?.stop??selectedEntry?.stop
+  const selectedFees=(selectedEntry?.fee??0)+lifecycle.reduce((total,event)=>total+(event.fee??0),0)
+  const selectedFunding=lifecycle.filter(event=>event.kind==='Funding').reduce((total,event)=>total+(event.pnl??0),0)
+  const detail=selectedEvent?.signal_id?visible.filter(event=>event.signal_id===selectedEvent.signal_id):[]
+  function seek(time:number) {
+    const index=rows.findIndex(bar=>bar.start+bar.interval>=time)
+    const next=index<0?rows.length:index+1
+    setCursor(next)
+  }
+  function pick(event:HistoricalEvent) {setSelected(event.id);setFocus(event.time)}
+  function replay() {setWidth(minute);setMode('chronological');setPlaying(false);setCursor(1);setPage(0);setSelected(undefined);setFocus(undefined)}
+  useEffect(()=>{
+    if(!playing||complete)return
+    const timer=window.setTimeout(()=>setCursor(current=>Math.min(rows.length,current+1)),1000/speed)
+    return ()=>window.clearTimeout(timer)
+  },[playing,cursor,complete,rows.length,speed])
+  useEffect(()=>{
+    if(!host.current)return
+    const instance=createChart(host.current,{autoSize:true,layout:{background:{color:'#111722'},textColor:'#cbd5e1'},
+      grid:{vertLines:{color:'#202a39'},horzLines:{color:'#202a39'}},
+      localization:{timeFormatter:(time:Time)=>date.format(Number(time)*1000)},
+      timeScale:{timeVisible:true,minBarSpacing:.05,tickMarkFormatter:(time:Time,kind:TickMarkType)=>(kind===TickMarkType.Time?tickHour:tickDay).format(Number(time)*1000)}})
+    chart.current=instance
+    const candleSeries=instance.addSeries(CandlestickSeries,{priceFormat:{type:'price',precision:2,minMove:.01}})
+    const volume=instance.addSeries(HistogramSeries,{priceScaleId:'',priceFormat:{type:'volume'}})
+    volume.priceScale().applyOptions({scaleMargins:{top:.8,bottom:0}})
+    const markers=createSeriesMarkers(candleSeries,[])
+    let current:HistoricalEvent[]=[]
+    instance.subscribeCrosshairMove(event=>setHoveredTime(event.time?Number(event.time)*1000:undefined))
+    instance.subscribeClick(event=>{
+      const id=event.hoveredObjectId
+      if(typeof id==='string') {
+        const found=current.find(item=>item.id===id)
+        if(found)setSelected(found.id)
+      }
+    })
+    series.current={render:(data,events)=>{
+      current=events
+      candleSeries.setData(data.map(bar=>({...bar,time:utc(bar.start)})))
+      volume.setData(data.map(bar=>({time:utc(bar.start),value:bar.volume,color:bar.close>=bar.open?'#318c7a':'#a74e65'})))
+      const starts=new Set(data.map(bar=>bar.start))
+      const interval=data[0]?.interval??minute
+      markers.setMarkers(events.filter(event=>starts.has(Math.floor((event.time-1)/interval)*interval)).map(event=>({
+        id:event.id,time:utc(Math.floor((event.time-1)/interval)*interval),
+        position:event.side===1?'belowBar':'aboveBar',shape:event.kind==='Entry'?(event.side===1?'arrowUp':'arrowDown'):
+          finalKinds.has(event.kind)?'square':'circle',
+        color:event.kind==='Entry'?'#50d9ba':finalKinds.has(event.kind)?(event.trade_pnl??0)>0?'#50d9ba':'#ed7090':event.kind==='Entry skipped'?'#edb466':
+          event.family==='reversal'?'#bca1eb':'#88a8ff',
+        size:executionKinds.has(event.kind)?1:.55,
+        text:finalKinds.has(event.kind)&&event.trade_pnl!=null?pnlText(event.trade_pnl):
+          executionKinds.has(event.kind)?event.kind:data.length<=100?
+          event.kind==='Candidate'?`${event.family} ${side(event.side)}`:event.kind:undefined,
+      })))
+    }}
+    return ()=>{series.current=null;chart.current=null;instance.remove()}
+  },[])
+  useEffect(()=>{
+    series.current?.render(bars,visible.filter(event=>(showSignals&&signalKinds.has(event.kind))||executionKinds.has(event.kind)))
+  },[bars,visible,showSignals])
+  useEffect(()=>{chart.current?.timeScale().fitContent()},[width,mode])
+  useEffect(()=>{
+    if(focus==null||!bars.length)return
+    const index=bars.findIndex(bar=>bar.start+width>=focus)
+    if(index>=0)chart.current?.timeScale().setVisibleLogicalRange({from:index-22,to:index+22})
+  },[focus,bars,width])
+  useEffect(()=>{
+    const instance=chart.current
+    const layer=shades.current
+    if(!instance||!layer||!bars.length)return
+    const scale=instance.timeScale()
+    const first=bars[0].start,last=bars[bars.length-1].start
+    const scaleTime=(stamp:number)=>scale.timeToCoordinate(utc(Math.floor(Math.max(first,Math.min(last,stamp))/width)*width))
+    const draw=()=>{
+      layer.replaceChildren()
+      for(const window of windows.values()){
+        if(!sessions.includes(window.name)||window.closed||!window.enabled||window.end<=first||window.start>last)continue
+        for(const [from,to,opacity] of [[window.start,window.freeze,.22],[window.freeze,window.end,.09]]){
+          if(to<=first||from>last)continue
+          const left=scaleTime(from),right=scaleTime(to)
+          if(left==null||right==null)continue
+          const band=document.createElement('div')
+          Object.assign(band.style,{position:'absolute',left:`${left}px`,width:`${Math.max(1,right-left)}px`,
+            top:'0',bottom:'26px',background:color[window.name],opacity:String(opacity)})
+          layer.append(band)
+        }
+      }
+    }
+    draw()
+    scale.subscribeVisibleLogicalRangeChange(draw)
+    return ()=>{scale.unsubscribeVisibleLogicalRangeChange(draw);layer.replaceChildren()}
+  },[bars,sessions,windows,width])
+  useEffect(()=>{
+    const instance=chart.current
+    if(!instance||!bars.length)return
+    const existing=new Set(bars.map(bar=>bar.start))
+    const lines:ISeriesApi<'Line'>[]=[]
+    const line=(points:{time:UTCTimestamp;value:number}[],tone:string,style:LineStyle)=>{
+      if(!points.length)return
+      const item=instance.addSeries(LineSeries,{color:tone,lineStyle:style,lineWidth:2,pointMarkersVisible:points.length===1,priceLineVisible:false,lastValueVisible:false})
+      item.setData(points);lines.push(item)
+    }
+    const fromTime=(stamp:number)=>Math.ceil(stamp/width)*width
+    const through=bars[bars.length-1].start
+    for(const window of windows.values()){
+      if(!sessions.includes(window.name))continue
+      const records=eventsBySession.get(window.id)??[]
+      const invalid=records.find(event=>event.kind==='Profile invalidated')
+      const close=Math.min(window.end,invalid?.time??window.end)
+      for(const [index,kind] of profileKinds.entries()){
+        if(!overlay[(['opening','previous','developing'] as const)[index]])continue
+        const profiles=records.filter(event=>event.kind===kind)
+        for(const key of ['vah','val','poc','range_high','range_low'] as const){
+          const points:{time:UTCTimestamp;value:number}[]=[]
+          for(const [i,event] of profiles.entries()){
+            const value=event[key]
+            if(value==null)continue
+            const start=fromTime(event.time)
+            const stop=Math.min(through,fromTime(profiles[i+1]?.time??close)-width)
+            for(let time=start;time<=stop;time+=width)if(existing.has(time))points.push({time:utc(time),value})
+          }
+          line(points,profileColor[key],index===0?(key.startsWith('range')?LineStyle.Dotted:LineStyle.Solid):index===1?LineStyle.Dashed:LineStyle.Dotted)
+        }
+      }
+    }
+    if(overlay.execution){
+      for(const entry of visible.filter(event=>event.kind==='Entry')){
+        const exit=exits.get(entry.id)
+        const changes=lifecycles.get(entry.id)?.filter(event=>event.kind==='Trail')??[]
+        const stopTime=Math.min(through,Math.floor(((exit?.time??limit)-1)/width)*width)
+        for(const key of ['fill','stop','target'] as const){
+          const points:{time:UTCTimestamp;value:number}[]=[]
+          for(let time=fromTime(entry.time),index=0,value=entry[key];time<=stopTime;time+=width){
+            while(key==='stop'&&index<changes.length&&changes[index].time<=time)value=changes[index++].stop
+            if(value!=null&&existing.has(time))points.push({time:utc(time),value})
+          }
+          line(points,key==='stop'?'#f37991':key==='target'?'#5cddad':'#a2b4d2',LineStyle.Dashed)
+        }
+      }
+    }
+    return ()=>{for(const item of lines)if(chart.current===instance)instance.removeSeries(item)}
+  },[bars,visible,width,windows,overlay,sessions,exits,limit,lifecycles,eventsBySession])
+  useEffect(()=>{
+    if(!equityHost.current)return
+    const points=run.equity_points.filter(point=>point.time<=limit)
+    const instance=createChart(equityHost.current,{autoSize:true,layout:{background:{color:'#111722'},textColor:'#cbd5e1'},
+      localization:{timeFormatter:(time:Time)=>date.format(Number(time)*1000)},timeScale:{timeVisible:true}})
+    for(const [key,tone] of [['equity','#61d5bc'],['realized','#8fa7ef']] as const){
+      const line=instance.addSeries(LineSeries,{color:tone,lineWidth:2})
+      line.setData(points.map(point=>({time:utc(point.time),value:point[key]})))
+    }
+    instance.timeScale().fitContent()
+    return ()=>instance.remove()
+  },[run,limit])
+  const pageRows=history.slice(page*25,(page+1)*25)
+  return <section className="gold-replay">
+    <h3>{market} historical chart</h3>
+    <dl className="levels replay-pnl">
+      <div><dt>Net P&L (mark-to-market)</dt><dd className={pnlClass(net)}>{pnlText(net)}</dd></div>
+      <div><dt>Realized P&L</dt><dd className={pnlClass(realized)}>{pnlText(realized)}</dd></div>
+      <div><dt>Unrealized P&L</dt><dd className={pnlClass(net-realized)}>{pnlText(net-realized)}</dd></div>
+      <div><dt>As of (IST)</dt><dd>{balance?date.format(balance.time):'Before evaluation'}</dd></div>
+    </dl>
+    <div className="actions replay-toolbar">
+      <button onClick={()=>{setPlaying(false);setCursor(rows.length);setMode('completed')}}>Completed results</button>
+      <button onClick={replay}>Reset chronological replay</button>
+      <button disabled={mode==='completed'||complete} onClick={()=>setPlaying(!playing)}>{playing?'Pause':'Play'}</button>
+      <button disabled={mode==='completed'||cursor<=1} onClick={()=>{setPlaying(false);setCursor(cursor-1)}}>Previous candle</button>
+      <button disabled={mode==='completed'||complete} onClick={()=>setCursor(cursor+1)}>Next candle</button>
+      <label>Speed <select value={speed} onChange={event=>setSpeed(+event.target.value)}>{[1,4,8,24,60].map(value=><option key={value}>{value}</option>)}</select></label>
+      <label>Chart candles <select value={width} onChange={event=>setWidth(+event.target.value)}>
+        {[1,5,15,60].map(value=><option key={value} value={value*minute}>{value===60?'1 hour':value+' min'}</option>)}</select></label>
+      <button onClick={()=>chart.current?.timeScale().fitContent()}>Fit data</button>
+    </div>
+    <div className="actions replay-toolbar">
+      {['Candidate','Entry'].map(kind=><button key={kind} disabled={mode==='completed'} onClick={()=>{
+        const event=run.events.find(item=>item.kind===kind&&item.time>limit)
+        if(event){setPlaying(false);seek(event.time);pick(event)}
+      }}>Next {kind==='Entry'?'trade':'signal'}</button>)}
+      <input aria-label="Jump to IST date and time" type="datetime-local" value={jump} onChange={event=>setJump(event.target.value)}/>
+      <button disabled={!jump} onClick={()=>{const time=istStamp(jump);setPlaying(false);if(mode==='chronological')seek(time);setFocus(time)}}>Jump (IST)</button>
+      <span>{mode==='completed'?'Completed results':`Chronological replay · ${cursor} / ${rows.length} candles`} · Execution 1m</span>
+    </div>
+    <div className="actions replay-toolbar">
+      {Object.keys(color).map(name=><label key={name}><input type="checkbox" checked={sessions.includes(name)}
+        onChange={()=>setSessions(current=>current.includes(name)?current.filter(value=>value!==name):[...current,name])}/><span style={{color:color[name]}}>{name}</span></label>)}
+      <label><input type="checkbox" checked={showSignals} onChange={event=>setShowSignals(event.target.checked)}/>Signal markers</label>
+      {(Object.keys(overlay) as OverlayKey[]).map(key=><label key={key}><input type="checkbox" checked={overlay[key]}
+        onChange={()=>setOverlay({...overlay,[key]:!overlay[key]})}/>{key}</label>)}
+    </div>
+    <small>{hover?`${date.format(hover.start)} IST · O ${price(hover.open)} · H ${price(hover.high)} · L ${price(hover.low)} · C ${price(hover.close)} · Vol ${price(hover.volume)}`:
+      'Hover for OHLC and volume. Darker session bands indicate the profile-building period.'}</small>
+    {overlay.opening&&<div className="replay-profile-readout">
+      <strong>{hover?'Frozen opening profiles at crosshair':'Latest frozen opening profile per session'}</strong>
+      {highlightedProfiles.size?<div className="table-wrap"><table><thead><tr><th>Session</th><th>Frozen (IST)</th>
+        <th style={{color:profileColor.vah}}>VAH</th><th style={{color:profileColor.poc}}>POC</th><th style={{color:profileColor.val}}>VAL</th>
+      </tr></thead><tbody>{[...highlightedProfiles].map(([name,event])=><tr key={event.id}>
+        <td>{name}</td><td><button onClick={()=>{setFocus(event.time);setHoveredTime(undefined)}}>{date.format(event.time)}</button></td>
+        <td style={{color:profileColor.vah}}>{price(event.vah)}</td><td style={{color:profileColor.poc}}>{price(event.poc)}</td>
+        <td style={{color:profileColor.val}}>{price(event.val)}</td>
+      </tr>)}</tbody></table></div>:<p>No valid frozen opening profile at this point in the replay.</p>}
+    </div>}
+    <div className="historical-chart"><div className="historical-chart-host" ref={host}/><div className="session-shading" ref={shades}/></div>
+    {mode==='chronological'&&Number.isFinite(limit)&&<small>Revealed through {date.format(limit)} IST</small>}
+    {!bars.length&&<p>No complete candle at this display timeframe yet.</p>}
+    {selectedEvent&&<div className="replay-inspection"><strong>{selectedEvent.kind} · {market} · {selectedEvent.session_name??'—'} · {selectedEvent.family??'—'} · {side(selectedEvent.side)}</strong>
+      <p>{date.format(selectedEvent.time)} IST · Configuration {run.configuration_id} · {selectedEvent.reason??'Recorded by the strategy'}</p>
+      <p>{detail.map(item=>`${item.kind} ${date.format(item.time)}`).join(' · ')}</p>
+      {selectedEntry&&<><p>Entry {price(selectedEntry.fill)} · Quantity {selectedEntry.quantity?.toFixed(4)} · Initial stop {price(selectedEntry.stop)}
+        {' · '}Latest stop {price(finalStop)} · Target {price(selectedEntry.target)}
+        {selectedExit&&` · Exit ${price(selectedExit.fill)} · ${selectedExit.kind} · ${(selectedExit.time-selectedEntry.time)/minute} min`}</p>
+        <p>Fees {price(selectedFees)} USDT · Funding {price(selectedFunding)} USDT
+          {selectedExit?.trade_pnl!=null&&` · Net ${price(selectedExit.trade_pnl)} USDT · Net R ${price(selectedEntry.initial_risk?selectedExit.trade_pnl/selectedEntry.initial_risk:null)}`}</p>
+        {lifecycle.filter(event=>event.kind==='Trail').map(event=><p key={event.id}>
+          {date.format(event.time)} IST · Stop adjusted to {price(event.stop)} {event.reason}</p>)}
+      </>}
+      {selectedEvent.levels&&<p>VAH {price(selectedEvent.levels.vah)} · VAL {price(selectedEvent.levels.val)} · POC {price(selectedEvent.levels.poc)} · {selectedEvent.context?.direction??'Context unavailable'} · {selectedEvent.signal_interval}</p>}
+    </div>}
+    <div className="actions replay-toolbar">
+      <button aria-pressed={view==='signals'} onClick={()=>{setView('signals');setPage(0)}}>Signals</button>
+      <button aria-pressed={view==='trades'} onClick={()=>{setView('trades');setPage(0)}}>Executed trades</button>
+      <select aria-label="Filter by session" value={only} onChange={event=>{setOnly(event.target.value);setPage(0)}}>
+        {['all',...Object.keys(color)].map(name=><option key={name}>{name}</option>)}</select>
+      <button onClick={()=>{setNewest(!newest);setPage(0)}}>{newest?'Newest first':'Oldest first'}</button>
+      <button disabled={!history.length} onClick={()=>exportCsv(`gold-${view}.csv`,history.map(event=>({
+        id:event.id,signal_id:event.signal_id,session:event.session_name,session_date:sessionDate(event.session_id),
+        family:event.family,direction:side(event.side),time_utc:new Date(event.time).toISOString(),
+        event:event.kind,reason:event.reason,price:event.fill??event.price,quantity:event.quantity,
+        stop:event.stop,target:event.target,exit_utc:exits.get(event.id)?.time,
+        exit_price:exits.get(event.id)?.fill,net_pnl:exits.get(event.id)?.trade_pnl,
+      })))}>Export CSV</button>
+    </div>
+    <div className="table-wrap"><table><thead><tr>{['Time (IST)','Session / local date','Setup','Event','Price','Stop','Target','Exit','Net P&L','Reason'].map(name=><th key={name}>{name}</th>)}</tr></thead>
+      <tbody>{pageRows.map(event=>{
+        const exit=exits.get(event.id)
+        return <tr key={event.id}><td><button onClick={()=>pick(event)}>{date.format(event.time)}</button></td>
+          <td>{event.session_name} {sessionDate(event.session_id)}</td><td>{event.family} {side(event.side)}</td><td>{event.kind}</td>
+          <td>{price(event.fill??event.price)}</td><td>{price(event.stop)}</td><td>{price(event.target)}</td>
+          <td>{exit?`${exit.kind} · ${price(exit.fill)}`:'—'}</td><td className={exit?.trade_pnl==null?undefined:pnlClass(exit.trade_pnl)}>{exit?.trade_pnl==null?'—':pnlText(exit.trade_pnl)}</td><td>{event.reason??'—'}</td></tr>
+      })}</tbody></table></div>
+    {!history.length&&<p>No matching events in the displayed period.</p>}
+    {history.length>25&&<div className="actions"><button disabled={page===0} onClick={()=>setPage(page-1)}>Previous page</button>
+      <button disabled={(page+1)*25>=history.length} onClick={()=>setPage(page+1)}>Next page</button></div>}
+    {mode==='completed'&&<details><summary>Session dates and coverage</summary><div className="table-wrap"><table>
+      <thead><tr>{['Session','Local date','Open (IST)','Freeze (IST)','Close (IST)','Outcome'].map(label=><th key={label}>{label}</th>)}</tr></thead>
+      <tbody>{run.session_instances.map(item=>{
+        const events=eventsBySession.get(item.id)??[]
+        const entries=events.filter(event=>event.kind==='Entry').length
+        const unavailable=events.find(event=>event.kind==='Profile unavailable'||event.kind==='Profile invalidated')
+        const rejected=events.find(event=>event.kind==='Entry skipped'||event.kind==='Expired')
+        const status=entries?`${entries} simulated entries`:item.closed?'Closed in strategy calendar':!item.enabled?'Disabled':
+          unavailable?.reason??rejected?.reason??(events.some(event=>event.kind==='Profile frozen')?'No valid setup':'Opening profile unavailable in range')
+        return <tr key={item.id}><td>{item.name}</td><td>{item.local_date}</td><td>{date.format(item.start)}</td>
+          <td>{date.format(item.freeze)}</td><td>{date.format(item.end)}</td><td>{status}</td></tr>
+      })}</tbody></table></div></details>}
+    {mode==='completed'&&<dl className="levels">{Object.entries(summary).map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>}
+    <details open={mode==='completed'}><summary>Equity and session performance</summary>
+      <p>Mark-to-market equity (green) and realized wallet balance (blue) in USDT. Evaluation begins {date.format(cutoff)} IST.</p>
+      <div className="replay-equity" ref={equityHost}/>
+      {mode==='completed'&&<div className="table-wrap"><table><thead><tr>{['Session','Family','Candidates','Confirmed','Rejected','Entries','Wins','Losses','Win rate','Gross','Net','Fees','Profit factor','Expectancy','Realized drawdown','Avg net R'].map(item=><th key={item}>{item}</th>)}</tr></thead>
+        <tbody>{run.breakdown.map(item=><tr key={item.session+item.family}><td>{item.session}</td><td>{item.family}</td><td>{item.candidates}</td>
+          <td>{item.confirmed}</td><td>{item.rejected}</td><td>{item.entries}</td><td>{item.wins}</td><td>{item.losses}</td><td>{item.win_rate==null?'—':price(item.win_rate*100)+'%'}</td><td>{price(item.gross)}</td>
+          <td>{price(item.net)}</td><td>{price(item.fees)}</td><td>{price(item.profit_factor)}</td><td>{price(item.expectancy)}</td><td>{price(item.max_drawdown)}</td><td>{price(item.realized_r)}</td></tr>)}</tbody></table></div>}
+    </details>
+  </section>
+}
