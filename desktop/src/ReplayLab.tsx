@@ -333,7 +333,7 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
     </div>
     <p>{mode==='strategy'?'Choose a market and date range to see the strategy’s simulated results. Play the chart to inspect how trades unfolded.':
       'Place your own simulated orders and step through historical candles. The practice balance and trades are separate from the strategy results.'}</p>
-    <div className="fields">
+    <div className="fields backtest-fields">
       {choice==='binocular'?<label>BingX contract<input list="backtest-contracts" value={market}
         onChange={e=>setMarket(e.target.value.toUpperCase())} placeholder="Type a symbol, e.g. BTC-USDT"/>
         <datalist id="backtest-contracts">{[...new Set([...watchlist,...contracts])].map(value=><option key={value} value={value}/>)}</datalist>
@@ -345,10 +345,10 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
       <IstDateTime label="End" value={end} onChange={value=>setEnd(value)}/>
       {mode==='strategy' && <>
         {choice==='binocular' && <label>Execution model<select value={paperRules?'paper':'historical'} onChange={e=>{cancelLoad();setTape(null);setResults(null);setPaperRules(e.target.value==='paper')}}>
-          <option value="paper">Binocular paper limits</option><option value="historical">Historical equity sizing</option>
+          <option value="paper">Paper limits</option><option value="historical">Equity sizing</option>
         </select></label>}
         {choice==='binocular'&&paperRules&&<label>Entry policy<select value={entryPolicy} onChange={event=>setEntryPolicy(event.target.value)}>
-          <option value="">Saved paper policy</option>{['LEGACY','LIMIT','MARKET','SMART_HYBRID'].map(policy=><option key={policy}>{policy}</option>)}
+          <option value="">Saved policy</option>{['LEGACY','LIMIT','MARKET','SMART_HYBRID'].map(policy=><option key={policy}>{policy}</option>)}
         </select></label>}
         <label>Starting capital (USDT)<input type="number" min="1" value={capital} onChange={e=>setCapital(+e.target.value)}/></label>
         <label>{choice==='binocular'?'Position leverage':'Leverage cap'}<input type="number" min="1" max="20" step="0.1"

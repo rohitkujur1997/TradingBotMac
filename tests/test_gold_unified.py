@@ -190,6 +190,11 @@ def test_active_wallet_totals_exclude_archived_cash_and_keep_history(monkeypatch
         assert state["combined"] == dashboard["combined"]
         assert dashboard["combined"]["equity"] == 2000
         assert dashboard["combined"]["realized"] == 0
+        assert dashboard["combined"]["available_balance"] == 2000
+        assert dashboard["combined"]["margin_used"] == 0
+        activity = client.get("/api/portfolios?include_activity=true&include_ledger=true").json()
+        assert activity["equity_history"] == [2000]
+        assert activity["recent_events"] == activity["ledger"] == []
         assert {item["id"] for item in dashboard["portfolios"]} == {"binocular", "gold_unified"}
         archive = client.get("/api/portfolios/archive/gold").json()
         assert all(item["account"]["balance"] == 4960 for item in archive)

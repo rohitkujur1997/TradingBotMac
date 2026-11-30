@@ -183,7 +183,7 @@ class Paper:
                                signal_time=signal["time"], time=stamp, side=direction,
                                signal_price=signal["price"], fill_price=fill, stop=signal["stop"],
                                targets=signal["targets"], quantity=quantity,
-                               portfolio_id=self.portfolio, entry_id=identifier,
+                               portfolio_id=self.portfolio, entry_id=identifier, leverage=rules.leverage,
                                exit_target=config.exit_target if config else 2,
                                follow_through=config.follow_through if config else True,
                                adverse=slippage, fee_rate=fee, partial_fraction=rules.partial_fraction,

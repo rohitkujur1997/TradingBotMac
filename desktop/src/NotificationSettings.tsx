@@ -76,7 +76,7 @@ export function NotificationSettings({request,tab,onTab}:{request:Request;tab:Ch
           {events.map(([key,label])=><label key={key}><input type="checkbox" checked={prefs.events[key]??(key!=='signal_candidate'&&key!=='entry_rejected')}
             onChange={e=>setDraft({...prefs,events:{...prefs.events,[key]:e.target.checked}})}/>{label}</label>)}
         </div></details>
-        {Object.entries(scopes).map(([name,scope])=><details key={scope}><summary>{name} alerts</summary>
+        {Object.entries(scopes).filter(([,scope])=>!["gold_asian_reversal","gold_ny_breakout"].includes(scope)).map(([name,scope])=><details key={scope}><summary>{name} alerts</summary>
           <div className="checks">{events.map(([key,label])=><label key={key}><input type="checkbox"
             disabled={prefs.events[key]===false} checked={prefs.scoped_events[scope]?.[key]??true}
             onChange={e=>setDraft({...prefs,scoped_events:{...prefs.scoped_events,[scope]:{
@@ -84,7 +84,7 @@ export function NotificationSettings({request,tab,onTab}:{request:Request;tab:Ch
         </details>)}
         <div className="actions"><button className="primary" disabled={busy||!draft} onClick={()=>void act(
           'notifications/mac','PUT',prefs,'Mac settings saved.')}>Save Mac settings</button></div>
-        <h3>Mac delivery history</h3>
+        <details><summary>Delivery diagnostics</summary>
         <p>Accepted means macOS accepted the request. Your alert style and Focus settings control presentation.</p>
         {data.error && <p role="alert">{data.error}</p>}
         {data.history.length?<div className="table-wrap"><table><thead><tr>
@@ -93,6 +93,7 @@ export function NotificationSettings({request,tab,onTab}:{request:Request;tab:Ch
           <td>{eventLabels[item.kind]??item.kind}</td><td>{Object.keys(scopes).find(name=>scopes[name]===item.scope)??item.scope}</td>
           <td>{date.format(item.updated*1000)}</td><td>{item.status.replaceAll('_',' ')}</td><td>{item.attempts}</td><td>{item.error??'—'}</td>
         </tr>)}</tbody></table></div>:<p>No Mac deliveries yet.</p>}
+        </details>
       </>:!loadError && <p>Loading Mac notification settings…</p>}
       {loadError && <p role="alert">{loadError}</p>}
       {message && <p role="status">{message}</p>}

@@ -5,13 +5,14 @@ export const modules = [
   {name:'Markets', icon:'▦', pages:['Workspace','Watchlist','Liquidity map']},
   {name:'Binocular', icon:'⌁', pages:['Strategy']},
   {name:'Gold Engine', icon:'◈', pages:['Unified Gold']},
-  {name:'Positions & History', icon:'≡', pages:['Positions','Open orders','Order history','Trade history','Legacy archive']},
+  {name:'Positions & History', icon:'≡', pages:['Positions','Pending orders','Trade history','Signals','Rejected signals','Order history']},
   {name:'Backtesting', icon:'↗', pages:['Replay']},
-  {name:'Settings', icon:'⚙', pages:['System health','Risk calculator','Connection','Execution limits','Preferences','Notifications','Paper reset','System log']},
+  {name:'Settings', icon:'⚙', pages:['Preferences','Connection','Execution limits','Notifications','Paper reset','System health','Risk calculator','System log']},
 ]
 
-const pageTitles: Record<string,string> = { 'Portfolio overview':'Accounts', Strategy:'Configuration',
-  Connection:'Exchange connection', Workspace:'Trading Desk', Replay:'Replay' }
+const pageTitles: Record<string,string> = { 'Portfolio overview':'Accounts', Strategy:'Configuration', Positions:'Open positions', 'Trade history':'Closed trades',
+  Preferences:'General', Connection:'Exchange', 'Execution limits':'Trading and risk',
+  'Paper reset':'Data and storage','System health':'Diagnostics', Workspace:'Trading Desk', Replay:'Replay' }
 
 export function usePreference<T,>(key:string, fallback:T) {
   const [value,setValue] = useState<T>(()=>{
@@ -64,7 +65,7 @@ export function Shell({page,navigate,status,children}:{page:string;navigate:(pag
         onClick={()=>navigate(item.pages[0])}><span className="nav-icon" aria-hidden>{item.icon}</span>{!collapsed && item.name}</button>)}</nav>
     </aside>
     <section className="terminal-body">
-      <div className="terminal-status">{status}<button onClick={openPalette}>Find page <kbd>⌘ K</kbd></button></div>
+      <div className="terminal-status">{status}</div>
       <dialog ref={palette} className="page-palette" aria-labelledby="page-palette-title">
         <h2 id="page-palette-title">Find a page</h2>
         <label>Search pages <input autoFocus value={query} onChange={e=>setQuery(e.target.value)}

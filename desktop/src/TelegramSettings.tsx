@@ -24,10 +24,8 @@ export const eventLabels:Record<string,string> = {
 }
 const groups:Record<string,string[]> = {
   Binocular:['signal','opened','closed','stop_loss','take_profit','partial','trailing','daily_summary','risk'],
-  'Gold Asian Session':['gold_started','gold_profile','gold_sweep','signal','opened','closed','stop_loss','take_profit','partial','trailing','gold_completed','missing_data','daily_summary','risk'],
   System:['startup','connection_lost','connection_restored','scanner','connection','missing_data','service_failure','risk'],
   'Unified Gold':['startup','connection_lost','connection_restored','gold_started','signal_candidate','signal_confirmed','entry_rejected','entry_pending','entry_expired','long_opened','short_opened','early_exit','breakeven','trailing_exit','closed','stop_loss','take_profit','partial','trailing','gold_profile','gold_completed','missing_data','daily_summary','risk'],
-  'Gold New York':['signal','opened','closed','stop_loss','take_profit','partial','trailing','gold_started','gold_profile','gold_completed','missing_data','daily_summary','risk'],
 }
 export const scopes:Record<string,string>={Binocular:'binocular','Gold Asian Session':'gold_asian_reversal','Gold New York':'gold_ny_breakout','Unified Gold':'gold_unified',System:'system'}
 const researchEvents=new Set(['replay_completed','backtest_completed','walk_forward_completed','optimization_failed'])
@@ -124,7 +122,7 @@ export function TelegramSettings({request}:{request:Request}) {
     </form>
     {status && <p role="status">{status}</p>}
     {error && <p role="alert">{error}</p>}
-    <h3>Delivery history</h3>
+    <details><summary>Delivery diagnostics</summary>
     <p>{data.pending} pending{data.error ? ' · '+data.error : ''}</p>
     {data.command_error && <p role="status">Read-only commands · {data.command_error}</p>}
     {data.history.length>0?<div className="table-wrap"><table><thead><tr>
@@ -133,5 +131,6 @@ export function TelegramSettings({request}:{request:Request}) {
       <td>{eventLabels[item.kind] ?? item.kind}</td><td>{Object.keys(scopes).find(name=>scopes[name]===item.scope) ?? 'System'}</td><td>{dateFormat.format(item.updated*1000)}</td>
       <td>{item.status.replaceAll('_',' ')}</td><td>{item.attempts}</td><td>{item.error ?? '—'}</td>
     </tr>)}</tbody></table></div>:<p>No delivery history yet.</p>}
+    </details>
   </section>
 }

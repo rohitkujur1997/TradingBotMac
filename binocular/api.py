@@ -542,7 +542,14 @@ def active_paper_summary(s, scanner_account, gold_account, daily_from):
     position = gold_account.get("position")
     totals = {key: scanner_account[key] + gold_account[key]
               for key in ("balance", "realized", "unrealized")}
+    scanner_margin = sum(
+        order["quantity"] * order["fill_price"] / (order.get("leverage") or s.paper.risk.leverage)
+        for order in scanner_account["positions"]
+    )
+    gold_margin = position["quantity"] * position["fill"] / position["costs"]["leverage"] if position else 0.
+    available = max(0., scanner_account["balance"] - scanner_margin) + max(0., gold_account["balance"] - gold_margin)
     return dict(**totals, equity=totals["balance"] + totals["unrealized"],
+                margin_used=scanner_margin + gold_margin, available_balance=available,
                 daily=scanner_daily + gold_daily, positions=len(scanner_account["positions"]) + bool(position),
                 exposure=scanner_account["exposure"] + (position["quantity"] * position["fill"] if position else 0),
                 wallet_scope="independent_virtual_wallets")
@@ -620,7 +627,7 @@ async def cancel_paper_reset():
 
 
 @app.get("/api/portfolios")
-async def portfolios():
+async def portfolios(include_activity: bool = False, include_ledger: bool = False):
     s = scanner()
     marks = {key: value["series"][-1]["close"] for key, value in s.data.items() if value["series"]}
     accounts = []
@@ -651,7 +658,52 @@ async def portfolios():
                              selected=not gold.retiring or account["position"] is not None,
                              risk=config, account=account, calendar=calendar, availability=availability,
                              metrics=gold.paper.performance(gold.checkpoint.get("start_balance", config.starting_balance))))
-    return dict(portfolios=accounts, scanner=s.status, emergency_stop=s.stop,
+    combined = active_paper_summary(s, accounts[0]["account"], accounts[1]["account"], daily_from)
+    activity = {}
+    if include_activity:
+        scanner_orders = s.paper.orders()
+        gold_orders = app.state.unified.paper.events(limit=250)
+        events = sorted(scanner_orders + gold_orders, key=lambda event: event["time"])
+        # Align the visible window to the shortest available ledger when a batch is truncated.
+        cutoff = max((rows[-1]["time"] for rows in (scanner_orders, gold_orders) if len(rows) == 250), default=0)
+        changes = [event["pnl"] for event in events if event["time"] > cutoff and event.get("pnl")]
+        equity = combined["balance"] - sum(changes)
+        curve = [equity]
+        for change in changes:
+            equity += change
+            curve.append(equity)
+        important = [event for event in reversed(events) if event.get("kind") in
+                     ("Entry", "Stop", "Target", "Early exit", "Manual close", "Entry skipped")
+                     or event.get("state") in ("LONG", "SHORT", "STOP LOSS", "TARGET HIT", "EARLY EXIT", "MANUAL CLOSE")]
+        activity = dict(equity_history=curve, recent_events=important[:5])
+    if include_ledger:
+        gold = app.state.unified
+        scanner_orders = s.paper.orders()
+        gold_orders = gold.paper.events(limit=250)
+        ledger = [dict(order, engine=BINOCULAR) for order in scanner_orders
+                  if order.get("exit_fill") is not None and order.get("state") != "PARTIAL EXIT"]
+        ledger.extend(dict(order, engine=GOLD_UNIFIED) for order in gold_orders if order["kind"] in
+                      ("Target", "Stop", "Early exit", "Manual close", "Candidate", "Confirmed",
+                       "Expired", "Entry skipped", "Entry expired"))
+        for symbol, interval, raw in s.database.execute("SELECT symbol,interval,payload FROM paper_entry_pending"):
+            stored = json.loads(raw)
+            if (stored.get("generation") == s.paper.generation and stored.get("policy") == s.paper.risk.entry_policy
+                    and 0 <= now - stored["confirmed"] <= s.paper.risk.max_delay_ms):
+                event = stored["event"]
+                ledger.append(dict(id=f"pending:{symbol}:{interval}", symbol=symbol, time=stored["confirmed"],
+                                   side=event["signal"]["side"], price=event["price"], kind="Entry pending", engine=BINOCULAR))
+        intent = gold.checkpoint.get("pending_entry")
+        if intent and 0 <= now - intent["confirmed"] <= gold.effective_config(now).max_entry_age_ms:
+            ledger.append(dict(id="gold-pending", symbol=gold.config.symbol, time=intent["confirmed"],
+                               side=intent["signal"]["side"], price=intent.get("limit_price") or intent["intended"],
+                               kind="Entry pending", engine=GOLD_UNIFIED))
+        for (symbol, interval), evaluated in s.data.items():
+            signal = evaluated.get("active")
+            if signal:
+                ledger.append(dict(id=f"active:{symbol}:{interval}", symbol=symbol, time=signal["time"],
+                                   side=signal["side"], price=signal["price"], kind="Active call", engine=BINOCULAR))
+        activity["ledger"] = sorted(ledger, key=lambda event: event["time"], reverse=True)
+    return dict(**activity, portfolios=accounts, scanner=s.status, emergency_stop=s.stop,
                 service=os.getenv("BINOCULAR_SERVICE", "manual"),
                 websocket=bool(s.market_socket and s.market_socket.connected),
                 subscriptions=len(s.watchlist.subscriptions()) if s.task and not s.task.done() else 0,
@@ -665,7 +717,7 @@ async def portfolios():
                 pending_deliveries={table: s.database.execute(
                     f"SELECT COUNT(*) FROM {table} WHERE status='pending'").fetchone()[0]
                     for table in ("notification_outbox", "mac_notification")},
-                combined=active_paper_summary(s, accounts[0]["account"], accounts[1]["account"], daily_from))
+                combined=combined)
 
 
 @app.post("/api/portfolios/{identifier}/{action}")

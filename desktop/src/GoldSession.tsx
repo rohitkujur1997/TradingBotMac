@@ -1,6 +1,6 @@
 import {IstDateTime} from './IstDateTime'
 import {istInput,istStamp} from './backtestTime'
-import {SessionMonitor,type Session} from './Portfolios'
+import {type Session} from './Portfolios'
 import {GoldReplay,displayBuckets,color as sessionColors,type HistoricalCandle,type VisualRun} from './GoldReplay'
 import {EntryDiagnostics,type EntryAudit} from './EntryDiagnostics'
 import {exportCsv} from './exportCsv'
@@ -14,12 +14,12 @@ type Candle = HistoricalCandle
 type Audit = EntryAudit & {id:string; session_id?:string; levels?:Profile; profile_available_at?:number;
   execution_policy?:string; entry_id?:string; trade_execution_cost?:number; vah?:number; val?:number; poc?:number; window?:{end:number}; signal_id?:string; time:number; kind:string; side?:number; pnl?:number; price?:number; fill?:number; fee?:number; slippage?:number; spread?:number; reason?:string; stop?:number; target?:number; quantity?:number; trade_pnl?:number}
 type Profile = {val:number;vah:number;poc:number}
-type SessionWindow = Session & {developing?:Profile; developing_at?:number; active?:boolean;previous_same?:{start:number;levels:Profile};
+type SessionWindow = Session & {closed?:boolean;developing?:Profile; developing_at?:number; active?:boolean;previous_same?:{start:number;levels:Profile};
   previous_chronological?:{name:string;start:number;levels:Profile}}
 type GoldState = {execution_mode:string; calendar:{sessions?:SessionWindow[];next_observation:number|null;next_profile:number|null;next_signal:number|null;next_close?:number|null;next_evaluation?:number|null;current_session:string;skipped:string|null;reference_markets?:{name:string;regular_hours:string;regular_window:boolean}[]}; market_availability:{status:string;reason:string};timeframe:string;interpretation:string;
   enabled:boolean; market_symbol:string|null; morning_side:number|null; config:Settings; effective_config:Settings; phase:string; local_time:string;
   levels:{side:number; val:number; vah:number; poc:number}|null; confirmation:string|null;
-  account:{balance:number; position:{side:number; fill:number; quantity:number; stop:number; target:number; partial:boolean;session_id?:string}|null;
+  account:{balance:number; position:{side:number; fill:number; quantity:number; stop:number; target:number; partial:boolean;session_id?:string;family?:string;costs?:{leverage?:number}}|null;
     estimated_margin?:number; entry_notional?:number; return_on_margin?:number; remaining_loss_at_stop?:number; unallocated_wallet_balance?:number; daily_locked?:boolean; daily:number; realized:number; unrealized:number; fees:number; spread:number; slippage:number; funding_pnl:number};
   pending_order?:{signal:{session_name:string;family:string;side:number};intended:number}|null;
   session_activity?:{session:string;family:string;candidates:number;confirmations:number;rejections:number;entries:number;
@@ -44,12 +44,34 @@ const timestamp = (value:number|null, zone:string) => value == null ? '—' : ne
   undefined,{dateStyle:'short',timeStyle:'medium',timeZone:zone}).format(value)
 const utc = (ms:number) => (ms/1000) as UTCTimestamp
 
-function GoldChart({data,zone,request,unified}:{data:GoldState;zone:string;request:Request;unified:boolean}) {
+function GoldSessionStrip({sessions}:{sessions:SessionWindow[]}) {
+  const [now,setNow]=useState(Date.now)
+  useEffect(()=>{const timer=window.setInterval(()=>setNow(Date.now()),1000);return ()=>window.clearInterval(timer)},[])
+  const time=new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',hour12:false})
+  return <div className="gold-session-strip" aria-label="Gold sessions">{sessions.map(session=>{
+    const minutes=Math.max(0,Math.ceil(((session.active?session.end:session.start)-now)/60000))
+    const levels=session.levels??session.developing
+    return <section key={session.id} className={session.active?'session-active':undefined} style={{borderTopColor:sessionColors[session.name]}}>
+      <div className="gold-session-heading"><strong>{session.name}</strong><span>{session.closed?'Market closed':session.active?'Active':session.start>now?'Upcoming':'Completed'}</span></div>
+      <div>{time.format(session.start)}–{time.format(session.end)} IST{minutes>0?' · '+Math.floor(minutes/60)+'h '+minutes%60+'m':''}</div>
+      <div className="gold-profile-readout">
+        <span>VAH {levels?levels.vah.toFixed(2):'—'}</span><span>POC {levels?levels.poc.toFixed(2):'—'}</span><span>VAL {levels?levels.val.toFixed(2):'—'}</span>
+      </div>
+      <div>{session.levels?'Finalized':session.developing?'Developing':'Profile unavailable'}
+        {session.latest_signal&&' · '+session.latest_signal.family+' '+(session.latest_signal.side===1?'long':'short')}</div>
+    </section>
+  })}</div>
+}
+
+function GoldChart({data,zone,request,unified,highlighted}:{data:GoldState;zone:string;request:Request;unified:boolean;highlighted?:string}) {
   const host=useRef<HTMLDivElement>(null)
   const chartRef=useRef<IChartApi|null>(null)
   const series=useRef<ISeriesApi<'Candlestick'>|null>(null)
   const markers=useRef<ISeriesMarkersPluginApi<Time>|null>(null)
   const fitted=useRef(false)
+  const [markerFilter,setMarkerFilter]=useState('Executed trades')
+  const [familyFilter,setFamilyFilter]=useState('')
+  const [activity,setActivity]=useState('Signals')
   const [profileMode,setProfileMode]=useState('active')
   const [visible,setVisible]=useState(Object.keys(sessionColors))
   const [width,setWidth]=useState(60000)
@@ -133,17 +155,19 @@ function GoldChart({data,zone,request,unified}:{data:GoldState;zone:string;reque
     candles.setData(tape.map(bar=>({...bar,time:utc(bar.start)})))
     const interval=unified?width:data.timeframe==='15m'?900_000:60_000
     const starts=new Set(tape.map(bar=>bar.start))
-    const markerKinds=['Sweep','Candidate','Confirmed','Entry skipped','Entry pending','Entry','Stop','Target','Early exit','Manual close','Partial']
+    const fills=['Entry','Stop','Target','Early exit','Manual close','Partial']
+    const markerKinds=markerFilter==='Executed trades'?fills:markerFilter==='Rejected'?['Entry skipped','Expired','Entry expired']:
+      [...fills,'Sweep','Candidate','Confirmed','Entry skipped','Entry pending','Expired','Entry expired']
     const plotted=events.flatMap(event=>{
       const start=event.kind==='Entry'&&event.time%interval!==0
         ?Math.floor(event.time/interval)*interval:Math.floor((event.time-1)/interval)*interval
-      if(!starts.has(start)||!markerKinds.includes(event.kind))return []
+      if(!starts.has(start)||!markerKinds.includes(event.kind)||(familyFilter && event.family!==familyFilter))return []
       const entry=event.kind==='Entry'
       const setup=event.family ? event.family+' '+(event.side===1?'long':'short') : ''
       const text=event.kind==='Confirmed'?setup+' confirmed':event.kind
       return [{id:event.id,time:utc(start),position:event.side===1?'belowBar' as const:'aboveBar' as const,
         shape:entry?(event.side===1?'arrowUp' as const:'arrowDown' as const):'circle' as const,
-        color:entry?'#56d6bb':event.kind==='Entry skipped'||event.kind==='Stop'?'#e56d81':'#eeb36b',text:entry||event.kind==='Stop'||event.kind==='Target'?text:undefined}]
+        color:entry?(event.side===1?'#56d6bb':'#e56d81'):event.kind==='Entry skipped'||event.kind==='Stop'?'#e56d81':'#eeb36b',text:entry||event.kind==='Stop'||event.kind==='Target'?text:undefined}]
     })
     markers.current.setMarkers(plotted.sort((a,b)=>a.time-b.time))
     const levels:[string,number|undefined,string][]=[
@@ -157,7 +181,7 @@ function GoldChart({data,zone,request,unified}:{data:GoldState;zone:string;reque
       const bars=tape.filter(bar=>bar.start>=available&&bar.start<end)
       if(!chart||!visible.includes(name)||!bars.length)return
       for(const level of ['vah','poc','val'] as const){
-        const line=chart.addSeries(LineSeries,{title:name.toUpperCase()+' '+level.toUpperCase()+suffix,
+        const line=chart.addSeries(LineSeries,{title:name+' '+level.toUpperCase()+' · '+new Intl.DateTimeFormat('en-IN',{timeZone:zone,day:'numeric',month:'short'}).format(available)+suffix,
           color:sessionColors[name]??'#9ba9c1',lineStyle:level==='poc'||suffix?LineStyle.Dashed:LineStyle.Solid,
           lineWidth:suffix===' (SIGNAL)'?3:1,pointMarkersVisible:bars.length===1,priceLineVisible:false})
         line.setData(bars.map(bar=>({time:utc(bar.start),value:profile[level]})))
@@ -193,21 +217,30 @@ function GoldChart({data,zone,request,unified}:{data:GoldState;zone:string;reque
       lines.forEach(line=>candles.removePriceLine(line))
       profileLines.forEach(line=>chart?.removeSeries(line))
     }}
-  },[chartRevision,zone,width,profilesRevision,visible,previous,past,developing,historical,selected,profileMode])
+  },[chartRevision,zone,width,profilesRevision,visible,previous,past,developing,historical,selected,profileMode,markerFilter,familyFilter])
   return <>
-    {unified&&<div className="actions">
-      <label>Chart profiles <select value={profileMode} onChange={e=>setProfileMode(e.target.value)}>
-        <option value="active">All active sessions</option><option value="auto">Auto</option>
-        {Object.keys(sessionColors).map(name=><option key={name}>{name}</option>)}</select></label>
-      {!historical&&<span>{current.map(session=>session.name).join(', ')||'No active profile'}</span>}
-      {Object.entries(sessionColors).map(([name,color])=><label key={name} style={{color}}>
-        <input type="checkbox" checked={visible.includes(name)} onChange={()=>setVisible(old=>old.includes(name)?old.filter(value=>value!==name):[...old,name])}/>{name}</label>)}
-      <label><input type="checkbox" checked={previous} onChange={e=>setPrevious(e.target.checked)}/>Previous completed sessions</label>
-      <label><input type="checkbox" checked={past} onChange={e=>setPast(e.target.checked)}/>Historical profiles</label>
-      <label><input type="checkbox" checked={developing} onChange={e=>setDeveloping(e.target.checked)}/>Developing profiles</label>
-      <label>Chart candles <select value={width} onChange={e=>{setWidth(+e.target.value);fitted.current=false}}>
-        {[1,5,15,30,60].map(value=><option key={value} value={value*60000}>{value}m</option>)}</select></label>
-      <button disabled={loading||!source.length} onClick={()=>void loadChart(source[0].start,true)}>Load older candles</button>
+    {unified&&<div className="gold-chart-toolbar">
+      <strong>{data.market_symbol??String(data.effective_config.symbol)}</strong>
+      <span className="gold-last-price">{number(tape.at(-1)?.close)}</span>
+      <div className="gold-timeframes" role="group" aria-label="Chart timeframe">
+        {[1,5,15,60].map(value=><button key={value} aria-pressed={width===value*60000}
+          onClick={()=>{setWidth(value*60000);fitted.current=false}}>{value===60?'1h':value+'m'}</button>)}
+      </div>
+      <details className="gold-overlay-menu"><summary>Overlays</summary><div className="actions">
+        <label>Profiles <select value={profileMode} onChange={e=>setProfileMode(e.target.value)}>
+          <option value="active">All active sessions</option><option value="auto">Auto</option>
+          {Object.keys(sessionColors).map(name=><option key={name}>{name}</option>)}</select></label>
+        {Object.entries(sessionColors).map(([name,color])=><label key={name} style={{color}}>
+          <input type="checkbox" checked={visible.includes(name)} onChange={()=>setVisible(old=>old.includes(name)?old.filter(value=>value!==name):[...old,name])}/>{name}</label>)}
+        <label><input type="checkbox" checked={previous} onChange={e=>setPrevious(e.target.checked)}/>Previous sessions</label>
+        <label><input type="checkbox" checked={past} onChange={e=>setPast(e.target.checked)}/>Historical profiles</label>
+        <label><input type="checkbox" checked={developing} onChange={e=>setDeveloping(e.target.checked)}/>Developing profiles</label>
+        <label>Markers <select value={markerFilter} onChange={e=>setMarkerFilter(e.target.value)}>
+          {['Executed trades','All events','Rejected'].map(item=><option key={item}>{item}</option>)}</select></label>
+        <label>Setup <select value={familyFilter} onChange={e=>setFamilyFilter(e.target.value)}>
+          <option value="">All setups</option><option value="breakout">Breakout</option><option value="reversal">Reversal</option></select></label>
+        <button disabled={loading||!source.length} onClick={()=>void loadChart(source[0].start,true)}>Load older candles</button>
+      </div></details>
       {historical&&<button onClick={()=>{setHistorical(null);setSelected(undefined);fitted.current=false}}>Return to live</button>}
     </div>}
     {chartError&&<p role="alert">{chartError}</p>}
@@ -220,12 +253,22 @@ function GoldChart({data,zone,request,unified}:{data:GoldState;zone:string;reque
         {row.fill!=null&&' · Fill '+number(row.fill)}{row.trade_pnl!=null&&' · Net P&L '+number(row.trade_pnl)+' USDT'}
         {row.trade_execution_cost!=null&&' · Simulated execution costs '+number(row.trade_execution_cost)+' USDT'}
         {row.reason&&' · '+row.reason}</li>)}</ul>}</>}
-    {unified&&<GoldHistory request={request} zone={zone} inspect={inspect}/>}
+    {unified&&<div className="gold-activity">
+      <div className="terminal-tabs" role="group" aria-label="Gold activity">
+        {['Signals','Executions','Rejected','Saved history'].map(item=><button key={item} aria-pressed={item===activity}
+          onClick={()=>setActivity(item)}>{item}</button>)}
+      </div>
+      {activity==='Saved history'?<GoldHistory request={request} zone={zone} inspect={inspect} open/>:
+        <AuditTable zone={zone} highlighted={highlighted} inspect={inspect} events={data.events.filter(event=>activity==='Signals'
+          ? ['Candidate','Confirmed','Entry pending','Expired'].includes(event.kind)
+          :activity==='Rejected'?['Entry skipped','Entry expired','Expired'].includes(event.kind)
+          :['Entry','Stop','Target','Early exit','Manual close','Partial'].includes(event.kind))}/>}
+    </div>}
   </>
 
 }
 
-function GoldHistory({request,zone,inspect}:{request:Request;zone:string;inspect:(event:Audit)=>void}) {
+function GoldHistory({request,zone,inspect,open}:{request:Request;zone:string;inspect:(event:Audit)=>void;open?:boolean}) {
   const [range,setRange]=useState('today')
   const [dates,setDates]=useState({start:'',end:''})
   const [filters,setFilters]=useState({session:'',family:'',side:'',kind:'',policy:''})
@@ -260,7 +303,7 @@ function GoldHistory({request,zone,inspect}:{request:Request;zone:string;inspect
     }catch(e){setStatus(String(e))}
     finally{setBusy(false)}
   }
-  return <details><summary>Saved Gold paper history</summary>
+  return <details open={open}><summary>Saved Gold paper history</summary>
     <div className="actions">
       <label>Date range <select value={range} onChange={e=>setRange(e.target.value)}>
         {Object.entries({today:'Today',yesterday:'Yesterday',7:'Last 7 days',30:'Last 30 days',all:'All available history',custom:'Custom range'}).map(([key,label])=>
@@ -286,22 +329,21 @@ function GoldHistory({request,zone,inspect}:{request:Request;zone:string;inspect
   </details>
 }
 
-function AuditTable({events,zone,highlighted}:{events:Audit[];zone:string;highlighted?:string}) {
-  const [selected,setSelected]=useState<string>()
-  const inspected=events.find(event=>event.id===(selected??highlighted))
-  const decision=inspected?.kind==='Confirmed'&&inspected.signal_id
-    ?events.find(event=>event.signal_id===inspected.signal_id&&['Entry','Entry skipped','Entry pending','Entry expired'].includes(event.kind))
-    :undefined
-  return <>{inspected&&<EntryDiagnostics event={decision??inspected}/>}<div className="table-wrap"><table><thead><tr>
-    {['Time','Event','Side','Quantity','Price','Fill','Stop','Target','P&L','Trade P&L','Fee','Slippage','Spread','Reason'].map(label=><th key={label}>{label}</th>)}
-  </tr></thead><tbody>{events.map(event=><tr key={event.id} className={event.id===highlighted?'notification-highlight':undefined}
-    ref={event.id===highlighted?node=>{if(node)node.scrollIntoView({block:'nearest'})}:undefined}>
-    <td>{timestamp(event.time,zone)}</td><td>{(event.diagnostics||event.net_risk_per_unit!=null||event.reason_code)?
-      <button aria-pressed={inspected?.id===event.id} onClick={()=>setSelected(event.id)}>{event.kind}</button>:event.kind}</td><td>{event.side===1?'Long':event.side===-1?'Short':'—'}</td>
-    <td>{number(event.quantity)}</td><td>{number(event.price)}</td><td>{number(event.fill)}</td>
-    <td>{number(event.stop)}</td><td>{number(event.target)}</td><td>{number(event.pnl)}</td>
-    <td>{number(event.trade_pnl)}</td><td>{number(event.fee)}</td>
-    <td>{number(event.slippage)}</td><td>{number(event.spread)}</td><td>{event.reason ?? '—'}</td>
+function AuditTable({events,zone,highlighted,inspect}:{events:Audit[];zone:string;highlighted?:string;inspect?:(event:Audit)=>void}) {
+  const [selected,setSelected]=useState<Audit>()
+  const [descending,setDescending]=useState(true)
+  if(!events.length)return <p className="gold-empty">No events in this view.</p>
+  return <>{selected&&<EntryDiagnostics event={selected}/>}<div className="table-wrap gold-tape"><table><thead><tr>
+    {['Time (IST)','Session','Setup / side','Status','Proposed','Fill','SL','TP','Gross R','Net R','Net P&L','Reason'].map(label=><th key={label}>{label==='Time (IST)'?<button
+      onClick={()=>setDescending(!descending)}>{label} {descending?'↓':'↑'}</button>:label}</th>)}
+  </tr></thead><tbody>{[...events].sort((a,b)=>descending?b.time-a.time:a.time-b.time).map(event=><tr key={event.id} className={highlighted===event.id?'notification-highlight':undefined}>
+    <td><button onClick={()=>inspect?inspect(event):setSelected(event)}>{timestamp(event.time,zone)}</button></td>
+    <td>{event.session_name??event.session_id?.split(':')[0]??'—'}</td>
+    <td>{event.family} <span className={event.side===1?'green':event.side===-1?'red':undefined}>{event.side===1?'Long':event.side===-1?'Short':''}</span></td>
+    <td>{event.kind}</td><td>{number(event.diagnostics?.intended_entry??event.price)}</td><td>{number(event.fill)}</td>
+    <td>{number(event.stop??event.diagnostics?.stop)}</td><td>{number(event.target??event.diagnostics?.target)}</td>
+    <td>{number(event.diagnostics?.gross_rr)}</td><td>{number(event.diagnostics?.net_rr)}</td>
+    <td>{number(event.trade_pnl)}</td><td>{event.reason??'—'}</td>
   </tr>)}</tbody></table></div></>
 }
 
@@ -337,6 +379,17 @@ const labels:Record<string,string> = {
   trailing_atr:'Trailing stop distance (ATR, 0 disables)', signal_end:'Last eligible minute boundary',
 }
 
+const goldSettingSections:Record<string,string[]> = {
+  'Trading account':['starting_balance','leverage'],
+  'Position sizing':['margin_fraction','max_margin_usdt','risk_fraction'],
+  'Execution':['breakout_execution','reversal_execution','fee_bps','spread_bps','slippage_bps',
+    'max_entry_deviation_bps','max_entry_atr','max_entry_spread_bps','max_entry_slippage_bps','max_entry_age_ms','quote_age_ms'],
+  'Risk management':['min_reward_risk','daily_loss_fraction','max_drawdown','max_trades','loss_streak_limit','loss_cooldown_minutes','break_even_r'],
+  'Strategy confirmation':['confirmation_minutes','signal_family','session_filter','target_r','atr_period','atr_buffer'],
+  'Volume profile':['profile_mode','value_area','profile_variant','tick'],
+  'Position management':['partial_fraction','trailing_atr'],
+}
+
 export function GoldSession({request,view,variant,advanced,highlightedEvent}:{request:Request;view:'Workspace'|'Strategy'|'Replay';variant:'asian'|'ny'|'unified';advanced:boolean;highlightedEvent?:string}) {
   const isNY=variant==='ny'
   const unified=variant==='unified'
@@ -348,6 +401,7 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
   const [pollError,setPollError]=useState('')
   const [busy,setBusy]=useState(false)
   const [workspaceSettings,setWorkspaceSettings]=useState(false)
+  const [settingsSection,setSettingsSection]=useState("Trading account")
   const currentMinute=Math.floor(Date.now()/60_000)*60_000
   const [capital,setCapital]=useState(1000)
   const [session,setSession]=useState('all')
@@ -398,84 +452,63 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
   const zone=unified?'Asia/Kolkata':String(data.effective_config.timezone)
   const position=data.account.position
   const canStart=!data.enabled || data.status==='Worker stopped'
-  const metrics={
-    'Local session time':data.local_time,'Session timezone':zone,'Morning direction':data.morning_side==null?'—':data.morning_side===1?'Bullish':data.morning_side===-1?'Bearish':'Neutral',
-
-    'Confirmation':data.confirmation ?? '—','Balance':number(data.account.balance),
-    'Daily realized P&L':number(data.account.daily),'Cumulative realized P&L':number(data.account.realized),
-    'Unrealized P&L':number(data.account.unrealized),'Cumulative fees':number(data.account.fees),
-    'Cumulative slippage':number(data.account.slippage),'Cumulative spread cost':number(data.account.spread),
-    'Funding P&L':number(data.account.funding_pnl),'Virtual position':position?(position.side===1?'Long':'Short')+' · '+number(position.quantity):'—',
-    ...(unified?{'Unallocated wallet balance':number(data.account.unallocated_wallet_balance),
-      'Entry notional':number(data.account.entry_notional),
-      'Estimated remaining loss at stop':number(data.account.remaining_loss_at_stop),
-      'Unrealized return on margin':data.account.return_on_margin==null?'—':number(data.account.return_on_margin*100)+'%'}:{}),
-    'Estimated margin':number(data.account.estimated_margin),'Entry fill':number(position?.fill),'Stop-loss':number(position?.stop),'Take-profit':position?.partial?'Partial filled':number(position?.target),
-    'Last market-data update':timestamp(data.last_market_update,zone),'Worker heartbeat':timestamp(data.heartbeat,zone),
-    'BingX contract':data.market_symbol ?? '—','Background service':data.service==='launchd'?'LaunchAgent':'Manual backend','Funding':data.funding_status,'Unverified funding minutes':data.funding_unverified_minutes,
-  }
-  return <section className="panel settings gold-wide">
-    <h2>{view==='Replay'?title+' backtest':title}</h2>
-    {view!=='Replay'&&<p>{data.interpretation} · {data.execution_mode}</p>}
+  return <section className={view==='Workspace'?'gold-desk':'panel settings gold-wide'}>
+    {view!=='Workspace'&&<h2>{view==='Replay'?title+' backtest':title}</h2>}
     {error && <p role="alert">{error}</p>}
     {pollError && <p role="status">{pollError}</p>}
     {view==='Workspace' && <>
-      <div className="actions"><strong>{String(data.effective_config.symbol)} · {data.timeframe} · Paper</strong>
-        <button hidden={!unified} className="primary" disabled={busy || data.status==='Emergency stop'} onClick={()=>void save(data.config,canStart)}>
-          {canStart?'Start Gold paper trading':data.status==='Emergency stop'?'Emergency stop active':'Pause Gold paper trading'}
-        </button></div>
-      <dl className="levels">
-        <div><dt>Market availability</dt><dd>{data.market_availability.status}</dd></div>
-        <div><dt>Session</dt><dd>{data.calendar.current_session}</dd></div>
-        <div><dt>Next session opening (IST)</dt><dd>{timestamp(data.calendar.next_observation,'Asia/Kolkata')}</dd></div>
-        <div><dt>Next profile finalization (IST)</dt><dd>{timestamp(data.calendar.next_profile,'Asia/Kolkata')}</dd></div>
-        <div><dt>Next session closing (IST)</dt><dd>{timestamp(data.calendar.next_close??null,zone)}</dd></div>
-        <div><dt>Next strategy evaluation (IST)</dt><dd>{timestamp(data.calendar.next_evaluation??data.calendar.next_signal,'Asia/Kolkata')}</dd></div>
-      </dl>
-      {unified && <SessionMonitor embedded sessions={data.calendar.sessions??[]} position={position??undefined}/>}
-      {unified && <details><summary>Session profiles</summary><div className="table-wrap"><table><thead><tr>
-        {['Session','Freeze (IST)','Opening VAH / VAL / POC','Developing VAH / VAL / POC',
-          'Previous same session','Previous chronological session'].map(label=><th key={label}>{label}</th>)}
-        </tr></thead><tbody>{data.calendar.sessions?.map(session=>{
-          const profile=(levels?:Profile)=>levels?`${levels.vah.toFixed(2)} / ${levels.val.toFixed(2)} / ${levels.poc.toFixed(2)}`:'—'
-          return <tr key={session.id}><td>{session.name}</td><td>{timestamp(session.freeze,zone)}</td>
-            <td>{profile(session.levels)}</td><td>{profile(session.developing)}</td>
-            <td>{profile(session.previous_same?.levels)}</td><td>{session.previous_chronological?.name} {profile(session.previous_chronological?.levels)}</td>
-          </tr>
-        })}</tbody></table></div></details>}
-      {!unified && data.calendar.reference_markets?.length ? <details><summary>Gold futures reference hours</summary><ul>
-        {data.calendar.reference_markets.map(market=><li key={market.name}>{market.name} · {market.regular_hours} · {market.regular_window?'Inside regular hours':'Outside regular hours'}</li>)}
-      </ul></details> : null}
-      {data.calendar.skipped && <p role="status">{data.calendar.skipped}</p>}
-      <p title={data.market_availability.reason} role="status">{data.status} · {data.phase} · {data.websocket?'WebSocket connected':'REST reconciliation'}</p>
-      {data.error && <p role="status">{data.error}</p>}
-      <p>{data.effective_config.profile_mode==='trade_level'?'Trade-level profile unavailable':'OHLCV-estimated profile'}</p>
-      <dl className="levels">{Object.entries(metrics).filter(([label])=>(!isNY && !unified) || label!=='Morning direction').map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
-      {unified && data.context && <p>Last completed hourly candle · {data.context.direction} · range {number(data.context.range)} · {timestamp(data.context.as_of,zone)}</p>}
-      {data.account.daily_locked && <p role="status">Daily loss lockout active until the next UTC trading day</p>}
-      {unified&&<dl className="levels">
-        <div><dt>Breakout policy</dt><dd>{String(data.effective_config.breakout_execution)}{data.config.breakout_execution!==data.effective_config.breakout_execution&&" · Pending "+String(data.config.breakout_execution)}</dd></div>
-        <div><dt>Reversal policy</dt><dd>{String(data.effective_config.reversal_execution)}{data.config.reversal_execution!==data.effective_config.reversal_execution&&" · Pending "+String(data.config.reversal_execution)}</dd></div>
-        <div><dt>Latest candidate</dt><dd>{data.events.find(event=>event.kind==='Candidate')?.family??'—'}</dd></div>
-        <div><dt>Latest rejection</dt><dd>{data.events.find(event=>event.kind==='Entry skipped')?.reason??'—'}</dd></div>
-        <div><dt>Pending paper entry</dt><dd>{data.pending_order
-          ? [data.pending_order.signal.session_name,data.pending_order.signal.family,number(data.pending_order.intended)].join(' · ')
-          : 'None'}</dd></div>
-      </dl>}
-      <GoldChart data={data} zone={zone} request={request} unified={unified}/>
-      {unified&&data.session_activity&&<details><summary>Session activity · latest {data.events.length} paper events</summary>
-        <div className="table-wrap"><table><thead><tr>{['Session','Setup','Candidates','Confirmed','Rejected','Entries','TP','SL','Early exits','Net P&L (USDT)'].map(label=><th key={label}>{label}</th>)}</tr></thead>
-          <tbody>{data.session_activity.map(row=><tr key={row.session+row.family}>
-            <td>{row.session}</td><td>{row.family}</td><td>{row.candidates}</td><td>{row.confirmations}</td>
-            <td>{row.rejections}</td><td>{row.entries}</td><td>{row.targets}</td><td>{row.stops}</td>
-            <td>{row.early_exits}</td><td>{row.pnl.toFixed(2)}</td></tr>)}</tbody></table></div></details>}
-      <details open={highlightedEvent!=null}><summary>Session and paper events</summary><AuditTable events={data.events} zone={zone} highlighted={highlightedEvent}/></details>
+      <div className="gold-desk-title">
+        <span className={data.enabled?'gold-runtime online':'gold-runtime'}>{data.status}</span>
+        <span>Paper · {String(data.effective_config.leverage)}× leverage</span>
+        <button disabled={busy || data.status==='Emergency stop'} onClick={()=>void save(data.config,canStart)}>
+          {canStart?'Start paper trading':'Pause paper trading'}
+        </button>
+        <button aria-expanded={workspaceSettings} onClick={()=>setWorkspaceSettings(!workspaceSettings)}>Strategy settings</button>
+      </div>
+      <div className="gold-summary">{Object.entries({
+        'Wallet (USDT)':data.account.balance,'Available (USDT)':data.account.unallocated_wallet_balance,
+        'Margin used (USDT)':data.account.estimated_margin,'Net P&L (USDT)':data.account.realized+data.account.unrealized,
+      }).map(([label,value])=><div key={label}><span>{label}</span><strong className={label.startsWith('Net')&&value?(value>0?'green':'red'):undefined}>
+        {value==null?'—':value.toFixed(2)}</strong></div>)}</div>
+      <GoldSessionStrip sessions={data.calendar.sessions??[]}/>
+      {data.error&&<p role="status">{data.error}</p>}
+      {data.account.daily_locked&&<p role="status">Daily loss lockout active until the next UTC trading day</p>}
+      <div className="gold-desk-grid">
+        <section className="gold-chart-panel"><GoldChart data={data} zone={zone} request={request} unified={unified} highlighted={highlightedEvent}/></section>
+        <div className="gold-inspector" aria-label="Gold inspector">
+          <section><h3>Active position</h3>{position?<dl>
+            <dt>Side</dt><dd className={position.side===1?'green':'red'}>{position.side===1?'Long':'Short'}</dd>
+            <dt>Session</dt><dd>{position.session_id?.split(':')[0]??'—'}</dd>
+            <dt>Setup</dt><dd>{position.family??'—'}</dd>
+            <dt>Average entry</dt><dd>{number(position.fill)}</dd>
+            <dt>Last completed price</dt><dd>{number(data.candles.at(-1)?.close)}</dd>
+            <dt>Leverage</dt><dd>{position.costs?.leverage==null?'—':position.costs.leverage+'×'}</dd>
+            <dt>Notional / margin</dt><dd>{number(data.account.entry_notional)} / {number(data.account.estimated_margin)}</dd>
+            <dt>Unrealized P&L</dt><dd>{number(data.account.unrealized)} USDT</dd>
+            <dt>Return on margin</dt><dd>{data.account.return_on_margin==null?'—':number(data.account.return_on_margin*100)+'%'}</dd>
+            <dt>SL / TP</dt><dd>{number(position.stop)} / {number(position.target)}</dd>
+            <dt>Loss at stop (est.)</dt><dd>{number(data.account.remaining_loss_at_stop)} USDT</dd>
+          </dl>:<p>No open paper position.</p>}</section>
+          <section><h3>Pending entry</h3><p>{data.pending_order
+            ? [data.pending_order.signal.session_name,data.pending_order.signal.family,number(data.pending_order.intended)].join(' · ')
+            : 'No pending orders.'}</p></section>
+          <section><h3>Next evaluation</h3><p>{timestamp(data.calendar.next_evaluation??data.calendar.next_signal,zone)}</p>
+            <p>{data.market_availability.status}</p></section>
+          <section><h3>Recent activity</h3>{data.events.filter(event=>['Confirmed','Entry skipped','Entry','Stop','Target','Early exit'].includes(event.kind))
+            .slice(0,4).map(event=><p key={event.id}>{timestamp(event.time,zone)} · {event.session_name??'Gold'} · {event.kind}</p>)}
+            {!data.events.some(event=>['Confirmed','Entry skipped','Entry','Stop','Target','Early exit'].includes(event.kind))&&<p>No recent execution activity.</p>}
+          </section>
+        </div>
+      </div>
     </>}
-    {view==='Workspace' && advanced && <button aria-expanded={workspaceSettings} onClick={()=>setWorkspaceSettings(!workspaceSettings)}>
-      {workspaceSettings?'Hide strategy settings':'Strategy settings'}</button>}
-    {advanced && (view==='Strategy'||(view==='Workspace' && workspaceSettings)) && <>
+    {(view==='Strategy'||(view==='Workspace' && workspaceSettings)) && <dialog open className="strategy-drawer" aria-label="Gold strategy settings">
+      {view==='Workspace'&&<button onClick={()=>setWorkspaceSettings(false)}>Close settings</button>}
       <p>Try Smart Hybrid in paper replay to compare protected market fills and cost-viable limits. Saved Gold policies take effect at the next UTC trading day after any open position closes.</p>
-      <div className="fields">{Object.entries(settings).filter(([key])=>!unified || !['sessions','news_blackouts','symbol','timezone','observation_start','profile_start','profile_end','signal_end','trend_bps','allow_same_candle','confirmation_closes'].includes(key)).filter(([key])=>!isNY || !['trend_bps','allow_same_candle','confirmation_closes','atr_buffer'].includes(key)).map(([key,value])=><label key={key}>{labels[key] ?? key.replaceAll('_',' ')}
+      <div className="terminal-tabs" role="group" aria-label="Gold settings categories">
+        {[...Object.keys(goldSettingSections),'Advanced'].map(group=><button key={group}
+          aria-pressed={settingsSection===group} onClick={()=>setSettingsSection(group)}>{group}</button>)}
+      </div>
+      <div className="fields">{Object.entries(settings).filter(([key])=>!unified || !['sessions','news_blackouts','symbol','timezone','observation_start','profile_start','profile_end','signal_end','trend_bps','allow_same_candle','confirmation_closes'].includes(key)).filter(([key])=>!isNY || !['trend_bps','allow_same_candle','confirmation_closes','atr_buffer'].includes(key)).filter(([key])=>settingsSection==='Advanced'? !Object.values(goldSettingSections).some(items=>items.includes(key)):goldSettingSections[settingsSection]?.includes(key)).map(([key,value])=><label key={key}>{labels[key] ?? key.replaceAll('_',' ')}
         {key==='max_margin_usdt'?<input type="number" min="0.01" step="any" value={value===null?'':String(value)}
           onChange={e=>setDraft({...settings,[key]:e.target.value===''?null:e.target.valueAsNumber})}/>
         :key==='confirmation_minutes'?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:Number(e.target.value)})}>
@@ -491,7 +524,7 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
             step={typeof value==='number'?'any':undefined} value={value??''} onChange={e=>setDraft({...settings,[key]:typeof value==='number'?e.target.valueAsNumber:e.target.value})}/>}
       </label>)}</div>
       <button disabled={busy || !draft} onClick={()=>void save(settings,data.enabled)}>Save Gold settings</button>
-    </>}
+    </dialog>}
     {view==='Replay' && <>
       <div className="fields backtest-fields">
         {unified&&<><label>Instrument<input value="NCCOGOLD2USD-USDT" readOnly/></label>

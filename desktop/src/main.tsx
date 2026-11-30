@@ -24,7 +24,7 @@ type Watch = {symbols:string[]; intervals:string[]; subscription_limit:number}
 type Config = Record<string, string|number|boolean|number[]>
 type PaperOrder = {id:string; time:number; symbol:string; interval:string; state:string; signal_price:number; fill_price:number; exit_fill?:number; quantity:number; pnl:number}
 type Account = {balance:number; realized:number; unrealized:number; exposure:number; active_risk:number; positions:PaperOrder[]; orders:PaperOrder[]}
-type State = {combined:{equity:number;positions:number}; latest_candle:number|null; bingx_connected:boolean; subscriptions?:number; account:Account; mode:string; risk:Record<string,number|string>; status:string; emergency_stop:boolean; rows:Row[]; logs:string[]; watchlist:Watch; strategy:Config; intervals:string[]}
+type State = {combined:{equity:number;positions:number;available_balance:number}; latest_candle:number|null; bingx_connected:boolean; subscriptions?:number; account:Account; mode:string; risk:Record<string,number|string>; status:string; emergency_stop:boolean; rows:Row[]; logs:string[]; watchlist:Watch; strategy:Config; intervals:string[]}
 type Bar = {event?:{state:string; signal:Signal; price:number}|null;
   rsi?:number|null; adx?:number|null; plus_di?:number|null; minus_di?:number|null; atr?:number|null;
   interval?:number; previous_daily_close?:number|null; expected_move?:number|null; support?:number|null; resistance?:number|null; start:number; open:number; high:number; low:number; close:number; ema_fast:number; ema_slow:number; ema_major:number; vwap:number|null}
@@ -519,13 +519,13 @@ function App() {
   const [wideChart,setWideChart] = useState(false)
   const [advanced,setAdvanced] = usePreference('binocular.ui.advanced',false)
   const [pane,setPane] = useState('Overview')
+  const [binocularSettings,setBinocularSettings]=useState(false)
   const [replaySelection,setReplaySelection]=useState(0)
   const [alertResource,setAlertResource]=useState<string>()
   const [savedStrategy,setStrategyView] = usePreference('binocular.strategy.view','binocular')
-  const strategyView = ['gold_asian_reversal','gold_ny_breakout','gold_unified'].includes(savedStrategy) ? savedStrategy : 'binocular'
+  const strategyView = savedStrategy==='gold_unified' ? savedStrategy : 'binocular'
   const goldSelected = strategyView!=='binocular'
   const unifiedSelected = strategyView==='gold_unified'
-  const nySelected = strategyView==='gold_ny_breakout'
   const [state,setState] = useState<State|null>(null)
   const [error,setError] = useState('')
   const [serviceUnavailable,setServiceUnavailable] = useState(false)
@@ -566,7 +566,7 @@ function App() {
   const interval = active?.interval ?? state?.watchlist.intervals[0]
   const liquiditySide=sideTab==='Order book'||sideTab==='Liquidity insights'
   const showLiquidity=deskView==='Liquidity'
-  const deskLiquidity=useDeskLiquidity(pane==='Workspace' && !goldSelected && (liquiditySide || showLiquidity) ? symbol : undefined,interval,
+  const deskLiquidity=useDeskLiquidity(['Workspace','Strategy'].includes(pane) && (liquiditySide || showLiquidity) ? symbol : undefined,interval,
     showLiquidity && (deskLayers.includes('book') || deskLayers.includes('liquidations')),
     (liquiditySide || showLiquidity) && deskLayers.includes('structure'))
   function toggleDeskLayer(layer:LiquidityLayer) {
@@ -610,7 +610,7 @@ function App() {
   },[pane])
   useEffect(()=>setChart(null),[symbol,interval])
   useEffect(()=>{
-    if((goldSelected && pane==='Workspace') || !symbol || !interval || row?.time === undefined || !['Workspace','Order history'].includes(pane)) return
+    if(!symbol || !interval || row?.time === undefined || !['Workspace','Strategy','Order history'].includes(pane)) return
     const controller = new AbortController()
     let timer:number
     const path = `chart/${symbol}/${interval}`
@@ -655,17 +655,12 @@ function App() {
     setBusy(true)
     setError('')
     try {
-      if (pane === 'Positions') {
-        const result = await api<Pick<BingXSnapshot,'positions'>>('account/read?positions_only=true','POST')
-        setExchangePositions(result.positions)
-      } else {
-        const result = await api<BingXSnapshot>('account/read','POST')
-        setAccount(result)
-        setExchangePositions(result.positions)
-      }
+      const result = await api<BingXSnapshot>('account/read','POST')
+      setAccount(result)
+      setExchangePositions(result.positions)
     } catch (error) {
-      if (pane === 'Positions') setExchangePositions(null)
-      else setAccount(null)
+      setAccount(null)
+      setExchangePositions(null)
       report(error)
     } finally {
       setBusy(false)
@@ -673,7 +668,7 @@ function App() {
   }
   const accountAuthorized=account!==null
   useEffect(()=>{
-    if(!accountAuthorized||!['Connection','Open orders','Overview'].includes(pane))return
+    if(!accountAuthorized||pane!=='Connection')return
     const controller=new AbortController()
     let timer:number
     const refresh=async()=>{
@@ -710,11 +705,8 @@ function App() {
 
   function navigate(name:string,portfolio?:string) {
     setAlertResource(undefined)
-    if(portfolio)setStrategyView(portfolio)
-    if(name==='Unified Gold')setStrategyView('gold_unified')
-    if(name==='Gold Asian')setStrategyView('gold_asian_reversal')
-    if(name==='Gold New York')setStrategyView('gold_ny_breakout')
-    if((name==='Strategy'||name==='Workspace') && !portfolio)setStrategyView('binocular')
+    if(name==='Replay' && portfolio)setStrategyView(portfolio)
+    if(name==='Strategy' && portfolio==='gold_unified')name='Unified Gold'
     setPane(name==='Portfolio overview'?'Overview':name)
     setFeedback('')
     if(name==='Watchlist' && state) {
@@ -734,9 +726,9 @@ function App() {
       try {
         const link=await api<{pane?:string;scope?:string;resource?:string}>('notifications/mac/navigation','POST',{})
         if(!active||!link.pane)return
-        if(link.scope && link.scope!=='system')setStrategyView(link.scope)
+        if(link.pane==='Replay' && link.scope==='gold_unified')setStrategyView(link.scope)
         setAlertResource(link.resource)
-        setPane(link.pane)
+        setPane(['Gold Asian','Gold New York'].includes(link.pane)?'Trade history':link.pane)
         setFeedback('')
       } catch { /* The dashboard already reports backend connectivity. */ }
       finally {inFlight=false}
@@ -774,13 +766,11 @@ function App() {
   const recentCalls = (chart?.series ?? []).filter(bar=>bar.event).slice(-25).reverse()
   const running = !!state && !['Paused','Emergency stop'].includes(state.status)
   return <Shell page={pane==='Telegram'?'Notifications':pane} navigate={navigate} status={<>
-    <span><i className={state?.bingx_connected?'status-dot online':'status-dot'}/> BingX stream · {state?.bingx_connected?'Connected':'Offline'}</span>
-    <span>Scanner · {state?.status ?? 'Loading'}</span>
-    <span className="badge">{state?.mode ?? 'Scanner'} mode</span>
-    <span>{state?.latest_candle ? `Closed ${stamp(state.latest_candle)} IST` : 'Awaiting candles'}</span>
-    <span>Combined virtual equity <strong>{state ? state.combined.equity.toFixed(2)+' USDT' : '—'}</strong></span>
-    <span>{state?.combined.positions ?? 0} paper positions</span>
-    <button aria-pressed={advanced} onClick={()=>setAdvanced(!advanced)}>{advanced?'Advanced mode':'Beginner mode'}</button>
+    <span><i className={state?.bingx_connected?'status-dot online':'status-dot'}/> BingX · {state?.bingx_connected?'Connected':'Offline'}</span>
+    <span className="badge">{state?.mode==='Paper'?'Paper mode':'Scanner mode'}</span>
+    <span>Virtual equity <strong>{state?n(state.combined.equity)+' USDT':'—'}</strong></span>
+    <span>Available <strong>{state?n(state.combined.available_balance)+' USDT':'—'}</strong></span>
+    <span>{state?.combined.positions ?? 0} open</span>
     <button className="danger emergency" disabled={!state||saving} onClick={()=>void change('scanner/'+(state?.emergency_stop?'reset':'stop'),'POST')}>{state?.emergency_stop?'Clear emergency stop':'Emergency stop'}</button>
   </>}>
       {error && <div role="alert" className="error">{error}<button onClick={()=>setError('')}>Dismiss</button></div>}
@@ -788,25 +778,22 @@ function App() {
       {serviceUnavailable && <div className="notice" role="status">Reconnecting to the local backend…</div>}
       {!state && !error && !serviceUnavailable && <div className="notice" role="status">Loading the local terminal…</div>}
       {pane==='Liquidity map' && state && <LiquidityMap symbols={state.watchlist.symbols} initialSymbol={symbol} initialInterval={interval} request={api}/>}
-      {['Workspace','Strategy'].includes(pane) && <div className="actions">
-        <label>Strategy <select value={strategyView} onChange={e=>setStrategyView(e.target.value)}>
-          <option value="binocular">Binocular</option>
-          <option value="gold_unified">Unified Gold</option>
-        </select></label>
-      </div>}
       {pane==='Replay' && <div className="actions"><label>Backtest strategy <select value={strategyView} onChange={event=>{setStrategyView(event.target.value);setReplaySelection(value=>value+1)}}>
         <option value="binocular">Binocular</option><option value="gold_unified">Unified Gold</option>
-        <optgroup label="Research baselines"><option value="gold_asian_reversal">Gold Asian Reversal</option><option value="gold_ny_breakout">Gold New York Breakout</option></optgroup>
       </select></label></div>}
       {pane==='Replay' && !unifiedSelected && <Suspense fallback={<p>Loading Replay Lab…</p>}>
         <ReplayLab key={replaySelection} request={api} onStrategy={setStrategyView} watchlist={state?.watchlist.symbols??[]} symbol={symbol || 'BTC-USDT'} interval={interval || '15m'} strategy={strategyView} advanced={advanced}/>
       </Suspense>}
-      {(pane==='Unified Gold'||pane==='Gold Asian'||pane==='Gold New York'||(goldSelected && ['Workspace','Strategy'].includes(pane))) &&
-        <Suspense fallback={<p>Loading Gold…</p>}><GoldSession key={pane+strategyView}
-          request={api} variant={unifiedSelected?'unified':nySelected?'ny':'asian'} advanced={advanced} highlightedEvent={alertResource}
-          view={pane==='Replay'?'Replay':pane==='Strategy'?'Strategy':'Workspace'}/></Suspense>}
-      {pane==='Workspace' && !goldSelected && <>
+      {pane==='Unified Gold' && <Suspense fallback={<p>Loading Gold…</p>}>
+        <GoldSession request={api} variant="unified" advanced={advanced} highlightedEvent={alertResource} view="Workspace"/>
+      </Suspense>}
+      {['Workspace','Strategy'].includes(pane) && <>
         <div className="actions">
+          {pane==='Strategy'&&<>
+            <strong>{state?.status??'Loading'} · {state?.watchlist.symbols.length??0} tracked contracts</strong>
+            <span>Realized P&L {n(state?.account.realized)} USDT</span>
+            <button aria-expanded={binocularSettings} onClick={()=>setBinocularSettings(!binocularSettings)}>Strategy settings</button>
+          </>}
           <button className="primary" disabled={!state||saving||state.emergency_stop} onClick={()=>void change('scanner/'+(running?'pause':'start'),'POST')}>{running?'Pause scanner':'Start scanner'}</button>
           <button disabled={!state||saving} onClick={()=>void change('scanner/'+(state?.mode==='Paper'?'scan':'paper'),'POST')}>{state?.mode==='Paper'?'Switch to scanner':'Switch to paper'}</button>
 
@@ -819,7 +806,9 @@ function App() {
             <div className="chart-view-switch" role="group" aria-label="Chart view">
               {['Price','Liquidity'].map(view=><button key={view} aria-pressed={deskView===view} onClick={()=>setDeskView(view)}>{view}</button>)}
             </div>
-            {!wideChart && <label>Chart width <input aria-label="Chart panel width" type="range" min="45" max="78" value={chartWidth} onChange={e=>setChartWidth(Number(e.target.value))}/></label>}</div>
+            {!wideChart && <details className="desk-options"><summary>Layout</summary>
+              <label>Chart width <input aria-label="Chart panel width" type="range" min="45" max="78" value={chartWidth} onChange={e=>setChartWidth(Number(e.target.value))}/></label>
+            </details>}</div>
             <Chart key={symbol+':'+interval} data={chart} liquidity={showLiquidity?deskLiquidity:undefined} interval={interval}
               openLiquidityMap={()=>navigate('Liquidity map')} enabled={showLiquidity?deskLayers:undefined} toggleLayer={toggleDeskLayer} emptyText={running?'Loading completed BingX candles…':'Start the scanner to load BingX candles.'}/>
           </section>
@@ -861,17 +850,12 @@ function App() {
           </div>}
         </section>
       </>}
-      {(pane==='Positions'||pane==='Order history') && state && <section className="panel settings">
-        <h2>{pane==='Order history' ? 'Paper order history' : 'Paper positions'}</h2>
+      {pane==='Order history' && state && <section className="panel settings">
+        <h2>{'Paper order history'}</h2>
         <div className="tiles">{([['Balance',state.account.balance],['Realized P&L',state.account.realized],['Unrealized P&L',state.account.unrealized],['Active cash risk',state.account.active_risk]] as const).map(([label,amount])=><article key={label}>{label}<strong>{n(amount)} USDT</strong></article>)}</div>
         <table><thead><tr>{['Time','Contract','Timeframe','State','Signal','Entry fill','Exit fill','Quantity','P&L'].map(h=><th key={h}>{h}</th>)}</tr></thead>
-        <tbody>{(pane==='Positions'?state.account.positions:state.account.orders).map(order=><tr key={order.id} className={order.id===alertResource?'notification-highlight':undefined}
+        <tbody>{state.account.orders.map(order=><tr key={order.id} className={order.id===alertResource?'notification-highlight':undefined}
           ref={order.id===alertResource?node=>{if(node)node.scrollIntoView({block:'nearest'})}:undefined}><td>{stamp(order.time)}</td><td>{order.symbol}</td><td>{order.interval}</td><td>{order.state}</td><td>{n(order.signal_price,8)}</td><td>{n(order.fill_price,8)}</td><td>{n(order.exit_fill,8)}</td><td>{n(order.quantity,8)}</td><td>{n(order.pnl)}</td></tr>)}</tbody></table>
-        {pane==='Positions' && !state.account.positions.length && <div className="notice" role="status">
-          {state.mode==='Scanner' ? 'Scanner mode is active. Switch to Paper to open simulated positions from future eligible calls.' : 'No open paper positions. A new call must pass the paper risk limits to open a position.'}
-          {state.mode==='Scanner' && <button disabled={saving || state.emergency_stop} onClick={()=>void change('scanner/paper','POST')}>Switch to paper</button>}
-          {state.mode==='Paper' && !running && <button disabled={saving || state.emergency_stop} onClick={()=>void change('scanner/start','POST')}>Start scanner</button>}
-        </div>}
         {pane==='Order history' && !state.account.orders.length && <div className="notice" role="status">
           {state.mode==='Scanner'
             ? 'Scanner mode records strategy calls. Switch to Paper to record simulated fills from eligible new calls.'
@@ -879,31 +863,6 @@ function App() {
           {state.mode==='Scanner' && <button disabled={saving || state.emergency_stop} onClick={()=>void change('scanner/paper','POST')}>Switch to paper</button>}
         </div>}
       </section>}
-      {pane==='Positions' && state && <>
-        <section className="panel settings additional">
-          <h2>Active strategy calls</h2>
-          <p>Simulated indicator state for each market and timeframe.</p>
-          {rows.some(item=>item.active) ? <div className="scanner-table"><table>
-            <thead><tr><th>Chart</th><th>Timeframe</th><th>State</th><th>Signal price</th><th>Stop</th></tr></thead>
-            <tbody>{rows.map(item=>item.active && <tr key={item.symbol+item.interval}>
-              <td><button aria-label={`Open ${item.symbol} ${item.interval} chart`} onClick={()=>{setStrategyView('binocular');setSelected(item);navigate('Workspace')}}>{item.symbol}</button></td>
-              <td>{item.interval}</td><td><TradeState row={item}/></td><td>{n(item.active.price,8)}</td><td>{n(item.active.stop,8)}</td>
-            </tr>)}</tbody>
-          </table></div> : <p>{running ? 'No active strategy calls in the loaded markets.' : 'Start the scanner to load strategy calls.'}</p>}
-        </section>
-        <section className="panel settings additional">
-          <h2>BingX positions</h2>
-          <p>Read-only exchange positions from the credentials configured in Connection.</p>
-          <button disabled={busy} onClick={()=>void readAccount()}>{busy?'Reading…':'Refresh BingX positions'}</button>
-          {exchangePositions && (exchangePositions.length ? <div className="scanner-table"><table>
-            <thead><tr><th>Contract</th><th>Side</th><th>Quantity</th><th>Entry price</th><th>Unrealized P&L</th></tr></thead>
-            <tbody>{exchangePositions.map((position,index)=><tr key={position.positionId ?? index}>
-              <td>{position.symbol}</td><td>{position.positionSide==='BOTH' ? (Number(position.positionAmt)<0?'Short':'Long') : position.positionSide ?? '—'}</td>
-              <td>{position.positionAmt ?? '—'}</td><td>{position.avgPrice ?? '—'}</td><td>{position.unrealizedProfit ?? '—'}</td>
-            </tr>)}</tbody>
-          </table></div> : <p>No open positions on this BingX account.</p>)}
-        </section>
-      </>}
       {pane==='Order history' && state && <section className="panel settings additional">
         <h2>Recent strategy calls</h2>
         <div className="fields">
@@ -957,8 +916,8 @@ function App() {
           void change('watchlist','PUT',settings)
         }}>{subscriptions > watch.subscription_limit && !watchlistProblem ? `Raise limit to ${subscriptions} and save` : 'Save watchlist'}</button>
       </section>}
-      {pane==='Strategy' && !goldSelected && !advanced && <section className="panel settings"><h2>Binocular</h2><p>Binocular evaluates completed candles and checks follow-through on the next close. Open Markets to see signals and Overview to start the worker.</p><button onClick={()=>setAdvanced(true)}>Show strategy parameters</button></section>}
-      {pane==='Strategy' && !goldSelected && advanced && config && <section className="panel settings">
+      {pane==='Strategy' && binocularSettings && config && <dialog open className="strategy-drawer" aria-label="Binocular strategy settings">
+        <button onClick={()=>setBinocularSettings(false)}>Close settings</button>
         <h2>Strategy configuration</h2>
         <div className="watch-actions">
           <select aria-label="Load strategy profile" value="" onChange={e=>{const profile=profiles[e.target.value];if(profile && state){setConfig({...state.strategy,...Object.fromEntries(Object.entries(profile.config).filter(([key])=>key!=='indicator' && key in state.strategy))});setConfigGroup('General')}}}><option value="">Load saved profile</option>{Object.keys(profiles).sort().map(name=><option key={name}>{name}</option>)}</select>
@@ -973,12 +932,10 @@ function App() {
           {({setup:['Breakout','EMA reclaim'],direction:['Both','Long only','Short only']}[key]??[]).map(v=><option key={v}>{v}</option>)}</select>:
           Array.isArray(value)?<span className="targets">{value.map((v,i)=><input key={i} aria-label={'Target '+(i+1)} type="number" min=".1" step=".1" value={v} onChange={e=>setConfig({...config,[key]:value.map((old,j)=>j===i?Number(e.target.value):old)})}/>)}</span>:
           <input type="number" step="any" value={String(value)} onChange={e=>setConfig({...config,[key]:Number(e.target.value)})}/>}
-        </label>)}</div><button disabled={saving} onClick={()=>void change('strategy','PUT',config)}>Apply strategy configuration</button></section>}
+        </label>)}</div><button disabled={saving} onClick={()=>void change('strategy','PUT',config)}>Apply strategy configuration</button></dialog>}
       {pane==='Replay' && unifiedSelected && <Suspense fallback={<p>Loading Gold study…</p>}><GoldSession request={api}
         key={strategyView} variant="unified" advanced={advanced} view="Replay"/></Suspense>}
-      {pane==='Replay' && advanced && !unifiedSelected && <details className="panel settings"><summary>Advanced studies and legacy reports</summary>
-        {goldSelected && <Suspense fallback={<p>Loading Gold study…</p>}><GoldSession request={api}
-          key={strategyView} variant={unifiedSelected?'unified':nySelected?'ny':'asian'} advanced={advanced} view="Replay"/></Suspense>}
+      {pane==='Replay' && advanced && !unifiedSelected && <details className="panel settings"><summary>Advanced replay studies</summary>
         {!goldSelected && <p>The original follow-through comparison uses one contract unit per trade. Its starting capital is the equity-curve baseline.</p>}
       {!goldSelected && <section className="panel settings"><h2>Replay market</h2>
         <div className="fields">
@@ -1032,12 +989,10 @@ function App() {
       </details>}
       {pane==='Risk calculator' && <RiskCalculator request={api}/>}
 
-      {pane==='Open orders' && <section className="panel settings"><h2>BingX open orders</h2><button disabled={busy} onClick={()=>void readAccount()}>Refresh open orders</button>{account && <ExchangeOrders orders={account.open_orders}/>}</section>}
-      {pane==='Trade history' && state && <section className="panel settings"><h2>Closed paper trades</h2><PaperRows items={state.account.orders.filter(item=>item.exit_fill!==undefined && item.state!=='PARTIAL EXIT')}/></section>}
-      {['Overview','Portfolio overview','System health','Legacy archive'].includes(pane) && <Suspense fallback={<p>Loading portfolios…</p>}><Portfolios request={api} view={pane} navigate={navigate}/></Suspense>}
+      {['Overview','Positions','Portfolio overview','System health','Pending orders','Trade history','Signals','Rejected signals'].includes(pane) && <Suspense fallback={<p>Loading portfolios…</p>}><Portfolios request={api} view={pane} navigate={navigate}/></Suspense>}
       {pane==='Paper reset' && <Suspense fallback={<p>Loading reset…</p>}><PaperReset request={api}/></Suspense>}
       {(pane==='Notifications' || pane==='Telegram') && <Suspense fallback={<p>Loading notification settings…</p>}><NotificationSettings request={api} tab={pane==='Telegram'?'telegram':'mac'} onTab={tab=>navigate(tab==='telegram'?'Telegram':'Notifications')}/></Suspense>}
-      {pane==='Preferences' && <LiquidityPreferences symbols={state?.watchlist.symbols??[]}/>}
+      {pane==='Preferences' && <><button aria-pressed={advanced} onClick={()=>setAdvanced(!advanced)}>{advanced?'Hide advanced controls':'Show advanced controls'}</button><LiquidityPreferences symbols={state?.watchlist.symbols??[]}/></>}
       {pane==='Execution limits' && !advanced && <section className="panel settings"><h2>Execution limits</h2><p>Paper risk and execution assumptions are in Advanced mode.</p><button onClick={()=>setAdvanced(true)}>Show execution limits</button></section>}
       {pane==='Execution limits' && advanced && limits && <section className="panel settings additional"><h2>Paper execution limits</h2>
         <div className="fields">{Object.entries(limits).map(([key,value])=><label key={key}>{({max_drawdown:'maximum realized drawdown (fraction)',partial_fraction:'partial exit fraction',trailing_pct:'trailing distance (%)'} as Record<string,string>)[key]??key.replaceAll('_',' ')}{key==='entry_policy'?<select value={value} onChange={e=>setLimits({...limits,[key]:e.target.value})}>
@@ -1047,7 +1002,15 @@ function App() {
       {pane==='Connection' && <section className="panel settings"><h2>BingX read-only account</h2>
         <p>Read balances, positions, open orders and position mode using the API credentials in macOS Keychain.</p>
         <button disabled={busy} onClick={()=>void readAccount()}>{busy?'Reading…':'Read account snapshot'}</button>
-        {account!=null && <pre>{JSON.stringify(account,null,2)}</pre>}
+        {account!=null && <>
+          <h3>Open BingX orders</h3><ExchangeOrders orders={account.open_orders}/>
+          {exchangePositions&&<details><summary>BingX positions</summary><div className="table-wrap"><table><thead><tr>
+            {['Contract','Side','Quantity','Average entry','Unrealized P&L'].map(label=><th key={label}>{label}</th>)}
+          </tr></thead><tbody>{exchangePositions.map((position,index)=><tr key={position.positionId??index}>
+            <td>{position.symbol}</td><td>{position.positionSide}</td><td>{position.positionAmt}</td><td>{position.avgPrice}</td><td>{position.unrealizedProfit}</td>
+          </tr>)}</tbody></table></div></details>}
+          <details><summary>Read-only account data</summary><pre>{JSON.stringify(account,null,2)}</pre></details>
+        </>}
       </section>}
       {pane==='System log' && <section className="panel settings"><h2>Scanner errors</h2>{state?.logs.length ? state.logs.map((log,i)=><pre key={i}>{log}</pre>) : <p>No scanner errors recorded.</p>}</section>}
   </Shell>
