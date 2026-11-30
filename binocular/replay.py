@@ -174,7 +174,7 @@ def optimize_profile(candles, config, *, evaluation_start=0, **settings):
                 test=replay(candles, selected, start=test_start, **settings)["metrics"])
 
 
-def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_profile=False, trade_from=None, contract=None, visual=False):
+def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_profile=False, trade_from=None, contract=None, visual=False, cancel=None):
     """Replay ordered closed minutes through the same Gold execution rules as the scanner."""
     state, events, sessions = {"visual": True} if visual else {}, [], {}
     windows, equity_points = {}, []
@@ -215,7 +215,9 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
     gap_count = 0
     blocked = None
     unified = hasattr(config, "windows")
-    for candle in replay_candles(candles, end):
+    for index, candle in enumerate(replay_candles(candles, end)):
+        if cancel is not None and index % 128 == 0:
+            cancel()
         warming = unified and start is not None and candle.start < start
         if start is not None and candle.start < start and not unified:
             continue

@@ -32,6 +32,8 @@ class EntryProtection:
     min_net_rr: float = .5
     max_age_ms: int = 120_000
     quote_age_ms: int = 5_000
+    enforce_min_net_rr: bool = True
+    require_positive_net_reward: bool = True
 
     def __post_init__(self):
         if not (all(isfinite(value) and value >= 0 for value in (
@@ -65,8 +67,8 @@ class Execution:
 
 
 def decide_entry(policy, quote, *, now, confirmed, side, intended, stop, target, slippage_bps,
-                 fee_bps, exit_adverse, atr=None, boundary=None, protection=EntryProtection(), waiting=False, diagnostics=None, diagnostic_cost_bps=(0, 0), limit_price=None):
-    """Return a single estimated fill or an explicit reason. Never move strategy levels."""
+                 fee_bps, exit_adverse, atr=None, boundary=None, protection=EntryProtection(), waiting=False, diagnostics=None, diagnostic_cost_bps=(0, 0), limit_price=None, adjust_market_target=None):
+    """Return a single estimated fill or an explicit reason. An explicitly supplied paper target rule may reprice on the same validated quote."""
     if diagnostics is not None and quote is not None:
         diagnostics.update(bid=quote.bid if isfinite(quote.bid) else None,
                            ask=quote.ask if isfinite(quote.ask) else None, quote_time=quote.time)
@@ -84,6 +86,19 @@ def decide_entry(policy, quote, *, now, confirmed, side, intended, stop, target,
     adverse = 0 if limit else slippage_bps
     limit_price = intended if limit_price is None else limit_price
     fill = limit_price if limit else market * (1 + side * adverse / 10_000)
+    if (not limit and adjust_market_target is not None and
+            side * (target - (max(fill, mid) if side == 1 else min(fill, mid))) <= 0 and
+            side * (mid - stop) > 0 and side * (fill - stop) > 0 and
+            (boundary is None or min(side * (mid - boundary), side * (fill - boundary)) > 0) and
+            (quote.ask - quote.bid) / mid * 10_000 <= protection.max_spread_bps and
+            slippage_bps <= protection.max_slippage_bps):
+        adjusted = adjust_market_target(fill, mid)
+        if adjusted is not None:
+            new_target, adjustment_reason = adjusted
+            if diagnostics is not None:
+                diagnostics.update(original_target=target, adjusted_target=new_target,
+                                   target_adjustment_reason=adjustment_reason)
+            target = new_target
     if diagnostics is not None:
         slip_bps, spread_bps = diagnostic_cost_bps
         diagnostics.pop("estimated_from_signal_close", None)
@@ -114,7 +129,8 @@ def decide_entry(policy, quote, *, now, confirmed, side, intended, stop, target,
     cost = entry_economics(side=side, intended=intended, fill=fill, stop=stop, target=target,
                            fee_rate=fee_bps / 10_000, slip_bps=0, spread_bps=0,
                            min_net_rr=protection.min_net_rr, exit_adverse=exit_adverse)
-    if economics_rejection(cost):
+    if economics_rejection(cost, enforce_min_net_rr=protection.enforce_min_net_rr,
+                           require_positive_net_reward=protection.require_positive_net_reward):
         return None, "Net reward-to-risk below execution minimum"
     result = Execution(fill, "LIMIT" if limit else "MARKET", quote, intended, confirmed, adverse, side)
     if result.max_quantity <= 0 or (result.max_quantity != float("inf") and not isfinite(result.max_quantity)):
@@ -171,7 +187,7 @@ def entry_economics(*, side, intended, fill, stop, target, fee_rate, slip_bps, s
                 net_rr=net_reward / net_risk if net_risk > 0 else None)
 
 
-def economics_rejection(cost):
+def economics_rejection(cost, *, enforce_min_net_rr=True, require_positive_net_reward=True):
     side = "Long" if cost["side"] == 1 else "Short"
     direction = cost["side"]
     entry = cost["evaluated_entry"]
@@ -179,9 +195,9 @@ def economics_rejection(cost):
         return "INVALID_STOP_DIRECTION", f"{side} stop is invalid for the evaluated entry"
     if cost["target"] <= 0 or direction * (cost["target"] - entry) <= 0:
         return "INVALID_TARGET_DIRECTION", f"{side} target is invalid for the evaluated entry"
-    if cost["net_reward"] <= 0:
+    if require_positive_net_reward and cost["net_reward"] <= 0:
         return "NONPOSITIVE_NET_REWARD", "The target leaves no positive reward after modeled trading costs"
-    if cost["net_rr"] < cost["min_net_rr"]:
+    if enforce_min_net_rr and cost["net_rr"] < cost["min_net_rr"]:
         return "NET_RR_BELOW_MINIMUM", "Net reward-to-risk below configured minimum"
     return None
 

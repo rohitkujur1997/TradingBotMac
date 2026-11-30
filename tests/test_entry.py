@@ -169,7 +169,7 @@ def test_reported_signal_paper_ledger_and_notification_lifecycle(monkeypatch, tm
 
     price, stop, target = 3663.55, 3666.0567857142855, 3659.7340000000004
     timestamp = 1796031240000
-    config = UnifiedGoldConfig(fee_bps=fee, slippage_bps=slip, spread_bps=spread)
+    config = UnifiedGoldConfig(fee_bps=fee, slippage_bps=slip, spread_bps=spread, require_positive_net_reward=True)
     signal = dict(side=-1, stop=stop, target=target, family="reversal", boundary=3663.682,
                   session_id="London:1796025600000", session_name="London")
     def evaluate(_, state, candle, contiguous):

@@ -312,3 +312,136 @@ def test_gold_market_margin_and_trade_loss_budgets_are_independent(leverage, mon
     assert fill["quantity"] == 1
     assert fill["initial_risk"] == 1
     assert fill["margin"] == pytest.approx(100/leverage)
+
+
+@pytest.mark.parametrize("historical", [False, True])
+@pytest.mark.parametrize("enforce", [False, True])
+@pytest.mark.parametrize("stop, target, blocked", [
+    (99, 101, None), (99, 100.05, "NONPOSITIVE_NET_REWARD"),
+    (99, 99, "INVALID_TARGET_DIRECTION"), (101, 102, "INVALID_STOP_DIRECTION"),
+])
+def test_optional_gold_net_rr_only_changes_the_minimum_gate(monkeypatch, historical, enforce, stop, target, blocked):
+    config = UnifiedGoldConfig(enforce_min_net_rr=enforce, require_positive_net_reward=True,
+                               fee_bps=5, spread_bps=0, slippage_bps=0)
+    # Gold loads the saved JSON after restart and old rows omit the new field.
+    assert UnifiedGoldConfig.model_validate_json(config.model_dump_json()).enforce_min_net_rr is enforce
+    assert UnifiedGoldConfig.model_validate_json('{"min_reward_risk":1.25}').enforce_min_net_rr is False
+    now = stamp("2026-01-12T14:01")
+    window = next(w for w in config.windows(now) if w["name"] == "London" and w["start"] <= now < w["end"])
+    signal = dict(session_id=window["id"], session_name="London", family="breakout",
+                  side=1, stop=stop, target=target)
+    first = Candle(now, MINUTE, 100, 100, 100, 100, 1)
+    second = Candle(first.end, MINUTE, 100, 100, 100, 100, 1)
+    monkeypatch.setattr(UnifiedGoldConfig, "evaluate", lambda self, state, bar, contiguous:
+        ([dict(kind="Confirmed", price=100, **signal)], dict(signal)) if bar == first else ([], None))
+    state = {}
+    bounds = config.bounds(config.local(now).date())
+    events = GoldPaper.step(state, first, bounds, config, contract=TERMS,
+                            quote=Quote(100, 100, first.end), historical=historical)
+    if historical:
+        events += GoldPaper.step(state, second, bounds, config, contract=TERMS, historical=True)
+    decision, = [event for event in events if event["kind"] in ("Entry", "Entry skipped")]
+    expected = blocked or ("NET_RR_BELOW_MINIMUM" if enforce else None)
+    assert decision.get("reason_code") == expected
+    diagnostics = decision["diagnostics"]
+    assert diagnostics["enforce_min_net_rr"] is enforce
+    assert diagnostics["evaluated_entry"] == 100
+    if stop < 100:
+        assert diagnostics["gross_rr"] == pytest.approx(target-100)
+        assert diagnostics["net_rr"] < config.min_reward_risk
+    else:
+        assert diagnostics["gross_rr"] is None
+    if expected is None:
+        assert decision["execution_type"] == "MARKET"
+        assert decision["fee"] > 0
+        from binocular.notification_formatters import mac_gold_notification, telegram_gold_text
+        assert all(token in mac_gold_notification(decision)[2] for token in ("Entry", "SL", "TP", "Gross R:R", "Net R:R"))
+        assert all(token in telegram_gold_text(decision) for token in ("Entry", "Stop Loss", "Take Profit", "Gross R:R", "Net R:R"))
+        next_time = second.end if historical else first.end
+        exit_bar = Candle(next_time, MINUTE, 100, 101, 100, 101, 1)
+        closed, = [event for event in GoldPaper.step(state, exit_bar, bounds, config, historical=historical)
+                   if event["kind"] == "Target"]
+        assert closed["diagnostics"] == diagnostics
+        assert closed["entry_fill"] == 100 and closed["stop"] == 99 and closed["target"] == 101
+    else:
+        assert not state.get("position")
+
+
+@pytest.mark.parametrize("historical", [False, True])
+@pytest.mark.parametrize("checked, reason", [
+    ("", None), ("require_positive_net_reward", "NONPOSITIVE_NET_REWARD"),
+    ("enforce_session_risk_limit", "Session risk limit"), ("daily", "Daily loss lockout"),
+])
+def test_gold_optional_session_and_positive_reward_filters_preserve_account_limits(monkeypatch, historical, checked, reason):
+    config = UnifiedGoldConfig(fee_bps=5, spread_bps=0, slippage_bps=0, max_trades=1)
+    assert not config.enforce_min_net_rr and not config.enforce_session_risk_limit and not config.require_positive_net_reward
+    if checked and checked != "daily":
+        config = UnifiedGoldConfig.model_validate_json(config.model_copy(update={checked: True}).model_dump_json())
+        assert getattr(config, checked)
+    now = stamp("2026-01-12T14:01")
+    window = next(w for w in config.windows(now) if w["name"] == "London" and w["start"] <= now < w["end"])
+    signal = dict(session_id=window["id"], session_name="London", family="reversal",
+                  side=1, stop=99, target=100.05)
+    bar = Candle(now, MINUTE, 100, 100, 100, 100, 1)
+    monkeypatch.setattr(UnifiedGoldConfig, "evaluate", lambda self, state, candle, contiguous:
+        ([dict(kind="Confirmed", price=100, **signal)], dict(signal)) if candle == bar else ([], None))
+    bounds = config.bounds(config.local(now).date())
+    state = {}
+    GoldPaper.step(state, Candle(now-MINUTE, MINUTE, 100, 100, 100, 100, 1), bounds, config)
+    state["trades"] = config.max_trades
+    if checked == "daily":
+        state.update(daily=-100, daily_locked=True)
+    events = GoldPaper.step(state, bar, bounds, config, contract=TERMS,
+                            quote=Quote(100,100,bar.end), historical=historical)
+    if historical:
+        events += GoldPaper.step(state, Candle(bar.end, MINUTE, 100, 100, 100, 100, 1),
+                                 bounds, config, contract=TERMS, historical=True)
+    result, = [event for event in events if event["kind"] in ("Entry", "Entry skipped")]
+    if reason:
+        assert result["kind"] == "Entry skipped"
+        assert reason in (result.get("reason_code"), result.get("reason"))
+    else:
+        assert result["execution_type"] == "MARKET"
+        assert result["diagnostics"]["net_reward"] < 0
+        assert set(result["diagnostics"]["bypassed_entry_filters"]) == {
+            "Minimum net R:R", "Positive net reward", "Session trade count limit"}
+        assert result["pnl"] == -result["fee"]
+
+
+@pytest.mark.parametrize("historical", [False, True])
+@pytest.mark.parametrize("side,family", [(1, "breakout"), (-1, "reversal")])
+@pytest.mark.parametrize("distance", [1.3, 2.5])
+def test_gold_crossed_target_is_repriced_only_inside_original_setup(monkeypatch, historical, side, family, distance):
+    config = UnifiedGoldConfig(fee_bps=0, spread_bps=0, slippage_bps=0)
+    now = stamp("2026-01-12T14:01")
+    window = next(w for w in config.windows(now) if w["name"] == "London" and w["start"] <= now < w["end"])
+    original_target = 100 + side
+    stop = 100 - side
+    signal = dict(session_id=window["id"], session_name="London", family=family, side=side,
+                  stop=stop, target=original_target, boundary=100-2*side,
+                  levels=dict(vah=103, val=97, poc=original_target))
+    bar = Candle(now, MINUTE, 100, 100, 100, 100, 1)
+    fill = 100 + side * distance
+    monkeypatch.setattr(UnifiedGoldConfig, "evaluate", lambda self, state, candle, contiguous:
+        ([dict(kind="Confirmed", price=100, **signal)], dict(signal)) if candle == bar else ([], None))
+    bounds = config.bounds(config.local(now).date())
+    state = {}
+    events = GoldPaper.step(state, bar, bounds, config, contract=TERMS,
+                            quote=Quote(fill,fill,bar.end), historical=historical)
+    if historical:
+        events += GoldPaper.step(state, Candle(bar.end, MINUTE, fill, fill, fill, fill, 1),
+                                 bounds, config, contract=TERMS, historical=True)
+    event, = [event for event in events if event["kind"] in ("Entry", "Entry skipped")]
+    if distance > 2:
+        assert event["reason_code"] == "INVALID_TARGET_DIRECTION"
+        assert "one original risk distance" in event["detail"]
+        assert not state.get("position")
+        return
+    assert event["execution_type"] == "MARKET"
+    assert side*(event["target"]-fill)>0
+    assert event["stop"] == stop
+    assert event["diagnostics"]["original_target"] == original_target
+    assert event["diagnostics"]["adjusted_target"] == event["target"] == state["position"]["target"]
+    assert event["diagnostics"]["target_adjustment_reason"]
+    if family == "reversal":
+        assert signal["levels"]["val"] <= event["target"] <= signal["levels"]["vah"]

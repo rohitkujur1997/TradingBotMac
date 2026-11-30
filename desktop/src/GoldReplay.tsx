@@ -8,7 +8,7 @@ import {istStamp} from './backtestTime'
 type Levels = {val:number;vah:number;poc:number}
 export type HistoricalEvent = EntryAudit & {id:string;time:number;observed_at?:number;kind:string;session_id?:string;session_name?:string;signal_id?:string;entry_id?:string;
   family?:string;side?:number;reason?:string;price?:number;fill?:number;quantity?:number;stop?:number;target?:number;
-  pnl?:number;trade_pnl?:number;fee?:number;initial_risk?:number;range_high?:number;range_low?:number;
+  pnl?:number;trade_pnl?:number;gross_pnl?:number;fee?:number;spread?:number;slippage?:number;initial_risk?:number;range_high?:number;range_low?:number;
   confirmation_time?:number;execution_type?:string;execution_source?:string;intended_entry?:number;delay_ms?:number;entry_deviation_bps?:number;entry_slippage_bps?:number;
   vah?:number;val?:number;poc?:number;levels?:Levels;context?:{direction:string};signal_interval?:string;window?:Window;reference_window?:Window}
 export type HistoricalCandle = {start:number;interval:number;open:number;high:number;low:number;close:number;volume:number}
@@ -46,6 +46,16 @@ export function displayBuckets(rows:HistoricalCandle[],width:number) {
     group=[]
   }
   return buckets
+}
+
+function chartAppearance(host:HTMLElement) {
+  const theme=getComputedStyle(host)
+  const read=(token:string,fallback:string)=>theme.getPropertyValue(token).trim()||fallback
+  const grid=read('--research-chart-grid','#202a39')
+  return {
+    layout:{background:{color:read('--surface-card','#111722')},textColor:read('--text','#cbd5e1')},
+    grid:{vertLines:{color:grid},horzLines:{color:grid}},
+  }
 }
 
 export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,loadOlder,highlighted}:{rows:HistoricalCandle[];run:VisualRun;market:string;cutoff:number;summary:Record<string,string>;initialEquity:number;loadOlder?:(before:number)=>Promise<void>;highlighted?:string}) {
@@ -144,6 +154,8 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
   const lifecycle=selectedEntry?lifecycles.get(selectedEntry.id)??[]:[]
   const finalStop=[...lifecycle].reverse().find(event=>event.kind==='Trail')?.stop??selectedEntry?.stop
   const selectedFees=(selectedEntry?.fee??0)+lifecycle.reduce((total,event)=>total+(event.fee??0),0)
+  const selectedSpread=(selectedEntry?.spread??0)+lifecycle.reduce((total,event)=>total+(event.spread??0),0)
+  const selectedSlippage=(selectedEntry?.slippage??0)+lifecycle.reduce((total,event)=>total+(event.slippage??0),0)
   const selectedFunding=lifecycle.filter(event=>event.kind==='Funding').reduce((total,event)=>total+(event.pnl??0),0)
   const detail=selectedEvent?.signal_id?visible.filter(event=>event.signal_id===selectedEvent.signal_id):[]
   function seek(time:number) {
@@ -165,8 +177,8 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
   },[playing,cursor,complete,rows.length,speed])
   useEffect(()=>{
     if(!host.current)return
-    const instance=createChart(host.current,{autoSize:true,layout:{background:{color:'#111722'},textColor:'#cbd5e1'},
-      grid:{vertLines:{color:'#202a39'},horzLines:{color:'#202a39'}},
+    const appearance=chartAppearance(host.current)
+    const instance=createChart(host.current,{autoSize:true,...appearance,
       localization:{timeFormatter:(time:Time)=>date.format(Number(time)*1000)},
       timeScale:{timeVisible:true,minBarSpacing:.05,tickMarkFormatter:(time:Time,kind:TickMarkType)=>(kind===TickMarkType.Time?tickHour:tickDay).format(Number(time)*1000)}})
     chart.current=instance
@@ -312,7 +324,7 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
   useEffect(()=>{
     if(!equityHost.current)return
     const points=run.equity_points.filter(point=>point.time<=limit)
-    const instance=createChart(equityHost.current,{autoSize:true,layout:{background:{color:'#111722'},textColor:'#cbd5e1'},
+    const instance=createChart(equityHost.current,{autoSize:true,...chartAppearance(equityHost.current),
       localization:{timeFormatter:(time:Time)=>date.format(Number(time)*1000)},timeScale:{timeVisible:true}})
     for(const [key,tone] of [['equity','#61d5bc'],['realized','#8fa7ef']] as const){
       const line=instance.addSeries(LineSeries,{color:tone,lineWidth:2})
@@ -392,7 +404,8 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
       {selectedEntry&&<><p>Entry {price(selectedEntry.fill)} · Quantity {selectedEntry.quantity?.toFixed(4)} · Initial stop {price(selectedEntry.stop)}
         {' · '}Latest stop {price(finalStop)} · Target {price(selectedEntry.target)}
         {selectedExit&&` · Exit ${price(selectedExit.fill)} · ${selectedExit.kind} · ${(selectedExit.time-selectedEntry.time)/minute} min`}</p>
-        <p>Fees {price(selectedFees)} USDT · Funding {price(selectedFunding)} USDT
+        <p>Fees {price(selectedFees)} USDT · Spread {price(selectedSpread)} · Slippage {price(selectedSlippage)} · Funding {price(selectedFunding)} USDT
+          {selectedExit?.gross_pnl!=null&&` · Gross ${price(lifecycle.reduce((total,event)=>total+(event.gross_pnl??0),0))} USDT`}
           {selectedExit?.trade_pnl!=null&&` · Net ${price(selectedExit.trade_pnl)} USDT · Net R ${price(selectedEntry.initial_risk?selectedExit.trade_pnl/selectedEntry.initial_risk:null)}`}</p>
         {lifecycle.filter(event=>event.kind==='Trail').map(event=><p key={event.id}>
           {date.format(event.time)} IST · Stop adjusted to {price(event.stop)} {event.reason}</p>)}

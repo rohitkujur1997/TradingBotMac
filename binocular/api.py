@@ -16,7 +16,7 @@ from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 import httpx
 import truststore
 from pydantic import BaseModel, Field, field_validator
@@ -25,6 +25,7 @@ from .account import AccountReader, KeychainCredentialError, keychain_credential
 from .bingx import GOLD_CONTRACT, PublicBingX, INTERVALS, MarketSocket, gold_contract, market_candle, native_interval, notifications
 from .domain import Candle, aggregate
 from .entry import Policy
+from .gold_optimization import GoldOptimization, FIELDS as GOLD_FILTER_FIELDS
 from .gold import GoldConfig, MINUTE
 from .gold_runtime import GoldRuntime, minutes
 from .gold_ny import NewYorkConfig
@@ -472,6 +473,7 @@ async def lifespan(app):
             app.state.ny = GoldRuntime(app.state.scanner, market_socket, NewYorkConfig)
             app.state.unified = GoldRuntime(app.state.scanner, market_socket, UnifiedGoldConfig)
             app.state.scanner.unified_connection_reporter = app.state.unified
+            app.state.gold_optimizer = GoldOptimization(app.state.unified)
             for legacy in (app.state.gold, app.state.ny):
                 legacy.retiring = True
                 if legacy.enabled and not legacy.checkpoint.get("position"):
@@ -499,6 +501,7 @@ async def lifespan(app):
             try:
                 yield
             finally:
+                await app.state.gold_optimizer.close()
                 await automation.close()
                 await notifier.close()
                 await app.state.gold.close()
@@ -1058,16 +1061,100 @@ async def unified_gold_replay(start: int, end: int, holdout: bool = False,
                               session: Literal["all", "Sydney", "Tokyo", "London", "New York"] = "all",
                               family: Literal["both", "breakout", "reversal"] = "both",
                               entry_policy: Policy | None = None,
-                              confirmation_minutes: int | None = None):
+                              confirmation_minutes: int | None = None,
+                              entry_filters: Literal["saved", "on", "off"] = "saved"):
     if confirmation_minutes not in (None, 1, 5, 15):
         raise HTTPException(422, "Choose 1, 5, or 15 confirmation minutes")
     updates = dict(session_filter=session, signal_family=family)
+    if entry_filters != "saved":
+        enabled = entry_filters == "on"
+        updates.update(enforce_min_net_rr=enabled, enforce_session_risk_limit=enabled,
+                       require_positive_net_reward=enabled)
     if confirmation_minutes is not None:
         updates["confirmation_minutes"] = confirmation_minutes
     if capital is not None:
         updates["starting_balance"] = capital
     # Old replay links may supply a policy. Unified Gold always uses market entry.
     return await replay_gold_api(app.state.unified, start, end, None, None, holdout, updates=updates)
+
+
+class GoldOptimizationRequest(BaseModel):
+    start: int
+    end: int
+    capital: float = Field(gt=0, le=1e9)
+    session: Literal["all", "Sydney", "Tokyo", "London", "New York"] = "all"
+    family: Literal["both", "breakout", "reversal"] = "both"
+    leverage: float | None = Field(None, ge=1, le=3)
+    margin_mode: Literal["cross", "isolated"] | None = None
+    risk_fraction: float | None = Field(None, gt=0, le=.01)
+    max_margin_usdt: float | None = Field(None, gt=0)
+    confirmation_minutes: Literal[1, 5, 15] | None = None
+
+
+@app.post("/api/gold/unified/optimizations", status_code=202)
+async def start_gold_optimization(options: GoldOptimizationRequest):
+    saved = app.state.unified.config
+    overrides = options.model_dump(exclude_none=True, exclude={"start", "end", "capital", "session", "family"})
+    if "max_margin_usdt" in options.model_fields_set:
+        overrides["max_margin_usdt"] = options.max_margin_usdt
+    config = saved.model_copy(update=dict(starting_balance=options.capital, session_filter=options.session,
+                                         signal_family=options.family, **overrides))
+    try:
+        return app.state.gold_optimizer.start(config, options.start, options.end)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+
+
+@app.get("/api/gold/unified/optimizations")
+async def list_gold_optimizations():
+    return app.state.gold_optimizer.list()
+
+
+@app.get("/api/gold/unified/optimizations/{identifier}")
+async def get_gold_optimization(identifier: str):
+    result = app.state.gold_optimizer.read(identifier)
+    if result is None:
+        raise HTTPException(404, "Gold optimization run not found")
+    return result
+
+
+@app.post("/api/gold/unified/optimizations/{identifier}/cancel")
+async def cancel_gold_optimization(identifier: str):
+    app.state.gold_optimizer.cancel(identifier)
+    return await get_gold_optimization(identifier)
+
+
+@app.get("/api/gold/unified/optimizations/{identifier}/results/{combination}")
+async def get_gold_optimization_replay(identifier: str, combination: int,
+                                      period: Literal["train", "validation"] = "train"):
+    detail = await app.state.gold_optimizer.detail(identifier, combination, period)
+    if detail is None:
+        raise HTTPException(404, "Replay result not found")
+    return Response(await asyncio.to_thread(json.dumps, detail), media_type="application/json")
+
+
+class ApplyGoldFilters(BaseModel):
+    confirmed: Literal[True]
+    current: dict[str, bool]
+
+
+@app.post("/api/gold/unified/optimizations/{identifier}/results/{combination}/apply")
+async def apply_gold_optimization(identifier: str, combination: int, approval: ApplyGoldFilters):
+    run = await get_gold_optimization(identifier)
+    result = next((row for row in run["results"] if row["id"] == combination), None)
+    if run["status"] != "completed" or result is None:
+        raise HTTPException(409, "Choose a result from a completed optimization")
+    gold = app.state.unified
+    current = {field: getattr(gold.config, field) for field in GOLD_FILTER_FIELDS}
+    if approval.current != current:
+        raise HTTPException(409, "Gold filters changed. Review the current settings before applying.")
+    config = gold.config.model_copy(update=result["filters"])
+    require_paper_unlocked()
+    if scanner().stop:
+        raise HTTPException(409, "Clear emergency stop before changing Gold settings")
+    # Save only the three filters. Do not toggle or restart the paper worker.
+    gold.apply(config, gold.enabled)
+    return {field: getattr(gold.config, field) for field in GOLD_FILTER_FIELDS}
 
 
 async def apply_gold(gold, config, enabled):

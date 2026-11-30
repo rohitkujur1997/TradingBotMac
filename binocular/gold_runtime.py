@@ -340,6 +340,11 @@ class GoldRuntime:
                      time=now, kind="Manual close", side=side, quantity=quantity, fill=fill, price=mark,
                      symbol=config.symbol, pnl=pnl, fee=fee, slippage=slippage, spread=spread,
                      portfolio_id=self.portfolio, trade_pnl=position["trade_pnl"]+pnl)
+        if self.portfolio == GOLD_UNIFIED:
+            event.update(entry_fill=position["fill"], stop=position["stop"], target=position["target"],
+                         diagnostics=position.get("entry_diagnostics"))
+            event.update({key:position[key] for key in ("session_id", "session_name", "family")
+                          if key in position})
         self.paper.commit(state, [event])
         self.checkpoint = state
 

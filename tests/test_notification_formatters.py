@@ -58,7 +58,7 @@ def test_native_title_subtitle_and_compact_actual_fills():
     assert json.loads(messages[0]["route"]) == {"pane": "Unified Gold"}
     closed = dict(row, kind="Target", side=1, mode="Live", fill=3700, trade_pnl=2.97)
     assert mac_gold_notification(closed)[1:] == (
-        "New York · Reversal · Long · Live", "Net P&L +2.97 USDT\nExit 3700.00")
+        "New York · Reversal · Long · Live", "Net P&L +2.97 USDT\nExit 3700.00\nSL 3653.93 | TP 3627.73")
     assert "Live Trading" in telegram_gold_text(closed)
 
 

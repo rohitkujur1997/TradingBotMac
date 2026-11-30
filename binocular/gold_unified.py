@@ -94,6 +94,9 @@ class UnifiedGoldConfig(GoldConfig):
     news_blackouts: tuple[tuple[int, int], ...] = ()
     margin_mode: Literal["cross", "isolated"] = "cross"
     leverage: float = Field(1, ge=1, le=3)
+    enforce_min_net_rr: bool = False
+    enforce_session_risk_limit: bool = False
+    require_positive_net_reward: bool = False
     min_reward_risk: float = Field(1.25, gt=0, le=20)
     max_trades: int = Field(3, ge=1, le=10)
     break_even_r: float = 1

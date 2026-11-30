@@ -267,3 +267,6 @@ tr.notification-highlight { background:#1b4043; outline:1px solid #50d9ba; outli
 .gold-chart-panel .historical-chart{height:clamp(300px,47vh,560px)}
 .gold-chart-panel .gold-replay{gap:6px;padding:7px}
 .session-shading{z-index:3}
+.gold-optimization{display:grid;gap:10px;min-width:0}
+.gold-optimization-table{max-height:48vh;overflow:auto}
+.gold-optimization-table :is(th,td){white-space:nowrap}

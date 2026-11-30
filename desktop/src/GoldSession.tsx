@@ -1,3 +1,4 @@
+import {GoldOptimization} from './GoldOptimization'
 import {IstDateTime} from './IstDateTime'
 import {istInput,istStamp} from './backtestTime'
 import {type Session} from './Portfolios'
@@ -153,6 +154,9 @@ function ReplayDetails({run,title,zone}:{run:ReplayRun;title:string;zone:string}
 }
 
 const labels:Record<string,string> = {
+  enforce_min_net_rr:'Enforce Minimum Net R:R', min_reward_risk:'Minimum Net R:R',
+  enforce_session_risk_limit:'Enforce Session Risk Limit', require_positive_net_reward:'Require Positive Net Reward',
+  max_trades:'Maximum entries per UTC ledger day',
   value_area:'Value area fraction', trend_bps:'Morning trend threshold (bps)', atr_buffer:'Stop buffer (ATR)',
   risk_fraction:'Risk fraction per trade', daily_loss_fraction:'Daily loss fraction', partial_fraction:'Partial exit fraction (0 disables)',
   trailing_atr:'Trailing stop distance (ATR, 0 disables)', signal_end:'Last eligible minute boundary',
@@ -162,7 +166,8 @@ const goldSettingSections:Record<string,string[]> = {
   'Account':['starting_balance','leverage','margin_mode'],
   'Position sizing':['margin_fraction','max_margin_usdt','risk_fraction'],
   'Execution':['fee_bps','spread_bps','slippage_bps','max_entry_spread_bps','max_entry_slippage_bps','quote_age_ms'],
-  'Risk management':['min_reward_risk','daily_loss_fraction','max_drawdown','max_trades','loss_streak_limit','loss_cooldown_minutes','break_even_r'],
+  'Entry Filters':['enforce_min_net_rr','min_reward_risk','enforce_session_risk_limit','max_trades','require_positive_net_reward'],
+  'Risk management':['daily_loss_fraction','max_drawdown','loss_streak_limit','loss_cooldown_minutes','break_even_r'],
   'Strategy confirmation':['confirmation_minutes','signal_family','session_filter','target_r','atr_period','atr_buffer'],
   'Volume profile':['profile_mode','value_area','profile_variant','tick'],
   'Position management':['partial_fraction','trailing_atr'],
@@ -184,6 +189,9 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
   const [capital,setCapital]=useState(1000)
   const [session,setSession]=useState('all')
   const [family,setFamily]=useState('both')
+  const [customPeriod,setCustomPeriod]=useState(false)
+  const [backtestMode,setBacktestMode]=useState<'single'|'optimization'|'saved'>('single')
+  const [entryFilters,setEntryFilters]=useState('saved')
   const [confirmationMinutes,setConfirmationMinutes]=useState('')
   const [range,setRange]=useState({start:istInput(currentMinute-7*86_400_000),end:istInput(currentMinute),candidateStart:isNY?'09:30':'05:15',candidateEnd:isNY?'11:00':'05:30',compare:true,holdout:false,variants:isNY})
   const [replay,setReplay]=useState<ReplayResult|null>(null)
@@ -214,7 +222,7 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
     const query=new URLSearchParams({
       start:String(istStamp(range.start)),end:String(istStamp(range.end)),holdout:String(range.holdout),
     })
-    if(unified){query.set('capital',String(capital));query.set('session',session);query.set('family',family);if(confirmationMinutes)query.set('confirmation_minutes',confirmationMinutes)}
+    if(unified){query.set('capital',String(capital));query.set('session',session);query.set('family',family);query.set('entry_filters',entryFilters);if(confirmationMinutes)query.set('confirmation_minutes',confirmationMinutes)}
     if(isNY && range.variants)query.set('compare_variants','true')
     else if(!unified && range.compare){
       query.set('candidate_profile_start',range.candidateStart)
@@ -229,8 +237,10 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
   const zone=unified?'Asia/Kolkata':String(data.effective_config.timezone)
   const position=data.account.position
   const canStart=!data.enabled || data.status==='Worker stopped'
-  return <section className={view==='Workspace'?'gold-desk':'panel settings gold-wide'}>
-    {view!=='Workspace'&&<h2>{view==='Replay'?title+' backtest':title}</h2>}
+  const research=view==='Replay'&&unified
+  const preset=[7,30,90,180].find(days=>istStamp(range.end)-istStamp(range.start)===days*86_400_000)
+  return <section className={view==='Workspace'?'gold-desk':research?'research-workspace':'panel settings gold-wide'}>
+    {view!=='Workspace'&&!research&&<h2>{view==='Replay'?title+' backtest':title}</h2>}
     {error && <p role="alert">{error}</p>}
     {pollError && <p role="status">{pollError}</p>}
     {view==='Workspace' && <>
@@ -283,7 +293,8 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
         {[...Object.keys(goldSettingSections),'Advanced'].map(group=><button key={group}
           aria-pressed={settingsSection===group} onClick={()=>setSettingsSection(group)}>{group}</button>)}
       </div>
-      <div className="fields">{Object.entries(settings).filter(([key])=>!unified || !['sessions','news_blackouts','symbol','timezone','observation_start','profile_start','profile_end','signal_end','trend_bps','allow_same_candle','confirmation_closes'].includes(key)).filter(([key])=>!isNY || !['trend_bps','allow_same_candle','confirmation_closes','atr_buffer'].includes(key)).filter(([key])=>settingsSection==='Advanced'? !Object.values(goldSettingSections).some(items=>items.includes(key)):goldSettingSections[settingsSection]?.includes(key)).map(([key,value])=><label key={key}>{labels[key] ?? key.replaceAll('_',' ')}
+      <div className="fields">{Object.entries(settings).filter(([key])=>!unified||(key!=='min_reward_risk'||settings.enforce_min_net_rr===true)
+        &&(key!=='max_trades'||settings.enforce_session_risk_limit===true)).filter(([key])=>!unified || !['sessions','news_blackouts','symbol','timezone','observation_start','profile_start','profile_end','signal_end','trend_bps','allow_same_candle','confirmation_closes'].includes(key)).filter(([key])=>!isNY || !['trend_bps','allow_same_candle','confirmation_closes','atr_buffer'].includes(key)).filter(([key])=>settingsSection==='Advanced'? !Object.values(goldSettingSections).some(items=>items.includes(key)):goldSettingSections[settingsSection]?.includes(key)).map(([key,value])=><label key={key}>{labels[key] ?? key.replaceAll('_',' ')}
         {key==='max_margin_usdt'?<input type="number" min="0.01" step="any" value={value===null?'':String(value)}
           onChange={e=>setDraft({...settings,[key]:e.target.value===''?null:e.target.valueAsNumber})}/>
         :key==='confirmation_minutes'?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:Number(e.target.value)})}>
@@ -301,6 +312,40 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
       <button disabled={busy || !draft} onClick={()=>void save(settings,data.enabled)}>Save Gold settings</button>
     </dialog>}
     {view==='Replay' && <>
+      {research&&<>
+        <div className="research-subheading"><p>Gold Engine / Strategy research</p><span className="research-status">Paper</span></div>
+        <div className="research-tabs" role="group" aria-label="Gold backtesting mode">
+          {([['single','Single Backtest'],['optimization','Filter Optimization'],['saved','Saved Runs']] as const).map(([mode,label])=>
+            <button key={mode} aria-pressed={backtestMode===mode} onClick={()=>setBacktestMode(mode)}>{label}</button>)}
+        </div>
+        <div hidden={backtestMode==='single'}>
+          <GoldOptimization request={request} config={data.config} savedMode={backtestMode==='saved'}
+            options={{start:istStamp(range.start),end:istStamp(range.end),capital,session,family,
+              confirmation_minutes:confirmationMinutes?Number(confirmationMinutes):undefined}}
+            historical={<><label>Historical period<select value={customPeriod?'custom':preset??'custom'} onChange={event=>{
+              const days=Number(event.target.value)
+              if(days){setCustomPeriod(false);setRange({...range,start:istInput(currentMinute-days*86_400_000),end:istInput(currentMinute)})}
+              else setCustomPeriod(true)
+            }}><option value="custom">Custom dates (IST)</option>{[7,30,90,180].map(days=><option key={days} value={days}>Last {days} days</option>)}</select></label></>}
+            sessions={<label>Trading sessions<select value={session} onChange={event=>setSession(event.target.value)}>{['all','Sydney','Tokyo','London','New York'].map(name=>
+              <option key={name} value={name}>{name==='all'?'All four sessions':name}</option>)}</select></label>}
+            balance={<label>Starting balance (USDT)<input type="number" min="1" value={capital} onChange={event=>setCapital(+event.target.value)}/></label>}
+            setup={<label>Signal family<select value={family} onChange={event=>setFamily(event.target.value)}>
+              <option value="both">Breakout + Reversal</option><option value="breakout">Breakout only</option><option value="reversal">Reversal only</option>
+            </select></label>}
+            advancedFields={<>
+              {(['start','end'] as const).map(key=><label key={key}>{key==='start'?'Start (IST)':'End (IST)'}
+                <input type="datetime-local" value={range[key]} onChange={event=>setRange({...range,[key]:event.target.value})}/></label>)}
+              <label>Follow-through confirmation<select value={confirmationMinutes} onChange={event=>setConfirmationMinutes(event.target.value)}>
+                <option value="">Saved strategy setting</option>{[1,5,15].map(minutes=><option key={minutes} value={minutes}>{minutes} min</option>)}
+              </select></label>
+            </>} customDates={customPeriod||!preset}
+            onApplied={filters=>setData(current=>current?{...current,config:{...current.config,...filters}}:current)}/>
+        </div>
+      </>}
+      {(!research||backtestMode==='single')&&<>
+      <div className={research?'research-card research-single':undefined} style={research?undefined:{display:'contents'}}>
+      {research&&<h2>Backtest configuration</h2>}
       <div className="fields backtest-fields">
         {unified&&<><label>Instrument<input value="NCCOGOLD2USD-USDT" readOnly/></label>
           <label>Initial wallet (USDT)<input type="number" min="1" value={capital} onChange={event=>setCapital(+event.target.value)}/></label>
@@ -321,20 +366,23 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
           <label>Candidate profile end<input type="time" value={range.candidateEnd} onChange={e=>setRange({...range,candidateEnd:e.target.value})}/></label>
         </>}
       </div>
-      <div className="actions"><button onClick={()=>setRange({...range,start:istInput(currentMinute-7*86_400_000),end:istInput(currentMinute)})}>Last 7 days</button>
-        <button disabled title="The current history request is limited to seven days">Last 30 days</button>
-        <button disabled title="The current history request is limited to seven days">Last 90 days</button>
-      </div>
-      <details><summary>Advanced validation</summary>
+      <div className="actions">{[7].map(days=>
+        <button key={days} onClick={()=>setRange({...range,start:istInput(currentMinute-days*86_400_000),end:istInput(currentMinute)})}>Last {days} days</button>)}</div>
         {unified&&<label>Follow-through confirmation <select value={confirmationMinutes} onChange={event=>setConfirmationMinutes(event.target.value)}>
           <option value="">Saved strategy setting</option>
           {[1,5,15].map(minutes=><option key={minutes} value={minutes}>{minutes} min</option>)}
+        </select></label>}
+      <details><summary>Advanced validation</summary>
+        {unified&&<label>Paper entry filters <select value={entryFilters} onChange={event=>setEntryFilters(event.target.value)}>
+          <option value="saved">Saved Gold settings</option><option value="on">All filters on</option>
+          <option value="off">All filters off</option>
         </select></label>}
         <label><input type="checkbox" checked={range.holdout} onChange={e=>setRange({...range,holdout:e.target.checked})}/>
           Evaluate from the final third of complete {unified?'UTC days':'strategy windows'}</label>
         <p>Runs saved parameters on the tail of the range. Earlier data is excluded from the evaluated run, and no parameters are fitted.</p>
       </details>
       <button disabled={busy || !range.start || !range.end} onClick={()=>void runReplay()}>{busy?'Loading historical minutes…':'Run backtest'}</button>
+      </div>
       {replay && unified && replay.candles && <><p>{replay.quality?.available}/{replay.quality?.expected} completed minute candles · {replay.funding_status} · {replay.baseline.profile_method}</p>
         <GoldTradingChart rows={replay.candles} run={replay.baseline as ReplayRun & VisualRun} market={replay.market_symbol} cutoff={replay.evaluation_start} initialEquity={replay.baseline.equity_curve[0]}
           summary={{'Initial equity (USDT)':number(replay.baseline.equity_curve[0]),'Ending equity (USDT)':number(replay.baseline.ending_equity),
@@ -364,6 +412,7 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
             </tr>))}</tbody></table></div>
         </details>}
         {replay.candidate && <ReplayDetails title={isNY && range.variants?'Previous completed session':'Candidate window'} run={replay.candidate} zone={zone}/>}</>}
+    </>}
     </>}
   </section>
 }

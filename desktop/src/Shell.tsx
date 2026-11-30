@@ -29,7 +29,7 @@ export function Tabs({items,selected,onChange,label}:{items:string[];selected:st
   </div>
 }
 
-export function Shell({page,navigate,status,children}:{page:string;navigate:(page:string)=>void;status:ReactNode;children:ReactNode}) {
+export function Shell({page,navigate,status,children,research=false}:{research?:boolean;page:string;navigate:(page:string)=>void;status:ReactNode;children:ReactNode}) {
   const [collapsed,setCollapsed] = usePreference('binocular.sidebar',false)
   const palette=useRef<HTMLDialogElement>(null)
   const [query,setQuery]=useState('')
@@ -57,7 +57,7 @@ export function Shell({page,navigate,status,children}:{page:string;navigate:(pag
     window.addEventListener('keydown',shortcut)
     return ()=>window.removeEventListener('keydown',shortcut)
   },[navigate])
-  return <main className={collapsed?'terminal-shell collapsed':'terminal-shell'}>
+  return <main className={['terminal-shell',collapsed&&'collapsed',research&&'research-theme'].filter(Boolean).join(' ')}>
     <aside className="terminal-sidebar">
       <button className="brand terminal-brand" onClick={()=>setCollapsed(!collapsed)} aria-label={collapsed?'Expand sidebar':'Collapse sidebar'} title={collapsed?'Expand sidebar':'Collapse sidebar'}><span>◈</span>{!collapsed && ' BINOCULAR'}</button>
       <nav aria-label="Main navigation">{available.map((item)=><button key={item.name} title={`${item.name} · Option+${modules.indexOf(item)+1}`}

@@ -9,6 +9,7 @@ import {LiquidityMap} from './LiquidityMap'
 import {istStamp} from './backtestTime'
 import {exportCsv} from './exportCsv'
 import './style.css'
+import './researchTheme.css'
 
 const ReplayLab=lazy(()=>import('./ReplayLab'))
 const PaperReset=lazy(()=>import('./PaperReset').then(module=>({default:module.PaperReset})))
@@ -765,7 +766,7 @@ function App() {
   )
   const recentCalls = (chart?.series ?? []).filter(bar=>bar.event).slice(-25).reverse()
   const running = !!state && !['Paused','Emergency stop'].includes(state.status)
-  return <Shell page={pane==='Telegram'?'Notifications':pane} navigate={navigate} status={<>
+  return <Shell research={pane==='Replay'&&unifiedSelected} page={pane==='Telegram'?'Notifications':pane} navigate={navigate} status={<>
     <span><i className={state?.bingx_connected?'status-dot online':'status-dot'}/> BingX · {state?.bingx_connected?'Connected':'Offline'}</span>
     <span className="badge">{state?.mode==='Paper'?'Paper mode':'Scanner mode'}</span>
     <span>Virtual equity <strong>{state?n(state.combined.equity)+' USDT':'—'}</strong></span>
@@ -778,7 +779,7 @@ function App() {
       {serviceUnavailable && <div className="notice" role="status">Reconnecting to the local backend…</div>}
       {!state && !error && !serviceUnavailable && <div className="notice" role="status">Loading the local terminal…</div>}
       {pane==='Liquidity map' && state && <LiquidityMap symbols={state.watchlist.symbols} initialSymbol={symbol} initialInterval={interval} request={api}/>}
-      {pane==='Replay' && <div className="actions"><label>Backtest strategy <select value={strategyView} onChange={event=>{setStrategyView(event.target.value);setReplaySelection(value=>value+1)}}>
+      {pane==='Replay' && <div className={unifiedSelected?'research-strategy-picker':'actions'}><label>Backtest strategy <select value={strategyView} onChange={event=>{setStrategyView(event.target.value);setReplaySelection(value=>value+1)}}>
         <option value="binocular">Binocular</option><option value="gold_unified">Unified Gold</option>
       </select></label></div>}
       {pane==='Replay' && !unifiedSelected && <Suspense fallback={<p>Loading Replay Lab…</p>}>

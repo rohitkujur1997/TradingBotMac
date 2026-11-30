@@ -597,12 +597,28 @@ class GoldPaper:
             return {key: signal[key] for key in ("session_id", "session_name", "session_local_date", "family", "signal_id", "side")
                     if key in signal}
 
+        filters = dict(enforce_min_net_rr=config.enforce_min_net_rr if unified else True,
+                       require_positive_net_reward=config.require_positive_net_reward if unified else True)
+        enforce_session_limit = config.enforce_session_risk_limit if unified else True
+
+        def annotate_filter_warnings(cost):
+            checks = (
+                ("Minimum net R:R", cost.get("net_rr") is not None and cost["net_rr"] < config.min_reward_risk,
+                 filters["enforce_min_net_rr"]),
+                ("Positive net reward", cost.get("net_reward", 1) <= 0,
+                 filters["require_positive_net_reward"]),
+                ("Session trade count limit", state["trades"] >= config.max_trades, enforce_session_limit),
+            )
+            cost["entry_filter_warnings"] = [label for label, fails, _ in checks if fails]
+            cost["bypassed_entry_filters"] = [label for label, fails, enabled in checks if fails and not enabled]
+
         def signal_diagnostics(signal, intended):
             costs = config.model_dump(mode="json")
             estimate = entry_economics(side=signal["side"], intended=intended,
                 fill=cls.fill(intended, signal["side"], costs), stop=signal["stop"], target=signal["target"],
                 fee_rate=config.fee_bps / 10_000, slip_bps=config.slippage_bps, spread_bps=config.spread_bps,
                 min_net_rr=config.min_reward_risk)
+            estimate.update(filters)
             estimate["estimated_from_signal_close"] = True
             estimate["reference_entry_estimate"] = estimate.pop("evaluated_entry")
             return estimate
@@ -614,7 +630,7 @@ class GoldPaper:
                         item["diagnostics"] = diagnostics
                         break
 
-        def execute(signal, eligible, execution=None):
+        def execute(signal, eligible, execution=None, market_diagnostics=None):
             entry_time = execution.quote.time if execution else candle.end
             equity = state["start_balance"] + state["realized"]
             remaining_loss = state.get("day_open_equity", state["start_balance"]) * config.daily_loss_fraction + state["daily"]
@@ -627,6 +643,11 @@ class GoldPaper:
                 stop=stop, target=target, fee_rate=fee_rate, slip_bps=config.slippage_bps,
                 spread_bps=config.spread_bps, min_net_rr=config.min_reward_risk,
                 quote=execution.quote if execution else None, kind=execution.kind if execution else "LEGACY")
+            if market_diagnostics is not None:
+                economics.update(market_diagnostics)
+            economics.update(filters)
+            if unified:
+                annotate_filter_warnings(economics)
             update_confirmation(signal, economics)
             risk, reward = economics["net_risk"], economics["net_reward"]
             signal_link = entry_link(signal) if unified or state.get("visual") else {}
@@ -639,7 +660,7 @@ class GoldPaper:
                        stop=stop, target=target, net_reward_per_unit=reward,
                        net_risk_per_unit=risk, **signal_link, **diagnostics)
 
-            rejection = economics_rejection(economics)
+            rejection = economics_rejection(economics, **filters)
             if getattr(config, "observation_only", False):
                 skip("Observation mode", code="OBSERVATION_MODE")
             elif not eligible:
@@ -652,7 +673,12 @@ class GoldPaper:
                 skip("Economic news blackout")
             elif unified and state.get("daily_locked"):
                 skip("Daily loss lockout")
-            elif state["trades"] >= config.max_trades or min(equity, remaining_loss) <= 0:
+            elif unified and remaining_loss <= 0:
+                skip("Account daily loss budget exhausted")
+            elif unified and equity <= 0:
+                skip("No paper equity available", code="INSUFFICIENT_MARGIN")
+            elif ((enforce_session_limit and state["trades"] >= config.max_trades)
+                  or (not unified and min(equity, remaining_loss) <= 0)):
                 skip("Session risk limit")
             elif rejection:
                 code, reason = rejection
@@ -696,13 +722,15 @@ class GoldPaper:
                     entry_event = events[-1]
                     state["position"]["trade_execution_cost"] = sum(entry_event[key] for key in ("fee","spread","slippage"))
                     state["position"]["isolated_funding_pnl"] = 0.
+                    state["position"]["entry_diagnostics"] = economics
                 state["trades"] += 1
 
         def attempt(signal, executable, now, intended, confirmed):
             protection = EntryProtection(
                 max_deviation_bps=None, max_atr_deviation=0,
                 max_spread_bps=config.max_entry_spread_bps, max_slippage_bps=config.max_entry_slippage_bps,
-                min_net_rr=config.min_reward_risk, max_age_ms=30_000, quote_age_ms=config.quote_age_ms)
+                min_net_rr=config.min_reward_risk, max_age_ms=30_000, quote_age_ms=config.quote_age_ms,
+                **filters)
             diagnostics = signal_diagnostics(signal, intended)
             window_open = any(window["id"] == signal.get("session_id") and now < window["end"]
                               for window in config.windows(now))
@@ -710,25 +738,58 @@ class GoldPaper:
                 record("Entry expired", reason_code="STALE_SIGNAL", price=intended, reason="Session ended",
                        diagnostics=diagnostics, execution_policy="MARKET", **entry_link(signal))
                 return
+            def market_target(fill, mid):
+                side, stop, original = signal["side"], signal["stop"], signal["target"]
+                initial_risk = side * (intended - stop)
+                # Reprice only a previously valid setup, within one original R past its target.
+                if initial_risk <= 0 or side * (original - intended) <= 0:
+                    diagnostics["target_adjustment_block"] = "The original setup had invalid stop or target geometry."
+                    return None
+                if side * (fill - original) > initial_risk:
+                    diagnostics["target_adjustment_block"] = "The quote moved more than one original risk distance beyond the target."
+                    return None
+                target = fill + side * config.target_r * side * (fill - stop)
+                if signal.get("family") == "reversal":
+                    levels = signal.get("levels") or {}
+                    edge = levels.get("vah" if side == 1 else "val")
+                    if edge is None:
+                        diagnostics["target_adjustment_block"] = "The originating session value-area edge is unavailable."
+                        return None
+                    target = min(target, edge) if side == 1 else max(target, edge)
+                    reason = "Original POC crossed at the quote; Target R fallback bounded by the session value area"
+                else:
+                    reason = "Original breakout target crossed at the quote; Target R recalculated from the market fill"
+                if target > 0 and min(side * (target - fill), side * (target - mid)) > 0:
+                    return target, reason
+                diagnostics["target_adjustment_block"] = "No directional target remains within the permitted setup range."
+                return None
+
             result, reason = decide_entry("MARKET", executable, now=now, confirmed=confirmed,
                 side=signal["side"], intended=intended, stop=signal["stop"], target=signal["target"],
                 slippage_bps=config.slippage_bps, fee_bps=config.fee_bps,
                 exit_adverse=adverse_fraction(config.slippage_bps, config.spread_bps),
                 boundary=signal.get("boundary"), protection=protection,
-                diagnostics=diagnostics, diagnostic_cost_bps=(config.slippage_bps, config.spread_bps))
+                diagnostics=diagnostics, diagnostic_cost_bps=(config.slippage_bps, config.spread_bps),
+                adjust_market_target=market_target)
+            if "evaluated_entry" in diagnostics:
+                annotate_filter_warnings(diagnostics)
             update_confirmation(signal, diagnostics)
             if result:
-                execute(signal, True, result)
+                adjusted = diagnostics.get("adjusted_target")
+                if adjusted is not None:
+                    signal = {**signal, "target": adjusted}
+                execute(signal, True, result, diagnostics)
                 return
             code = execution_reason_code(reason)
             code = {"QUOTE_UNAVAILABLE": "MARKET_UNAVAILABLE", "INVALID_QUOTE": "MARKET_UNAVAILABLE",
                     "STALE_QUOTE": "STALE_MARKET_QUOTE"}.get(code, code)
             if "evaluated_entry" in diagnostics and code in ("NET_RR_BELOW_MINIMUM", "SIGNAL_INVALIDATED"):
-                rejection = economics_rejection(diagnostics)
+                rejection = economics_rejection(diagnostics, **filters)
                 if rejection and (code == "NET_RR_BELOW_MINIMUM" or rejection[0].startswith("INVALID_")):
                     code, reason = rejection
-            record("Entry skipped", price=intended, stop=signal["stop"], target=signal["target"],
+            record("Entry skipped", price=intended, stop=signal["stop"], target=diagnostics["target"],
                    reason=reason, reason_code=code, diagnostics=diagnostics,
+                   detail=diagnostics.get("target_adjustment_block"),
                    execution_policy="MARKET", **entry_link(signal))
 
         if unified:
@@ -795,7 +856,8 @@ class GoldPaper:
                        **{key: position[key] for key in ("session_id", "session_name", "session_local_date", "family", "signal_id", "execution_policy") if key in position},
                        **(dict(protection=position.get("protection"), stop=stop, target=target, entry_fill=position["fill"],
                                gross_pnl=side * quantity * (fill - position["fill"]),
-                               trade_execution_cost=position.get("trade_execution_cost")) if unified else {}),
+                               trade_execution_cost=position.get("trade_execution_cost"),
+                               diagnostics=position.get("entry_diagnostics")) if unified else {}),
                        entry_id=position["entry_id"], trade_pnl=position["trade_pnl"])
                 if fraction:
                     position["quantity"] -= quantity

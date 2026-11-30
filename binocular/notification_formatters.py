@@ -67,6 +67,9 @@ def mac_gold_notification(row):
     def profile_values(profile):
         return " | ".join(filter(None, (level(key.upper(), profile.get(key)) for key in ("vah", "poc", "val"))))
 
+    costs = row.get("diagnostics") or {}
+    ratios = " · ".join(f"{label} 1:{costs[key]:.2f}" for label, key in
+                           (("Gross R:R", "gross_rr"), ("Net R:R", "net_rr")) if costs.get(key) is not None)
     lines = []
     if kind in ("Startup synchronized", "Connection restored", "Data unavailable") and "active_sessions" in row:
         sessions = row["active_sessions"]
@@ -78,10 +81,13 @@ def mac_gold_notification(row):
             lines = [row.get("reason", "No active Gold sessions")]
     elif kind == "Entry":
         lines = [level("Entry", row.get("fill")),
-                 " | ".join(filter(None, (level("SL", row.get("stop")), level("TP", row.get("target")))))]
+                 " | ".join(filter(None, (level("SL", row.get("stop")), level("TP", row.get("target"))))), ratios]
     elif kind in ("Target", "Stop", "Partial", "Early exit", "Manual close"):
         pnl = row.get("pnl") if kind == "Partial" else row.get("trade_pnl", row.get("pnl"))
-        lines = [f"Net P&L {pnl:+.2f} USDT" if pnl is not None else "", level("Exit", row.get("fill"))]
+        lines = [f"Net P&L {pnl:+.2f} USDT" if pnl is not None else "",
+                 " | ".join(filter(None, (level("Entry", row.get("entry_fill")), level("Exit", row.get("fill"))))),
+                 " | ".join(filter(None, (level("SL", row.get("stop")), level("TP", row.get("target"))))),
+                 ratios]
     elif kind == "Profile frozen":
         levels = row.get("levels") or row
         lines = [level("VAH", levels.get("vah")),
@@ -94,6 +100,11 @@ def mac_gold_notification(row):
             lines.append(f"Reference: {reference}")
     else:
         lines = [level("Signal", row.get("price")), row.get("reason", "")]
+    if kind in ("Entry", "Target", "Stop", "Partial", "Early exit", "Manual close") and row.get("quantity") is not None:
+        lines.append(f"Size {row['quantity']:.4f}")
+    if kind == "Entry skipped":
+        lines.extend(filter(None, (level("Evaluated entry", costs.get("evaluated_entry")),
+                                  level("SL", row.get("stop")), level("TP", row.get("target")))))
     subtitle = " · ".join(filter(None, (session, family, side if kind != "Entry" else "", mode)))
     return f"{icon} Gold · {heading}", subtitle, "\n".join(filter(None, lines))
 
@@ -135,7 +146,7 @@ def telegram_gold_text(row):
                 lines.append(f"Previous reference profile: {ref['name']} {ref['local_date']}")
             lines.extend(f"{label}{key.upper()}: {source[key]:.{precision}f}" for key in ("vah","poc","val"))
     costs = row.get("diagnostics") or {}
-    entry = row.get("fill") if kind == "Entry" else row.get("entry_fill", costs.get("signal_price", row.get("price") if kind in ("Confirmed","Entry skipped") else None))
+    entry = row.get("fill") if kind == "Entry" else row.get("entry_fill", costs.get("evaluated_entry", costs.get("signal_price", row.get("price") if kind in ("Confirmed","Entry skipped") else None)))
     values = (("Entry",entry,precision), ("Exit",row.get("fill") if kind in ("Target","Stop","Early exit","Manual close","Partial") else None,precision),
               ("Stop Loss",row.get("stop",costs.get("stop")),precision), ("Take Profit",row.get("target",costs.get("target")),precision),
               ("Quantity",row.get("quantity"),4), ("Margin",row.get("margin"),2), ("Leverage",row.get("leverage"),1),
@@ -146,7 +157,7 @@ def telegram_gold_text(row):
             lines.append(f"{label}: {amount:+.{digits}f} USDT" if label.endswith("P&L")
                          else f"{label}: {amount:.{digits}f}")
     lines.extend(f"{label}: 1:{costs[key]:.2f}" for label,key in (
-        ("Gross R:R","gross_rr"),("Net R:R","net_rr"),("Required R:R","min_net_rr")) if costs.get(key) is not None)
+        ("Gross R:R","gross_rr"),("Net R:R","net_rr"),("Required R:R","min_net_rr")) if costs.get(key) is not None and (key != "min_net_rr" or costs.get("enforce_min_net_rr", True)))
     if kind == "Entry skipped":
         lines.append("⚠️ Entry skipped")
     if kind == "Entry":
