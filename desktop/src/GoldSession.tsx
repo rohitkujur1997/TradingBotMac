@@ -2,6 +2,7 @@ import {IstDateTime} from './IstDateTime'
 import {istInput,istStamp} from './backtestTime'
 import {SessionMonitor,type Session} from './Portfolios'
 import {GoldReplay,type HistoricalCandle,type VisualRun} from './GoldReplay'
+import {EntryDiagnostics,type EntryAudit} from './EntryDiagnostics'
 import {exportCsv} from './exportCsv'
 import {EquityCurve} from './AnalysisControls'
 import {useEffect, useRef, useState} from 'react'
@@ -10,7 +11,7 @@ import {CandlestickSeries, createChart, createSeriesMarkers, type IChartApi, typ
 type Request = <T>(path:string, method?:string, body?:unknown, signal?:AbortSignal)=>Promise<T>
 type Settings = Record<string, string|number|boolean>
 type Candle = {start:number;interval:number; open:number; high:number; low:number; close:number}
-type Audit = {id:string; time:number; kind:string; side?:number; pnl?:number; price?:number; fill?:number; fee?:number; slippage?:number; spread?:number; reason?:string; stop?:number; target?:number; quantity?:number; trade_pnl?:number}
+type Audit = EntryAudit & {id:string; signal_id?:string; time:number; kind:string; side?:number; pnl?:number; price?:number; fill?:number; fee?:number; slippage?:number; spread?:number; reason?:string; stop?:number; target?:number; quantity?:number; trade_pnl?:number}
 type Profile = {val:number;vah:number;poc:number}
 type SessionWindow = Session & {developing?:Profile;previous_same?:{start:number;levels:Profile};
   previous_chronological?:{name:string;start:number;levels:Profile}}
@@ -87,16 +88,22 @@ function GoldChart({data,zone}:{data:GoldState;zone:string}) {
 }
 
 function AuditTable({events,zone,highlighted}:{events:Audit[];zone:string;highlighted?:string}) {
-  return <div className="table-wrap"><table><thead><tr>
+  const [selected,setSelected]=useState<string>()
+  const inspected=events.find(event=>event.id===(selected??highlighted))
+  const decision=inspected?.kind==='Confirmed'&&inspected.signal_id
+    ?events.find(event=>event.signal_id===inspected.signal_id&&['Entry','Entry skipped','Entry pending','Entry expired'].includes(event.kind))
+    :undefined
+  return <>{inspected&&<EntryDiagnostics event={decision??inspected}/>}<div className="table-wrap"><table><thead><tr>
     {['Time','Event','Side','Quantity','Price','Fill','Stop','Target','P&L','Trade P&L','Fee','Slippage','Spread','Reason'].map(label=><th key={label}>{label}</th>)}
   </tr></thead><tbody>{events.map(event=><tr key={event.id} className={event.id===highlighted?'notification-highlight':undefined}
     ref={event.id===highlighted?node=>{if(node)node.scrollIntoView({block:'nearest'})}:undefined}>
-    <td>{timestamp(event.time,zone)}</td><td>{event.kind}</td><td>{event.side===1?'Long':event.side===-1?'Short':'—'}</td>
+    <td>{timestamp(event.time,zone)}</td><td>{(event.diagnostics||event.net_risk_per_unit!=null||event.reason_code)?
+      <button aria-pressed={inspected?.id===event.id} onClick={()=>setSelected(event.id)}>{event.kind}</button>:event.kind}</td><td>{event.side===1?'Long':event.side===-1?'Short':'—'}</td>
     <td>{number(event.quantity)}</td><td>{number(event.price)}</td><td>{number(event.fill)}</td>
     <td>{number(event.stop)}</td><td>{number(event.target)}</td><td>{number(event.pnl)}</td>
     <td>{number(event.trade_pnl)}</td><td>{number(event.fee)}</td>
     <td>{number(event.slippage)}</td><td>{number(event.spread)}</td><td>{event.reason ?? '—'}</td>
-  </tr>)}</tbody></table></div>
+  </tr>)}</tbody></table></div></>
 }
 
 function ReplayDetails({run,title,zone}:{run:ReplayRun;title:string;zone:string}) {

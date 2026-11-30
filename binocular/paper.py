@@ -5,7 +5,8 @@ from math import isfinite
 import sqlite3
 
 from .domain import Candle
-from .entry import EntryProtection, POLICIES, Quote, decide_entry, may_wait
+from .entry import (EntryProtection, POLICIES, Quote, decide_entry, economics_rejection,
+                    entry_economics, execution_reason_code, may_wait)
 from .gold import morning_direction
 from .gold_unified import paper_quantity
 from .portfolio import BINOCULAR, GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED, performance
@@ -534,6 +535,22 @@ class GoldPaper:
             return {key: signal[key] for key in ("session_id", "session_name", "family", "signal_id", "side")
                     if key in signal}
 
+        def signal_diagnostics(signal, intended):
+            side = signal["side"]
+            gross_risk = side * (intended - signal["stop"])
+            gross_reward = side * (signal["target"] - intended)
+            return dict(signal_price=intended, intended_entry=intended, side=side,
+                        stop=signal["stop"], target=signal["target"], min_net_rr=config.min_reward_risk,
+                        gross_risk=gross_risk, gross_reward=gross_reward,
+                        gross_rr=gross_reward / gross_risk if gross_risk > 0 else None)
+
+        def update_confirmation(signal, diagnostics):
+            if unified and signal.get("signal_id"):
+                for item in reversed(events):
+                    if item["kind"] == "Confirmed" and item.get("signal_id") == signal["signal_id"]:
+                        item["diagnostics"] = diagnostics
+                        break
+
         def execute(signal, eligible, execution=None):
             entry_time = execution.quote.time if execution else candle.end
             equity = state["start_balance"] + state["realized"]
@@ -541,21 +558,27 @@ class GoldPaper:
             side, stop, target = signal["side"], signal["stop"], signal["target"]
             costs = config.model_dump(mode="json")
             fill = execution.price if execution else cls.fill(candle.close, side, costs)
-            stop_fill, target_fill = (cls.fill(price, -side, costs) for price in (stop, target))
             fee_rate = config.fee_bps / 10_000
-            risk = side * (fill - stop_fill) + fee_rate * (fill + stop_fill)
-            reward = side * (target_fill - fill) - fee_rate * (fill + target_fill)
-            signal_link = {key: signal[key] for key in ("session_id", "session_name", "family", "signal_id", "side")
-                           if key in signal} if state.get("visual") or execution else {}
-            def skip(reason, detail=None):
-                record("Entry skipped", reason=reason, detail=detail, price=candle.close,
-                       stop=stop, target=target, net_reward_per_unit=reward,
-                       net_risk_per_unit=risk, **signal_link)
+            economics = entry_economics(
+                side=side, intended=execution.intended if execution else candle.close, fill=fill,
+                stop=stop, target=target, fee_rate=fee_rate, slip_bps=config.slippage_bps,
+                spread_bps=config.spread_bps, min_net_rr=config.min_reward_risk,
+                quote=execution.quote if execution else None, kind=execution.kind if execution else "LEGACY")
+            update_confirmation(signal, economics)
+            risk, reward = economics["net_risk"], economics["net_reward"]
+            signal_link = entry_link(signal) if unified or state.get("visual") else {}
 
+            def skip(reason, detail=None, *, code="RISK_LIMIT_EXCEEDED"):
+                diagnostics = dict(reason_code=code, diagnostics=economics) if unified else {}
+                record("Entry skipped", reason=reason, detail=detail, price=economics["signal_price"],
+                       stop=stop, target=target, net_reward_per_unit=reward,
+                       net_risk_per_unit=risk, **signal_link, **diagnostics)
+
+            rejection = economics_rejection(economics)
             if getattr(config, "observation_only", False):
-                skip("Observation mode")
+                skip("Observation mode", code="OBSERVATION_MODE")
             elif not eligible:
-                skip("Historical or stale confirmation")
+                skip("Historical or stale confirmation", code="STALE_SIGNAL")
             elif entry_time < state.get("cooldown_until", 0):
                 skip("Loss cooldown active")
             elif equity <= (state["start_balance"] + state.get("peak_realized", 0)) * (1 - config.max_drawdown):
@@ -566,29 +589,29 @@ class GoldPaper:
                 skip("Daily loss lockout")
             elif state["trades"] >= config.max_trades or min(equity, remaining_loss) <= 0:
                 skip("Session risk limit")
-            elif min(stop, target) <= 0 or side * (fill - stop) <= 0 or min(risk, reward) <= 0:
-                if min(stop, target) <= 0 or side * (fill - stop) <= 0 or risk <= 0:
-                    detail = "Protective stop is invalid for the modeled entry"
-                elif side * (target - fill) <= 0:
-                    detail = "Target is already at or beyond the entry in the wrong direction"
+            elif rejection:
+                code, reason = rejection
+                if unified or code == "NET_RR_BELOW_MINIMUM":
+                    skip(reason, code=code)
                 else:
-                    detail = "The target leaves no positive reward after modeled trading costs"
-                skip("Invalid stop or nonpositive net reward", detail)
-            elif reward / risk < config.min_reward_risk:
-                skip("Net reward-to-risk below configured minimum")
+                    skip("Invalid stop or nonpositive net reward", reason)
             else:
-                quantity = min(equity * config.risk_fraction / risk, remaining_loss / risk,
-                               equity * config.leverage * getattr(config, "margin_fraction", 1) / fill)
+                margin_quantity = equity * config.leverage * getattr(config, "margin_fraction", 1) / fill
+                quantity = min(equity * config.risk_fraction / risk, remaining_loss / risk, margin_quantity)
                 if execution:
                     quantity = min(quantity, execution.max_quantity)
                 if unified:
                     quantity = paper_quantity(quantity, fill, contract)
                     if not quantity:
-                        skip("BingX paper order minimum or sizing terms unavailable")
+                        if contract and not paper_quantity(margin_quantity, fill, contract):
+                            skip("Available paper margin cannot meet the exchange order minimum", code="INSUFFICIENT_MARGIN")
+                        else:
+                            skip("BingX paper order minimum or sizing terms unavailable", code="INVALID_POSITION_SIZE")
                         return
                 fee = fill * quantity * fee_rate
                 record("Entry", at=entry_time, fill=fill, price=execution.intended if execution else candle.close,
                        side=side, quantity=quantity, **(execution.audit() if execution else {}),
+                       **(dict(diagnostics=economics) if unified else {}),
                        **{key: signal[key] for key in ("session_id", "session_name", "family", "signal_id") if key in signal},
                        stop=stop, target=target, initial_risk=quantity*risk, fee=fee, pnl=-fee,
                        slippage=quantity * (abs(fill-(execution.quote.ask if side == 1 else execution.quote.bid))
@@ -611,27 +634,43 @@ class GoldPaper:
             window_open = any(window["id"] == signal.get("session_id") and now < window["end"]
                               for window in config.windows(now))
             if not window_open or now - pending["confirmed"] > protection.max_age_ms:
-                record("Entry expired", price=pending["intended"], reason="Signal lifetime or session ended",
-                       **entry_link(signal))
+                record("Entry expired", reason_code="STALE_SIGNAL", price=pending["intended"], reason="Signal lifetime or session ended",
+                       diagnostics=signal_diagnostics(signal, pending["intended"]), **entry_link(signal))
                 return
+            diagnostics = signal_diagnostics(signal, pending["intended"])
             result, reason = decide_entry(policy, executable, now=now, confirmed=pending["confirmed"],
                 side=signal["side"], intended=pending["intended"], stop=signal["stop"],
                 target=signal["target"], slippage_bps=config.slippage_bps, fee_bps=config.fee_bps,
                 exit_adverse=adverse_fraction(config.slippage_bps, config.spread_bps),
-                atr=pending["atr"], boundary=signal.get("boundary"), protection=protection, waiting=pending["waiting"])
+                atr=pending["atr"], boundary=signal.get("boundary"), protection=protection, waiting=pending["waiting"],
+                diagnostics=diagnostics, diagnostic_cost_bps=(config.slippage_bps, config.spread_bps))
+            update_confirmation(signal, diagnostics)
+            if not result:
+                code = execution_reason_code(reason)
+                if reason in ("Net reward-to-risk below execution minimum", "Signal invalidated at executable quote"):
+                    if "evaluated_entry" in diagnostics:
+                        rejected = economics_rejection(diagnostics)
+                        if rejected and (reason.startswith("Net reward") or rejected[0].startswith("INVALID_")):
+                            code, message = rejected
+                        else:
+                            message = reason
+                    else:
+                        message = reason
+                else:
+                    message = reason
             if result:
                 execute(signal, True, result)
             elif may_wait(policy, reason):
                 state["pending_entry"] = dict(pending, waiting=True)
-                record("Entry pending", price=pending["intended"], reason=reason, **entry_link(signal))
+                record("Entry pending", price=pending["intended"], reason=message, reason_code=code, diagnostics=diagnostics, **entry_link(signal))
             else:
-                record("Entry skipped", price=pending["intended"], reason=reason, **entry_link(signal))
+                record("Entry skipped", price=pending["intended"], reason=message, reason_code=code, diagnostics=diagnostics, **entry_link(signal))
 
         pending = state.pop("pending_entry", None)
         if pending and not position:
             if not contiguous or not eligible:
-                record("Entry expired", price=pending["intended"], reason="Entry recovery unavailable or stale",
-                       **entry_link(pending["signal"]))
+                record("Entry expired", reason_code="STALE_SIGNAL", price=pending["intended"], reason="Entry recovery unavailable or stale",
+                       diagnostics=signal_diagnostics(pending["signal"], pending["intended"]), **entry_link(pending["signal"]))
             elif historical:
                 attempt(pending, Quote.historical(candle.open, candle.start, config.spread_bps), candle.start)
                 position = state.get("position")
@@ -713,10 +752,21 @@ class GoldPaper:
                 record("Daily loss lockout")
             signals, signal = config.evaluate(state, candle, contiguous)
             for item in signals:
+                if item["kind"] == "Confirmed":
+                    signal_id = item.get("signal_id") or f"{item['session_id']}:{candle.end}:{item['family']}"
+                    item.update(signal_id=signal_id, diagnostics=signal_diagnostics(item, item["price"]))
+                elif item["kind"] == "Entry skipped":
+                    item.update(reason_code="RISK_LIMIT_EXCEEDED",
+                                diagnostics=signal_diagnostics(item, item["price"]))
+                if item["kind"] == "Confirmed":
+                    if signal and item["session_id"] == signal["session_id"]:
+                        signal["signal_id"] = signal_id
                 record(**item)
             if position or state.get("position") or state.get("pending_entry"):
-                if signal and state.get("visual"):
-                    record("Entry skipped", reason="Position already open", price=candle.close, **signal)
+                if signal:
+                    reason = "Position already open" if position or state.get("position") else "Another entry is pending"
+                    record("Entry skipped", reason=reason, reason_code="RISK_LIMIT_EXCEEDED", price=candle.close,
+                           diagnostics=signal_diagnostics(signal, candle.close), **signal)
                 return events
         else:
             signal = None

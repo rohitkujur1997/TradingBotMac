@@ -1,10 +1,11 @@
 import {useEffect,useMemo,useRef,useState} from 'react'
 import {CandlestickSeries,HistogramSeries,LineSeries,LineStyle,TickMarkType,createChart,createSeriesMarkers,type Time,type UTCTimestamp,type ISeriesApi} from 'lightweight-charts'
 import {exportCsv} from './exportCsv'
+import {EntryDiagnostics,type EntryAudit} from './EntryDiagnostics'
 import {istStamp} from './backtestTime'
 
 type Levels = {val:number;vah:number;poc:number}
-export type HistoricalEvent = {id:string;time:number;kind:string;session_id?:string;session_name?:string;signal_id?:string;entry_id?:string;
+export type HistoricalEvent = EntryAudit & {id:string;time:number;kind:string;session_id?:string;session_name?:string;signal_id?:string;entry_id?:string;
   family?:string;side?:number;reason?:string;price?:number;fill?:number;quantity?:number;stop?:number;target?:number;
   pnl?:number;trade_pnl?:number;fee?:number;initial_risk?:number;range_high?:number;range_low?:number;
   confirmation_time?:number;execution_type?:string;execution_source?:string;intended_entry?:number;delay_ms?:number;entry_deviation_bps?:number;entry_slippage_bps?:number;
@@ -279,6 +280,9 @@ export function GoldReplay({rows,run,market,cutoff,summary,initialEquity}:{rows:
   const pageRows=history.slice(page*25,(page+1)*25)
   return <section className="gold-replay">
     <h3>{market} historical chart</h3>
+    {mode==='completed'&&<p>Backtest fills <strong>{visible.filter(event=>event.kind==='Entry').length}</strong> ·
+      {' '}Skipped entries <strong>{visible.filter(event=>event.kind==='Entry skipped').length}</strong>.
+      {' '}Market entries use the next minute’s opening price with modeled costs and entry limits.</p>}
     <dl className="levels replay-pnl">
       <div><dt>Net P&L (mark-to-market)</dt><dd className={pnlClass(net)}>{pnlText(net)}</dd></div>
       <div><dt>Realized P&L</dt><dd className={pnlClass(realized)}>{pnlText(realized)}</dd></div>
@@ -342,6 +346,9 @@ export function GoldReplay({rows,run,market,cutoff,summary,initialEquity}:{rows:
           {date.format(event.time)} IST · Stop adjusted to {price(event.stop)} {event.reason}</p>)}
       </>}
       {selectedEvent.levels&&<p>VAH {price(selectedEvent.levels.vah)} · VAL {price(selectedEvent.levels.val)} · POC {price(selectedEvent.levels.poc)} · {selectedEvent.context?.direction??'Context unavailable'} · {selectedEvent.signal_interval}</p>}
+      <EntryDiagnostics event={selectedEvent.kind==='Confirmed'
+        ?[...detail].reverse().find(event=>['Entry','Entry skipped','Entry pending','Entry expired'].includes(event.kind))??selectedEvent
+        :selectedEvent}/>
     </div>}
     <div className="actions replay-toolbar">
       <button aria-pressed={view==='signals'} onClick={()=>{setView('signals');setPage(0)}}>Signals</button>
@@ -362,7 +369,7 @@ export function GoldReplay({rows,run,market,cutoff,summary,initialEquity}:{rows:
         const exit=exits.get(event.id)
         return <tr key={event.id}><td><button onClick={()=>pick(event)}>{date.format(event.time)}</button></td>
           <td>{event.session_name} {sessionDate(event.session_id)}</td><td>{event.family} {side(event.side)}</td><td>{event.execution_type?event.execution_type+' fill':event.kind}</td>
-          <td>{price(event.fill??event.price)}</td><td>{price(event.stop)}</td><td>{price(event.target)}</td>
+          <td>{price(event.fill??event.price)}</td><td>{price(event.stop??event.diagnostics?.stop)}</td><td>{price(event.target??event.diagnostics?.target)}</td>
           <td>{exit?`${exit.kind} · ${price(exit.fill)}`:'—'}</td><td className={exit?.trade_pnl==null?undefined:pnlClass(exit.trade_pnl)}>{exit?.trade_pnl==null?'—':pnlText(exit.trade_pnl)}</td><td>{event.reason??'—'}</td></tr>
       })}</tbody></table></div>
     {!history.length&&<p>No matching events in the displayed period.</p>}

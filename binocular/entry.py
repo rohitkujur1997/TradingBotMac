@@ -64,8 +64,11 @@ class Execution:
 
 
 def decide_entry(policy, quote, *, now, confirmed, side, intended, stop, target, slippage_bps,
-                 fee_bps, exit_adverse, atr=None, boundary=None, protection=EntryProtection(), waiting=False):
+                 fee_bps, exit_adverse, atr=None, boundary=None, protection=EntryProtection(), waiting=False, diagnostics=None, diagnostic_cost_bps=(0, 0)):
     """Return a single estimated fill or an explicit reason. Never move strategy levels."""
+    if diagnostics is not None and quote is not None:
+        diagnostics.update(bid=quote.bid if isfinite(quote.bid) else None,
+                           ask=quote.ask if isfinite(quote.ask) else None, quote_time=quote.time)
     if not 0 <= now - confirmed <= protection.max_age_ms:
         return None, "Signal expired"
     if quote is None:
@@ -76,23 +79,32 @@ def decide_entry(policy, quote, *, now, confirmed, side, intended, stop, target,
         return None, "Invalid executable quote"
     market = quote.ask if side == 1 else quote.bid
     mid = (quote.bid + quote.ask) / 2
+    limit = policy == "LIMIT" or (policy == "SMART_HYBRID" and waiting)
+    adverse = 0 if limit else slippage_bps
+    fill = intended if limit else market * (1 + side * adverse / 10_000)
+    if diagnostics is not None:
+        slip_bps, spread_bps = diagnostic_cost_bps
+        diagnostics.update(entry_economics(side=side, intended=intended, fill=fill, stop=stop, target=target,
+            fee_rate=fee_bps / 10_000, slip_bps=slip_bps, spread_bps=spread_bps,
+            min_net_rr=protection.min_net_rr, quote=quote, kind="LIMIT" if limit else "MARKET"))
     if side * (mid - stop) <= 0 or side * (target - mid) <= 0 or (
             boundary is not None and side * (mid - boundary) <= 0):
         return None, "Signal invalidated at executable quote"
     if (quote.ask - quote.bid) / mid * 10_000 > protection.max_spread_bps:
         return None, "Spread too high"
-    limit = policy == "LIMIT" or (policy == "SMART_HYBRID" and waiting)
     if limit and side * (market - intended) > 0:
         return None, "Waiting for valid retest"
     if not limit and slippage_bps > protection.max_slippage_bps:
         return None, "Estimated slippage too high"
-    adverse = 0 if limit else slippage_bps
-    fill = intended if limit else market * (1 + side * adverse / 10_000)
     if boundary is not None and side * (fill - boundary) <= 0:
         return None, "Signal invalidated at estimated fill"
     deviation = side * (fill - intended)
-    if deviation > intended * protection.max_deviation_bps / 10_000 or (
-            atr is not None and atr > 0 and deviation > atr * protection.max_atr_deviation):
+    price_cap = intended * protection.max_deviation_bps / 10_000
+    atr_cap = atr * protection.max_atr_deviation if atr is not None and atr > 0 else None
+    if diagnostics is not None:
+        diagnostics.update(adverse_entry_deviation=deviation, price_deviation_cap=price_cap,
+                           atr_deviation_cap=atr_cap)
+    if deviation > price_cap or (atr_cap is not None and deviation > atr_cap):
         return None, "Adverse entry deviation too high"
     stop_fill, target_fill = (level * (1 - side * exit_adverse) for level in (stop, target))
     fee = fee_bps / 10_000
@@ -111,3 +123,76 @@ def may_wait(policy, reason):
         "Waiting for valid retest", "Adverse entry deviation too high", "Spread too high",
         "Estimated slippage too high", "Net reward-to-risk below execution minimum",
     )
+
+
+def entry_economics(*, side, intended, fill, stop, target, fee_rate, slip_bps, spread_bps,
+                    min_net_rr, quote=None, kind="LEGACY"):
+    """Price and round-trip cost estimates in USDT per base-asset unit."""
+    if side not in (1, -1):
+        raise ValueError("Expected numeric long (+1) or short (-1) direction")
+    exit_adverse = (slip_bps + spread_bps / 2) / 10_000
+    stop_fill = stop * (1 - side * exit_adverse)
+    target_fill = target * (1 - side * exit_adverse)
+    entry_fee = fill * fee_rate
+    target_fee = target_fill * fee_rate
+    stop_fee = stop_fill * fee_rate
+    gross_risk = side * (intended - stop)
+    gross_reward = side * (target - intended)
+    net_risk = side * (fill - stop_fill) + fee_rate * (fill + stop_fill)
+    net_reward = side * (target_fill - fill) - fee_rate * (fill + target_fill)
+    entry_spread = intended * spread_bps / 20_000
+    entry_slippage = intended * slip_bps / 10_000
+    market_move = 0.
+    if quote is not None:
+        if kind == "LIMIT":
+            entry_slippage = entry_spread = 0.
+        else:
+            market = quote.ask if side == 1 else quote.bid
+            mid = (quote.ask + quote.bid) / 2
+            entry_spread = (quote.ask - quote.bid) / 2
+            entry_slippage = side * (fill - market)
+            market_move = side * (mid - intended)
+    spread = entry_spread + target * spread_bps / 20_000
+    slippage = entry_slippage + target * slip_bps / 10_000
+    return dict(signal_price=intended, intended_entry=intended, evaluated_entry=fill, side=side,
+                bid=quote.bid if quote else None, ask=quote.ask if quote else None,
+                stop=stop, target=target, stop_fill=stop_fill, target_fill=target_fill,
+                gross_risk=gross_risk, gross_reward=gross_reward, entry_fee=entry_fee,
+                estimated_exit_fee=target_fee, estimated_stop_fee=stop_fee, spread_cost=spread,
+                slippage_cost=slippage, market_move=market_move, funding_estimate=None, fee_rate=fee_rate,
+                total_execution_cost=entry_fee + target_fee + spread + slippage,
+                net_risk=net_risk, net_reward=net_reward, min_net_rr=min_net_rr,
+                gross_rr=gross_reward / gross_risk if gross_risk > 0 else None,
+                net_rr=net_reward / net_risk if net_risk > 0 else None)
+
+
+def economics_rejection(cost):
+    side = "LONG" if cost["side"] == 1 else "SHORT"
+    direction = cost["side"]
+    entry = cost["evaluated_entry"]
+    if cost["stop"] <= 0 or direction * (entry - cost["stop"]) <= 0 or cost["net_risk"] <= 0:
+        return f"INVALID_{side}_STOP", f"{side.title()} stop is invalid for the evaluated entry"
+    if cost["target"] <= 0 or direction * (cost["target"] - entry) <= 0:
+        return f"INVALID_{side}_TARGET", f"{side.title()} target is invalid for the evaluated entry"
+    if cost["net_reward"] <= 0:
+        return "NONPOSITIVE_NET_REWARD", "The target leaves no positive reward after modeled trading costs"
+    if cost["net_rr"] < cost["min_net_rr"]:
+        return "NET_RR_BELOW_MINIMUM", "Net reward-to-risk below configured minimum"
+    return None
+
+
+def execution_reason_code(reason):
+    return {
+        "Signal expired": "STALE_SIGNAL",
+        "Executable quote unavailable": "QUOTE_UNAVAILABLE",
+        "Executable quote is stale": "STALE_QUOTE",
+        "Invalid executable quote": "INVALID_QUOTE",
+        "Signal invalidated at executable quote": "SIGNAL_INVALIDATED",
+        "Signal invalidated at estimated fill": "SIGNAL_INVALIDATED",
+        "Spread too high": "EXCESSIVE_SPREAD",
+        "Waiting for valid retest": "WAITING_FOR_RETEST",
+        "Estimated slippage too high": "EXCESSIVE_SLIPPAGE",
+        "Adverse entry deviation too high": "ENTRY_PRICE_DEVIATION",
+        "Net reward-to-risk below execution minimum": "NET_RR_BELOW_MINIMUM",
+        "Insufficient top-of-book liquidity": "INSUFFICIENT_LIQUIDITY",
+    }[reason]

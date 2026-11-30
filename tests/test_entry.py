@@ -119,3 +119,115 @@ def test_gold_market_replay_uses_open_and_preserves_strategy_levels():
     assert entry["fill"] == pytest.approx(103.96 * 1.0001 * 1.0002)
     assert (entry["stop"], entry["target"]) == (confirmation["stop"], confirmation["target"])
     assert entry["initial_risk"] <= config.starting_balance * config.risk_fraction
+
+
+@pytest.mark.parametrize("side", (1, -1))
+def test_reported_gold_distances_are_valid_before_costs(side):
+    from binocular.entry import economics_rejection, entry_economics
+
+    intended = 3663.55
+    stop = intended - side * 2.50679
+    target = intended + side * 3.816
+    values = dict(side=side, intended=intended, stop=stop, target=target, min_net_rr=1.25)
+    zero = entry_economics(**values, fill=intended, fee_rate=0, slip_bps=0, spread_bps=0)
+    assert zero["gross_risk"] == pytest.approx(2.50679)
+    assert zero["gross_reward"] == pytest.approx(3.816)
+    assert economics_rejection(zero) is None
+    fee_only = entry_economics(**values, fill=intended, fee_rate=.0005, slip_bps=0, spread_bps=0)
+    assert fee_only["net_reward"] > 0
+    assert economics_rejection(fee_only)[0] == "NET_RR_BELOW_MINIMUM"
+    for adverse in (0, .3, -.3):
+        cost = entry_economics(**values, fill=intended*(1+side*.0003)+side*adverse,
+                               fee_rate=.0005, slip_bps=2, spread_bps=2)
+        assert economics_rejection(cost)[0] == "NONPOSITIVE_NET_REWARD"
+    for level, name in (("stop", "STOP"), ("target", "TARGET")):
+        invalid = entry_economics(**{**values, level: intended}, fill=intended,
+                                  fee_rate=0, slip_bps=0, spread_bps=0)
+        direction = "LONG" if side == 1 else "SHORT"
+        assert economics_rejection(invalid)[0] == f"INVALID_{direction}_{name}"
+
+
+def test_reported_short_rejection_matches_persisted_values():
+    from binocular.entry import economics_rejection, entry_economics
+
+    price = 3663.55
+    result = entry_economics(side=-1, intended=price, fill=price*.9997, stop=3666.0567857142855,
+                             target=3659.7340000000004, fee_rate=.0005, slip_bps=2, spread_bps=2,
+                             min_net_rr=1.25)
+    assert result["net_reward"] == pytest.approx(-2.0426266275999416)
+    assert result["net_risk"] == pytest.approx(8.37047151887452)
+    assert result["gross_reward"] - result["total_execution_cost"] == pytest.approx(result["net_reward"])
+    assert economics_rejection(result)[0] == "NONPOSITIVE_NET_REWARD"
+
+
+@pytest.mark.parametrize(("fee", "slip", "spread", "exit_kind"), [(5, 2, 2, None), (0, 0, 0, "Target"), (0, 0, 0, "Stop")])
+def test_reported_signal_paper_ledger_and_notification_lifecycle(monkeypatch, tmp_path, fee, slip, spread, exit_kind):
+    from binocular.domain import Candle
+    from binocular.gold_unified import UnifiedGoldConfig
+    from binocular.notifications import Notice, paper_notice
+    from binocular.paper import GoldPaper
+    from binocular.persistence import database_session
+
+    price, stop, target = 3663.55, 3666.0567857142855, 3659.7340000000004
+    timestamp = 1796031240000
+    config = UnifiedGoldConfig(fee_bps=fee, slippage_bps=slip, spread_bps=spread)
+    signal = dict(side=-1, stop=stop, target=target, family="reversal", boundary=3663.682,
+                  session_id="London:1796025600000", session_name="London")
+    def evaluate(_, state, candle, contiguous):
+        if candle.start == timestamp:
+            return [dict(kind="Confirmed", price=price, **signal)], dict(signal)
+        return [], None
+    monkeypatch.setattr(UnifiedGoldConfig, "evaluate", evaluate)
+    terms = dict(precision=4, minimum="0.0006", notional="2")
+    candle = Candle(timestamp, 60000, price, price+.2, price-.2, price, 100)
+    bounds = config.bounds(config.local(timestamp).date())
+    with database_session(tmp_path / "decision.sqlite") as db:
+        ledger = GoldPaper(db.driver_connection, config.strategy_id)
+        state = dict(market_symbol=config.symbol)
+        events = GoldPaper.step(state, candle, bounds, config, contract=terms)
+        ledger.commit(state, events, candle=candle)
+        confirmed, decision = events
+        assert confirmed["signal_id"] == decision["signal_id"]
+        assert confirmed["diagnostics"] == decision["diagnostics"]
+        assert not GoldPaper.step(state, candle, bounds, config, contract=terms)
+        if exit_kind is None:
+            assert decision["reason_code"] == "NONPOSITIVE_NET_REWARD"
+            assert ledger.load().get("position") is None
+            assert GoldPaper.account(state, config)["balance"] == config.starting_balance
+            assert paper_notice("unified_gold_event", decision) is None
+        else:
+            assert decision["kind"] == "Entry"
+            row = dict(decision, symbol=config.symbol)
+            assert paper_notice("unified_gold_event", row).kind == Notice.OPENED
+            restored = ledger.load()
+            assert restored["position"]["entry_id"] == decision["id"]
+            following = Candle(candle.end, 60000, price, stop+.1 if exit_kind=="Stop" else price+.1,
+                               target-.1 if exit_kind=="Target" else price-.1, price, 100)
+            exit_event, = GoldPaper.step(restored, following, bounds, config, contract=terms)
+            ledger.commit(restored, [exit_event], candle=following)
+            assert exit_event["kind"] == exit_kind
+            assert paper_notice("unified_gold_event", dict(exit_event, symbol=config.symbol)).kind == (
+                Notice.TAKE_PROFIT if exit_kind == "Target" else Notice.STOP_LOSS)
+            assert ledger.load()["position"] is None
+            balance = GoldPaper.account(restored, config)["balance"]
+            assert (balance > config.starting_balance) == (exit_kind == "Target")
+
+
+def test_reported_market_replay_hits_atr_cap_before_net_reward_check():
+    from binocular.entry import economics_rejection, execution_reason_code
+
+    diagnostics = {}
+    result, reason = decide_entry(
+        "MARKET", Quote.historical(3663.55, 1796031300000, 2),
+        now=1796031300000, confirmed=1796031300000, side=-1, intended=3663.55,
+        stop=3666.0567857142855, target=3659.7340000000004, boundary=3663.682,
+        slippage_bps=2, fee_bps=5, exit_adverse=.0003, atr=1.5871428571428754,
+        protection=EntryProtection(min_net_rr=1.25), diagnostics=diagnostics,
+        diagnostic_cost_bps=(2, 2),
+    )
+    assert result is None
+    assert execution_reason_code(reason) == "ENTRY_PRICE_DEVIATION"
+    assert diagnostics["atr_deviation_cap"] == pytest.approx(.79357143)
+    assert diagnostics["adverse_entry_deviation"] == pytest.approx(1.09899173)
+    assert diagnostics["adverse_entry_deviation"] < diagnostics["price_deviation_cap"]
+    assert economics_rejection(diagnostics)[0] == "NONPOSITIVE_NET_REWARD"
