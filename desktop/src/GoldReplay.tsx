@@ -1,17 +1,18 @@
-import {useEffect,useMemo,useRef,useState} from 'react'
+import {useEffect,useMemo,useRef,useState,useCallback} from 'react'
 import {CandlestickSeries,HistogramSeries,LineSeries,LineStyle,TickMarkType,createChart,createSeriesMarkers,type Time,type UTCTimestamp,type ISeriesApi} from 'lightweight-charts'
 import {exportCsv} from './exportCsv'
 import {EntryDiagnostics,type EntryAudit} from './EntryDiagnostics'
+import {availableAt,eventBucket,profileBucketRange} from './goldChartTiming'
 import {istStamp} from './backtestTime'
 
 type Levels = {val:number;vah:number;poc:number}
-export type HistoricalEvent = EntryAudit & {id:string;time:number;kind:string;session_id?:string;session_name?:string;signal_id?:string;entry_id?:string;
+export type HistoricalEvent = EntryAudit & {id:string;time:number;observed_at?:number;kind:string;session_id?:string;session_name?:string;signal_id?:string;entry_id?:string;
   family?:string;side?:number;reason?:string;price?:number;fill?:number;quantity?:number;stop?:number;target?:number;
   pnl?:number;trade_pnl?:number;fee?:number;initial_risk?:number;range_high?:number;range_low?:number;
   confirmation_time?:number;execution_type?:string;execution_source?:string;intended_entry?:number;delay_ms?:number;entry_deviation_bps?:number;entry_slippage_bps?:number;
-  vah?:number;val?:number;poc?:number;levels?:Levels;context?:{direction:string};signal_interval?:string}
+  vah?:number;val?:number;poc?:number;levels?:Levels;context?:{direction:string};signal_interval?:string;window?:Window;reference_window?:Window}
 export type HistoricalCandle = {start:number;interval:number;open:number;high:number;low:number;close:number;volume:number}
-type Window = {id:string;name:string;start:number;freeze:number;end:number;closed:boolean;enabled:boolean;local_date:string}
+export type Window = {id:string;name:string;start:number;freeze:number;end:number;closed:boolean;enabled:boolean;local_date:string}
 type Breakdown = {session:string;family:string;candidates:number;confirmed:number;rejected:number;entries:number;wins:number;losses:number;
   gross:number;net:number;fees:number;profit_factor:number|null;expectancy:number|null;win_rate:number|null;realized_r:number|null;max_drawdown:number|null}
 export type VisualRun = {events:HistoricalEvent[];session_instances:Window[];equity_points:{time:number;equity:number;realized:number}[];
@@ -28,8 +29,8 @@ const profileColor={vah:'#69b8ff',poc:'#ffcb72',val:'#54dfad',range_high:'#8295b
 const utc=(value:number)=>(value/1000) as UTCTimestamp
 const side=(value?:number)=>value===1?'Long':value===-1?'Short':'—'
 const signalKinds=new Set(['Candidate','Confirmed','Expired','Entry skipped','Entry pending','Entry expired'])
-const executionKinds=new Set(['Entry','Partial','Stop','Target','Early exit'])
-const finalKinds=new Set(['Stop','Target','Early exit'])
+const executionKinds=new Set(['Entry','Partial','Stop','Target','Early exit','Manual close'])
+const finalKinds=new Set(['Stop','Target','Early exit','Manual close'])
 const profileKinds=['Profile frozen','Previous profile','Developing profile']
 type OverlayKey = 'opening'|'previous'|'developing'|'execution'
 
@@ -47,12 +48,17 @@ export function displayBuckets(rows:HistoricalCandle[],width:number) {
   return buckets
 }
 
-export function GoldReplay({rows,run,market,cutoff,summary,initialEquity}:{rows:HistoricalCandle[];run:VisualRun;market:string;cutoff:number;summary:Record<string,string>;initialEquity:number}) {
+export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,loadOlder,highlighted}:{rows:HistoricalCandle[];run:VisualRun;market:string;cutoff:number;summary:Record<string,string>;initialEquity:number;loadOlder?:(before:number)=>Promise<void>;highlighted?:string}) {
   const host=useRef<HTMLDivElement>(null)
   const shades=useRef<HTMLDivElement>(null)
   const equityHost=useRef<HTMLDivElement>(null)
   const chart=useRef<ReturnType<typeof createChart>|null>(null)
   const series=useRef<{render:(bars:HistoricalCandle[],events:HistoricalEvent[])=>void}|null>(null)
+  const live=!!loadOlder
+  const [loadingBefore,setLoadingBefore]=useState(false)
+  const [historyError,setHistoryError]=useState('')
+  const requested=useRef<number | undefined>(undefined)
+  const [analysis,setAnalysis]=useState(true)
   const [width,setWidth]=useState(rows.length>2000?15*minute:minute)
   const [cursor,setCursor]=useState(rows.length)
   const [playing,setPlaying]=useState(false)
@@ -66,14 +72,26 @@ export function GoldReplay({rows,run,market,cutoff,summary,initialEquity}:{rows:
   const [page,setPage]=useState(0)
   const [overlay,setOverlay]=useState<Record<OverlayKey,boolean>>({opening:true,previous:false,developing:false,execution:true})
   const [sessions,setSessions]=useState(Object.keys(color))
-  const [showSignals,setShowSignals]=useState(true)
+  const [showSignals,setShowSignals]=useState(!live)
+  const [showRejected,setShowRejected]=useState(!live)
   const [focus,setFocus]=useState<number>()
-  const limit=rows[cursor-1] ? rows[cursor-1].start+rows[cursor-1].interval : -Infinity
+  const head=rows[live?rows.length-1:cursor-1]
+  const limit=head?head.start+head.interval:-Infinity
+  const older=useCallback(async ()=>{
+    const before=rows[0]?.start
+    if(!loadOlder||before==null||requested.current===before)return
+    requested.current=before
+    setLoadingBefore(true)
+    setHistoryError('')
+    try {await loadOlder(before)}
+    catch(error){requested.current=undefined;setHistoryError(String(error))}
+    finally {setLoadingBefore(false)}
+  },[loadOlder,rows])
   const complete=cursor===rows.length
   const allBars=useMemo(()=>displayBuckets(rows,width),[rows,width])
   const bars=useMemo(()=>allBars.filter(bar=>bar.start+width<=limit),[allBars,width,limit])
   const hover=bars.find(bar=>bar.start===hoveredTime)
-  const visible=useMemo(()=>run.events.filter(event=>event.time<=limit),[run,limit])
+  const visible=useMemo(()=>run.events.filter(event=>availableAt(event,limit)),[run,limit])
   const windows=useMemo(()=>new Map(run.session_instances.map(window=>[window.id,window])),[run])
   const sessionDate=(id?:string)=>id?windows.get(id)?.local_date??'—':'—'
   const markTime=hover ? hover.start+hover.interval : limit
@@ -133,7 +151,12 @@ export function GoldReplay({rows,run,market,cutoff,summary,initialEquity}:{rows:
     const next=index<0?rows.length:index+1
     setCursor(next)
   }
-  function pick(event:HistoricalEvent) {setSelected(event.id);setFocus(event.time)}
+  function pick(event:HistoricalEvent) {setSelected(event.id);setFocus(eventBucket(event,width)+1)}
+  useEffect(()=>{
+    if(!highlighted)return
+    const event=visible.find(item=>item.id===highlighted)
+    if(event){setSelected(event.id);setFocus(eventBucket(event,width)+1)}
+  },[highlighted,visible,width])
   function replay() {setWidth(minute);setMode('chronological');setPlaying(false);setCursor(1);setPage(0);setSelected(undefined);setFocus(undefined)}
   useEffect(()=>{
     if(!playing||complete)return
@@ -166,11 +189,11 @@ export function GoldReplay({rows,run,market,cutoff,summary,initialEquity}:{rows:
       volume.setData(data.map(bar=>({time:utc(bar.start),value:bar.volume,color:bar.close>=bar.open?'#318c7a':'#a74e65'})))
       const starts=new Set(data.map(bar=>bar.start))
       const interval=data[0]?.interval??minute
-      markers.setMarkers(events.filter(event=>starts.has(Math.floor((event.time-1)/interval)*interval)).map(event=>({
-        id:event.id,time:utc(Math.floor((event.time-1)/interval)*interval),
+      markers.setMarkers(events.filter(event=>starts.has(eventBucket(event,interval))).map(event=>({
+        id:event.id,time:utc(eventBucket(event,interval)),
         position:event.side===1?'belowBar':'aboveBar',shape:event.kind==='Entry'?(event.side===1?'arrowUp':'arrowDown'):
           finalKinds.has(event.kind)?'square':'circle',
-        color:event.kind==='Entry'?'#50d9ba':finalKinds.has(event.kind)?(event.trade_pnl??0)>0?'#50d9ba':'#ed7090':event.kind==='Entry skipped'?'#edb466':
+        color:event.kind==='Entry'?(event.side===1?'#50d9ba':'#ed7090'):finalKinds.has(event.kind)?(event.trade_pnl??0)>0?'#50d9ba':'#ed7090':event.kind==='Entry skipped'?'#edb466':
           event.family==='reversal'?'#bca1eb':'#88a8ff',
         size:executionKinds.has(event.kind)?1:.55,
         text:finalKinds.has(event.kind)&&event.trade_pnl!=null?pnlText(event.trade_pnl):
@@ -181,9 +204,17 @@ export function GoldReplay({rows,run,market,cutoff,summary,initialEquity}:{rows:
     return ()=>{series.current=null;chart.current=null;instance.remove()}
   },[])
   useEffect(()=>{
-    series.current?.render(bars,visible.filter(event=>(showSignals&&signalKinds.has(event.kind))||executionKinds.has(event.kind)))
-  },[bars,visible,showSignals])
-  useEffect(()=>{chart.current?.timeScale().fitContent()},[width,mode])
+    series.current?.render(bars,visible.filter(event=>((event.kind==='Entry skipped'||event.kind==='Expired'||event.kind==='Entry expired')
+      ?showRejected:showSignals&&signalKinds.has(event.kind))||(overlay.execution&&executionKinds.has(event.kind))))
+  },[bars,visible,showSignals,showRejected,overlay.execution])
+  useEffect(()=>{chart.current?.timeScale().fitContent()},[width,mode,!!rows.length])
+  useEffect(()=>{
+    const scale=chart.current?.timeScale()
+    if(!live||!scale)return
+    const onScroll=(range:{from:number}|null)=>{if(range&&range.from < -4)void older()}
+    scale.subscribeVisibleLogicalRangeChange(onScroll)
+    return ()=>scale.unsubscribeVisibleLogicalRangeChange(onScroll)
+  },[live,older])
   useEffect(()=>{
     if(focus==null||!bars.length)return
     const index=bars.findIndex(bar=>bar.start+width>=focus)
@@ -192,7 +223,7 @@ export function GoldReplay({rows,run,market,cutoff,summary,initialEquity}:{rows:
   useEffect(()=>{
     const instance=chart.current
     const layer=shades.current
-    if(!instance||!layer||!bars.length)return
+    if(!instance||!layer||!bars.length||!analysis)return
     const scale=instance.timeScale()
     const first=bars[0].start,last=bars[bars.length-1].start
     const scaleTime=(stamp:number)=>scale.timeToCoordinate(utc(Math.floor(Math.max(first,Math.min(last,stamp))/width)*width))
@@ -209,20 +240,32 @@ export function GoldReplay({rows,run,market,cutoff,summary,initialEquity}:{rows:
             top:'0',bottom:'26px',background:color[window.name],opacity:String(opacity)})
           layer.append(band)
         }
+        for(const [time,label] of [[window.start,'Analysis starts'],[window.freeze,'Profile active']] as const){
+          if(time<first||time>last|| (label==='Profile active'&&!eventsBySession.get(window.id)?.some(event=>event.kind==='Profile frozen')))continue
+          const x=scaleTime(time)
+          if(x==null)continue
+          const marker=document.createElement('div')
+          marker.className='gold-profile-boundary'
+          marker.style.left=x+'px'
+          marker.style.color=color[window.name]
+          marker.style.top=(Object.keys(color).indexOf(window.name)*17)+'px'
+          marker.textContent=window.name+' · '+label
+          layer.append(marker)
+        }
       }
     }
     draw()
     scale.subscribeVisibleLogicalRangeChange(draw)
     return ()=>{scale.unsubscribeVisibleLogicalRangeChange(draw);layer.replaceChildren()}
-  },[bars,sessions,windows,width])
+  },[bars,sessions,windows,width,analysis,eventsBySession])
   useEffect(()=>{
     const instance=chart.current
     if(!instance||!bars.length)return
     const existing=new Set(bars.map(bar=>bar.start))
     const lines:ISeriesApi<'Line'>[]=[]
-    const line=(points:{time:UTCTimestamp;value:number}[],tone:string,style:LineStyle)=>{
+    const line=(points:{time:UTCTimestamp;value:number}[],tone:string,style:LineStyle,title?:string,showAxisLabel=false)=>{
       if(!points.length)return
-      const item=instance.addSeries(LineSeries,{color:tone,lineStyle:style,lineWidth:2,pointMarkersVisible:points.length===1,priceLineVisible:false,lastValueVisible:false})
+      const item=instance.addSeries(LineSeries,{title,color:tone,lineStyle:style,lineWidth:2,pointMarkersVisible:points.length===1,priceLineVisible:false,lastValueVisible:showAxisLabel})
       item.setData(points);lines.push(item)
     }
     const fromTime=(stamp:number)=>Math.ceil(stamp/width)*width
@@ -240,11 +283,12 @@ export function GoldReplay({rows,run,market,cutoff,summary,initialEquity}:{rows:
           for(const [i,event] of profiles.entries()){
             const value=event[key]
             if(value==null)continue
-            const start=fromTime(event.time)
-            const stop=Math.min(through,fromTime(profiles[i+1]?.time??close)-width)
-            for(let time=start;time<=stop;time+=width)if(existing.has(time))points.push({time:utc(time),value})
+            const {start,stop}=profileBucketRange(event.time,Math.min(close,profiles[i+1]?.time??close),width)
+            for(let time=start;time<=Math.min(through,stop);time+=width)if(existing.has(time))points.push({time:utc(time),value})
           }
-          line(points,profileColor[key],index===0?(key.startsWith('range')?LineStyle.Dotted:LineStyle.Solid):index===1?LineStyle.Dashed:LineStyle.Dotted)
+          line(points,key==='poc'?profileColor.poc:color[window.name]??profileColor[key],index===0?(key.startsWith('range')?LineStyle.Dotted:LineStyle.Solid):index===1?LineStyle.Dashed:LineStyle.Dotted,
+            key.startsWith('range')?undefined:(profiles[0]?.reference_window?.name??window.name)+' '+key.toUpperCase()+' '+(profiles[0]?.reference_window?.local_date??window.local_date)+(index===0?'':index===1?' · previous':' · developing'),
+            index===0&&!key.startsWith('range')&&close>limit)
         }
       }
     }
@@ -279,28 +323,31 @@ export function GoldReplay({rows,run,market,cutoff,summary,initialEquity}:{rows:
   },[run,limit])
   const pageRows=history.slice(page*25,(page+1)*25)
   return <section className="gold-replay">
-    <h3>{market} historical chart</h3>
-    {mode==='completed'&&<p>Backtest fills <strong>{visible.filter(event=>event.kind==='Entry').length}</strong> ·
+    <h3>{market} {live?'paper chart':'historical chart'}</h3>
+    {!live&&mode==='completed'&&<p>Backtest fills <strong>{visible.filter(event=>event.kind==='Entry').length}</strong> ·
       {' '}Skipped entries <strong>{visible.filter(event=>event.kind==='Entry skipped').length}</strong>.
       {' '}Market entries use the next minute’s opening price with modeled costs and entry limits.</p>}
-    <dl className="levels replay-pnl">
+    {!live&&<dl className="levels replay-pnl">
       <div><dt>Net P&L (mark-to-market)</dt><dd className={pnlClass(net)}>{pnlText(net)}</dd></div>
       <div><dt>Realized P&L</dt><dd className={pnlClass(realized)}>{pnlText(realized)}</dd></div>
       <div><dt>Unrealized P&L</dt><dd className={pnlClass(net-realized)}>{pnlText(net-realized)}</dd></div>
       <div><dt>As of (IST)</dt><dd>{balance?date.format(balance.time):'Before evaluation'}</dd></div>
-    </dl>
+    </dl>}
     <div className="actions replay-toolbar">
+      {!live&&<>
       <button onClick={()=>{setPlaying(false);setCursor(rows.length);setMode('completed')}}>Completed results</button>
       <button onClick={replay}>Reset chronological replay</button>
       <button disabled={mode==='completed'||complete} onClick={()=>setPlaying(!playing)}>{playing?'Pause':'Play'}</button>
       <button disabled={mode==='completed'||cursor<=1} onClick={()=>{setPlaying(false);setCursor(cursor-1)}}>Previous candle</button>
       <button disabled={mode==='completed'||complete} onClick={()=>setCursor(cursor+1)}>Next candle</button>
       <label>Speed <select value={speed} onChange={event=>setSpeed(+event.target.value)}>{[1,4,8,24,60].map(value=><option key={value}>{value}</option>)}</select></label>
+      </>}
       <label>Chart candles <select value={width} onChange={event=>setWidth(+event.target.value)}>
         {[1,5,15,30,60].map(value=><option key={value} value={value*minute}>{value===60?'1 hour':value+' min'}</option>)}</select></label>
       <button onClick={()=>chart.current?.timeScale().fitContent()}>Fit data</button>
+      {live&&<button disabled={loadingBefore||!rows.length} onClick={()=>void older()}>{loadingBefore?'Loading history…':'Load older history'}</button>}
     </div>
-    <div className="actions replay-toolbar">
+    {!live&&<div className="actions replay-toolbar">
       {['Candidate','Entry'].map(kind=><button key={kind} disabled={mode==='completed'} onClick={()=>{
         const event=run.events.find(item=>item.kind===kind&&item.time>limit)
         if(event){setPlaying(false);seek(event.time);pick(event)}
@@ -308,31 +355,36 @@ export function GoldReplay({rows,run,market,cutoff,summary,initialEquity}:{rows:
       <input aria-label="Jump to IST date and time" type="datetime-local" value={jump} onChange={event=>setJump(event.target.value)}/>
       <button disabled={!jump} onClick={()=>{const time=istStamp(jump);setPlaying(false);if(mode==='chronological')seek(time);setFocus(time)}}>Jump (IST)</button>
       <span>{mode==='completed'?'Completed results':`Chronological replay · ${cursor} / ${rows.length} candles`} · Execution 1m</span>
-    </div>
+    </div>}
+    {historyError&&<p role="alert">{historyError}</p>}
     <div className="actions replay-toolbar">
+      <label><input type="checkbox" checked={analysis} onChange={event=>setAnalysis(event.target.checked)}/>Analysis periods</label>
       {Object.keys(color).map(name=><label key={name}><input type="checkbox" checked={sessions.includes(name)}
         onChange={()=>setSessions(current=>current.includes(name)?current.filter(value=>value!==name):[...current,name])}/><span style={{color:color[name]}}>{name}</span></label>)}
       <label><input type="checkbox" checked={showSignals} onChange={event=>setShowSignals(event.target.checked)}/>Signal markers</label>
+      <label><input type="checkbox" checked={showRejected} onChange={event=>setShowRejected(event.target.checked)}/>Rejected signals</label>
       {(Object.keys(overlay) as OverlayKey[]).map(key=><label key={key}><input type="checkbox" checked={overlay[key]}
         onChange={()=>setOverlay({...overlay,[key]:!overlay[key]})}/>{key}</label>)}
     </div>
     <small>{hover?`${date.format(hover.start)} IST · O ${price(hover.open)} · H ${price(hover.high)} · L ${price(hover.low)} · C ${price(hover.close)} · Vol ${price(hover.volume)}`:
       'Hover for OHLC and volume. Darker session bands indicate the profile-building period.'}</small>
+    <div className="historical-chart"><div className="historical-chart-host" ref={host}/><div className="session-shading" ref={shades}/></div>
     {overlay.opening&&<div className="replay-profile-readout">
       <strong>{hover?'Frozen opening profiles at crosshair':'Latest frozen opening profile per session'}</strong>
-      {highlightedProfiles.size?<div className="table-wrap"><table><thead><tr><th>Session</th><th>Frozen (IST)</th>
+      {highlightedProfiles.size?<div className="table-wrap"><table><thead><tr><th>Session</th><th>Frozen (IST)</th><th>Valid until (IST)</th>
         <th style={{color:profileColor.vah}}>VAH</th><th style={{color:profileColor.poc}}>POC</th><th style={{color:profileColor.val}}>VAL</th>
       </tr></thead><tbody>{[...highlightedProfiles].map(([name,event])=><tr key={event.id}>
-        <td>{name}</td><td><button onClick={()=>{setFocus(event.time);setHoveredTime(undefined)}}>{date.format(event.time)}</button></td>
+        <td>{name} · {sessionDate(event.session_id)}</td><td><button onClick={()=>{setFocus(event.time);setHoveredTime(undefined)}}>{date.format(event.time)}</button></td>
+        <td>{date.format(windows.get(event.session_id!)?.end??event.time)}</td>
         <td style={{color:profileColor.vah}}>{price(event.vah)}</td><td style={{color:profileColor.poc}}>{price(event.poc)}</td>
         <td style={{color:profileColor.val}}>{price(event.val)}</td>
       </tr>)}</tbody></table></div>:<p>No valid frozen opening profile at this point in the replay.</p>}
     </div>}
-    <div className="historical-chart"><div className="historical-chart-host" ref={host}/><div className="session-shading" ref={shades}/></div>
+
     {mode==='chronological'&&Number.isFinite(limit)&&<small>Revealed through {date.format(limit)} IST</small>}
     {!bars.length&&<p>No complete candle at this display timeframe yet.</p>}
     {selectedEvent&&<div className="replay-inspection"><strong>{selectedEvent.kind} · {market} · {selectedEvent.session_name??'—'} · {selectedEvent.family??'—'} · {side(selectedEvent.side)}</strong>
-      <p>{date.format(selectedEvent.time)} IST · Configuration {run.configuration_id} · {selectedEvent.reason??'Recorded by the strategy'}</p>
+      <p>{date.format(selectedEvent.time)} IST · {run.configuration_id&&'Configuration '+run.configuration_id+' · '} {selectedEvent.reason??'Recorded by the strategy'}</p>
       <p>{detail.map(item=>`${item.kind} ${date.format(item.time)}`).join(' · ')}</p>
       {selectedEntry?.execution_type&&<p>{selectedEntry.execution_type} · {selectedEntry.execution_source} · Intended {price(selectedEntry.intended_entry)}
         {' · '}Confirmed {selectedEntry.confirmation_time!=null?date.format(selectedEntry.confirmation_time):'—'} IST
@@ -387,14 +439,14 @@ export function GoldReplay({rows,run,market,cutoff,summary,initialEquity}:{rows:
         return <tr key={item.id}><td>{item.name}</td><td>{item.local_date}</td><td>{date.format(item.start)}</td>
           <td>{date.format(item.freeze)}</td><td>{date.format(item.end)}</td><td>{status}</td></tr>
       })}</tbody></table></div></details>}
-    {mode==='completed'&&<dl className="levels">{Object.entries(summary).map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>}
-    <details open={mode==='completed'}><summary>Equity and session performance</summary>
+    {!live&&mode==='completed'&&<dl className="levels">{Object.entries(summary).map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>}
+    {!live&&<details open={mode==='completed'}><summary>Equity and session performance</summary>
       <p>Mark-to-market equity (green) and realized wallet balance (blue) in USDT. Evaluation begins {date.format(cutoff)} IST.</p>
       <div className="replay-equity" ref={equityHost}/>
       {mode==='completed'&&<div className="table-wrap"><table><thead><tr>{['Session','Family','Candidates','Confirmed','Rejected','Entries','Wins','Losses','Win rate','Gross','Net','Fees','Profit factor','Expectancy','Realized drawdown','Avg net R'].map(item=><th key={item}>{item}</th>)}</tr></thead>
         <tbody>{run.breakdown.map(item=><tr key={item.session+item.family}><td>{item.session}</td><td>{item.family}</td><td>{item.candidates}</td>
           <td>{item.confirmed}</td><td>{item.rejected}</td><td>{item.entries}</td><td>{item.wins}</td><td>{item.losses}</td><td>{item.win_rate==null?'—':price(item.win_rate*100)+'%'}</td><td>{price(item.gross)}</td>
           <td>{price(item.net)}</td><td>{price(item.fees)}</td><td>{price(item.profit_factor)}</td><td>{price(item.expectancy)}</td><td>{price(item.max_drawdown)}</td><td>{price(item.realized_r)}</td></tr>)}</tbody></table></div>}
-    </details>
+    </details>}
   </section>
 }

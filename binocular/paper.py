@@ -6,7 +6,7 @@ import sqlite3
 
 from .domain import Candle
 from .entry import (EntryProtection, POLICIES, Quote, decide_entry, economics_rejection,
-                    entry_economics, execution_reason_code, may_wait, protective_limit)
+                    entry_economics, execution_reason_code, may_wait)
 from .gold import morning_direction
 from .gold_unified import paper_quantity
 from .portfolio import BINOCULAR, GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED, performance
@@ -541,6 +541,9 @@ class GoldPaper:
         session_start = bounds[0] if bounds else None
         new_session = state.get("session") != day or state.get("session_start") != session_start
         unified = config.strategy_id == GOLD_UNIFIED
+        taker_bps = (contract or {}).get("taker_fee_bps")
+        if unified and taker_bps is not None and taker_bps > config.fee_bps:
+            config = config.model_copy(update={"fee_bps": taker_bps})
         position = state.get("position")
         contiguous = state.get("cursor") == candle.start
         if position and not contiguous:
@@ -575,6 +578,8 @@ class GoldPaper:
             for cost in ("fee", "slippage", "spread"):
                 if cost in event:
                     state[cost] = state.get(cost, 0) + event[cost]
+            if historical and kind in ("Entry", "Entry skipped") and event["time"] < candle.end:
+                event["observed_at"] = candle.end
             if unified and kind in ("Entry", "Stop", "Target", "Partial", "Early exit"):
                 event["wallet_balance"] = state["start_balance"] + state["realized"]
             if kind == "Funding":
@@ -626,7 +631,7 @@ class GoldPaper:
             risk, reward = economics["net_risk"], economics["net_reward"]
             signal_link = entry_link(signal) if unified or state.get("visual") else {}
             if unified:
-                signal_link["execution_policy"] = getattr(config, f"{signal.get('family')}_execution", "LEGACY")
+                signal_link["execution_policy"] = "MARKET"
 
             def skip(reason, detail=None, *, code="RISK_LIMIT_EXCEEDED"):
                 diagnostics = dict(reason_code=code, diagnostics=economics) if unified else {}
@@ -657,6 +662,9 @@ class GoldPaper:
                 if unified and config.max_margin_usdt is not None:
                     margin_budget = min(margin_budget, config.max_margin_usdt)
                 margin_quantity = margin_budget * config.leverage / fill
+                if unified:
+                    # Reserve position margin and pay the opening fee from the same wallet.
+                    margin_quantity = min(margin_quantity, equity / (fill * (1 / config.leverage + fee_rate)))
                 quantity = min(equity * config.risk_fraction / risk, remaining_loss / risk, margin_quantity)
                 if execution:
                     quantity = min(quantity, execution.max_quantity)
@@ -674,7 +682,7 @@ class GoldPaper:
                        **(dict(diagnostics=economics, execution_policy=signal_link["execution_policy"]) if unified else {}),
                        **{key: signal[key] for key in ("session_id", "session_name", "session_local_date", "family", "signal_id", "levels") if key in signal},
                        **(dict(leverage=config.leverage, notional=quantity*fill,
-                               margin=quantity*fill/config.leverage) if unified else {}),
+                               margin=quantity*fill/config.leverage, margin_mode=config.margin_mode) if unified else {}),
                        stop=stop, target=target, initial_risk=quantity*risk, fee=fee, pnl=-fee,
                        slippage=quantity * (abs(fill-(execution.quote.ask if side == 1 else execution.quote.bid))
                                             if execution and execution.kind == "MARKET" else
@@ -687,77 +695,56 @@ class GoldPaper:
                 if unified:
                     entry_event = events[-1]
                     state["position"]["trade_execution_cost"] = sum(entry_event[key] for key in ("fee","spread","slippage"))
+                    state["position"]["isolated_funding_pnl"] = 0.
                 state["trades"] += 1
 
-        def attempt(pending, executable, now):
-            signal = pending["signal"]
-            policy = pending["policy"]
+        def attempt(signal, executable, now, intended, confirmed):
             protection = EntryProtection(
-                config.max_entry_deviation_bps, config.max_entry_atr, config.max_entry_spread_bps,
-                config.max_entry_slippage_bps, config.min_reward_risk,
-                config.max_entry_age_ms, config.quote_age_ms)
+                max_deviation_bps=None, max_atr_deviation=0,
+                max_spread_bps=config.max_entry_spread_bps, max_slippage_bps=config.max_entry_slippage_bps,
+                min_net_rr=config.min_reward_risk, max_age_ms=30_000, quote_age_ms=config.quote_age_ms)
+            diagnostics = signal_diagnostics(signal, intended)
             window_open = any(window["id"] == signal.get("session_id") and now < window["end"]
                               for window in config.windows(now))
-            if not window_open or now - pending["confirmed"] > protection.max_age_ms:
-                record("Entry expired", reason_code="STALE_SIGNAL", price=pending["intended"], reason="Signal lifetime or session ended",
-                       diagnostics=signal_diagnostics(signal, pending["intended"]), execution_policy=policy, **entry_link(signal))
+            if not window_open:
+                record("Entry expired", reason_code="STALE_SIGNAL", price=intended, reason="Session ended",
+                       diagnostics=diagnostics, execution_policy="MARKET", **entry_link(signal))
                 return
-            diagnostics = signal_diagnostics(signal, pending["intended"])
-            result, reason = decide_entry(policy, executable, now=now, confirmed=pending["confirmed"],
-                side=signal["side"], intended=pending["intended"], stop=signal["stop"],
-                target=signal["target"], slippage_bps=config.slippage_bps, fee_bps=config.fee_bps,
+            result, reason = decide_entry("MARKET", executable, now=now, confirmed=confirmed,
+                side=signal["side"], intended=intended, stop=signal["stop"], target=signal["target"],
+                slippage_bps=config.slippage_bps, fee_bps=config.fee_bps,
                 exit_adverse=adverse_fraction(config.slippage_bps, config.spread_bps),
-                atr=pending["atr"], boundary=signal.get("boundary"), protection=protection, waiting=pending["waiting"],
-                diagnostics=diagnostics, diagnostic_cost_bps=(config.slippage_bps, config.spread_bps),
-                limit_price=pending.get("limit_price"))
+                boundary=signal.get("boundary"), protection=protection,
+                diagnostics=diagnostics, diagnostic_cost_bps=(config.slippage_bps, config.spread_bps))
             update_confirmation(signal, diagnostics)
-            if not result:
-                code = execution_reason_code(reason)
-                if reason in ("Net reward-to-risk below execution minimum", "Signal invalidated at executable quote"):
-                    if "evaluated_entry" in diagnostics:
-                        rejected = economics_rejection(diagnostics)
-                        if rejected and (reason.startswith("Net reward") or rejected[0].startswith("INVALID_")):
-                            code, message = rejected
-                        else:
-                            message = reason
-                    else:
-                        message = reason
-                else:
-                    message = reason
             if result:
                 execute(signal, True, result)
-            elif may_wait(policy, reason):
-                if policy == "SMART_HYBRID":
-                    limit = protective_limit(side=signal["side"], intended=pending["intended"],
-                        stop=signal["stop"], target=signal["target"], boundary=signal.get("boundary"),
-                        fee_rate=config.fee_bps/10_000,
-                        exit_adverse=adverse_fraction(config.slippage_bps, config.spread_bps),
-                        min_net_rr=config.min_reward_risk, price_precision=(contract or {}).get("price_precision", 2))
-                    if limit is None:
-                        diagnostics["market_rejection_code"] = code
-                        diagnostics["market_rejection_reason"] = message
-                        record("Entry skipped", price=pending["intended"],
-                               reason="No cost-viable limit inside the original setup", reason_code="NO_FEASIBLE_LIMIT",
-                               diagnostics=diagnostics, execution_policy=policy, **entry_link(signal))
-                        return
-                    pending = dict(pending, limit_price=limit)
-                    diagnostics["protective_limit_price"] = limit
-                state["pending_entry"] = dict(pending, waiting=True)
-                record("Entry pending", price=pending["intended"], reason=message, reason_code=code, diagnostics=diagnostics, execution_policy=policy, **entry_link(signal))
-            else:
-                record("Entry skipped", price=pending["intended"], reason=message, reason_code=code, diagnostics=diagnostics, execution_policy=policy, **entry_link(signal))
+                return
+            code = execution_reason_code(reason)
+            code = {"QUOTE_UNAVAILABLE": "MARKET_UNAVAILABLE", "INVALID_QUOTE": "MARKET_UNAVAILABLE",
+                    "STALE_QUOTE": "STALE_MARKET_QUOTE"}.get(code, code)
+            if "evaluated_entry" in diagnostics and code in ("NET_RR_BELOW_MINIMUM", "SIGNAL_INVALIDATED"):
+                rejection = economics_rejection(diagnostics)
+                if rejection and (code == "NET_RR_BELOW_MINIMUM" or rejection[0].startswith("INVALID_")):
+                    code, reason = rejection
+            record("Entry skipped", price=intended, stop=signal["stop"], target=signal["target"],
+                   reason=reason, reason_code=code, diagnostics=diagnostics,
+                   execution_policy="MARKET", **entry_link(signal))
 
-        pending = state.pop("pending_entry", None)
-        if pending and not position:
-            if not contiguous or not eligible:
-                record("Entry expired", reason_code="STALE_SIGNAL", price=pending["intended"], reason="Entry recovery unavailable or stale",
-                       diagnostics=signal_diagnostics(pending["signal"], pending["intended"]),
-                       execution_policy=pending["policy"], **entry_link(pending["signal"]))
-            elif historical:
-                attempt(pending, Quote.historical(candle.open, candle.start, config.spread_bps), candle.start)
+        if unified:
+            # An older persisted limit intent must never become a new market order.
+            state.pop("pending_entry", None)
+        next_open = state.pop("replay_market_entry", None)
+        if historical and next_open and not position:
+            signal, intended, confirmed = next_open
+            if contiguous and eligible and candle.start == confirmed:
+                attempt(signal, Quote.historical(candle.open, candle.start, config.spread_bps),
+                        candle.start, intended, confirmed)
                 position = state.get("position")
             else:
-                attempt(pending, quote, quote_now if quote_now is not None else candle.end)
+                record("Entry expired", reason_code="MARKET_UNAVAILABLE", price=intended,
+                       reason="The first executable minute after confirmation is missing or ineligible",
+                       execution_policy="MARKET", **entry_link(signal))
 
         previous = state["previous_close"]
         true_range = candle.high - candle.low
@@ -774,6 +761,8 @@ class GoldPaper:
                 if max(candle.start, position.get("opened_at", candle.start)) <= stamp < candle.end:
                     pnl = -side * position["quantity"] * mark * rate
                     position["trade_pnl"] += pnl
+                    if unified and costs.get("margin_mode", "cross") == "isolated":
+                        position["isolated_funding_pnl"] = position.get("isolated_funding_pnl", 0.) + pnl
                     record("Funding", pnl=pnl, price=mark, funding_rate=rate, funding_time=stamp,
                            side=side, quantity=position["quantity"], entry_id=position["entry_id"])
             hit_stop = candle.low <= stop if side == 1 else candle.high >= stop
@@ -810,6 +799,8 @@ class GoldPaper:
                        entry_id=position["entry_id"], trade_pnl=position["trade_pnl"])
                 if fraction:
                     position["quantity"] -= quantity
+                    if unified and "isolated_funding_pnl" in position:
+                        position["isolated_funding_pnl"] *= 1 - fraction
                     position["partial"] = True
                 else:
                     state["position"] = None
@@ -847,7 +838,7 @@ class GoldPaper:
                 if item["kind"] == "Confirmed":
                     signal_id = item.get("signal_id") or f"{item['session_id']}:{candle.end}:{item['family']}"
                     item.update(signal_id=signal_id, diagnostics=signal_diagnostics(item, item["price"]),
-                                execution_policy=getattr(config, f"{item['family']}_execution", "LEGACY"))
+                                execution_policy="MARKET")
                 elif item["kind"] == "Entry skipped":
                     item.update(reason_code="RISK_LIMIT_EXCEEDED",
                                 diagnostics=signal_diagnostics(item, item["price"]))
@@ -856,10 +847,10 @@ class GoldPaper:
                         signal["signal_id"] = signal_id
                         signal["execution_policy"] = item["execution_policy"]
                 record(**item)
-            if position or state.get("position") or state.get("pending_entry"):
+            if position or state.get("position"):
                 if signal:
-                    reason = "Position already open" if position or state.get("position") else "Another entry is pending"
-                    record("Entry skipped", reason=reason, reason_code="RISK_LIMIT_EXCEEDED", price=candle.close,
+                    reason = "Position already open"
+                    record("Entry skipped", reason=reason, reason_code="POSITION_ALREADY_OPEN", price=candle.close,
                            diagnostics=signal_diagnostics(signal, candle.close), **signal)
                 return events
         else:
@@ -895,18 +886,12 @@ class GoldPaper:
                 record(**item)
         if not signal:
             return events
-        policy = getattr(config, f"{signal.get('family')}_execution", "LEGACY")
-        if policy == "LEGACY" or not eligible:
+        if not unified or not eligible:
             execute(signal, eligible)
+        elif historical:
+            state["replay_market_entry"] = (signal, candle.close, candle.end)
         else:
-            intended = candle.close
-            atr = sum(state["ranges"]) / len(state["ranges"]) if state["ranges"] else None
-            pending = dict(signal=signal, intended=intended, confirmed=candle.end, atr=atr, policy=policy, waiting=False)
-            if historical:
-                state["pending_entry"] = pending
-                record("Entry pending", price=intended, **entry_link(signal), execution_policy=policy)
-            else:
-                attempt(pending, quote, quote_now if quote_now is not None else candle.end)
+            attempt(signal, quote, quote_now if quote_now is not None else candle.end, candle.close, candle.end)
         return events
 
     @classmethod
@@ -920,7 +905,20 @@ class GoldPaper:
             unrealized = position["quantity"] * (side * (fill - position["fill"])
                                                   - fill * costs["fee_bps"] / 10_000)
         realized = state.get("realized", 0)
-        return dict(position=position, realized=realized, daily=state.get("daily", 0),
-                    unrealized=unrealized, balance=state.get("start_balance", config.starting_balance) + realized,
+        balance = state.get("start_balance", config.starting_balance) + realized
+        margin = {}
+        if config.strategy_id == GOLD_UNIFIED:
+            mode = position["costs"].get("margin_mode", "cross") if position else config.margin_mode
+            notional = position["quantity"] * position["fill"] if position else 0.
+            initial = notional / position["costs"]["leverage"] if position else 0.
+            isolated = (max(0., initial + position.get("isolated_funding_pnl", 0.))
+                        if mode == "isolated" and position else 0.)
+            reserved = isolated if mode == "isolated" else initial
+            margin = dict(margin_mode=mode, entry_notional=notional, estimated_margin=initial,
+                          reserved_margin=reserved, isolated_collateral=isolated,
+                          unallocated_wallet_balance=max(0., balance - reserved),
+                          position_collateral_equity=(isolated if mode == "isolated" else balance) + unrealized if position else None)
+        return dict(**margin, position=position, realized=realized, daily=state.get("daily", 0),
+                    unrealized=unrealized, balance=balance,
                     fees=state.get("fee", 0), slippage=state.get("slippage", 0),
                     spread=state.get("spread", 0), funding_pnl=state.get("funding_pnl", 0))

@@ -183,7 +183,8 @@ def test_reported_signal_paper_ledger_and_notification_lifecycle(monkeypatch, tm
     with database_session(tmp_path / "decision.sqlite") as db:
         ledger = GoldPaper(db.driver_connection, config.strategy_id)
         state = dict(market_symbol=config.symbol)
-        events = GoldPaper.step(state, candle, bounds, config, contract=terms)
+        events = GoldPaper.step(state, candle, bounds, config, contract=terms,
+                                quote=Quote.historical(price,candle.end,spread))
         ledger.commit(state, events, candle=candle)
         confirmed, decision = events
         assert confirmed["signal_id"] == decision["signal_id"]

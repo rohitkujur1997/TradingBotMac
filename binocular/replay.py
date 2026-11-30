@@ -214,8 +214,10 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
     weekday = defaultdict(float)
     gap_count = 0
     blocked = None
+    unified = hasattr(config, "windows")
     for candle in replay_candles(candles, end):
-        if start is not None and candle.start < start:
+        warming = unified and start is not None and candle.start < start
+        if start is not None and candle.start < start and not unified:
             continue
         if previous and candle.start <= previous.start:
             raise ValueError("Replay requires chronological unique candles")
@@ -233,7 +235,7 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
         except ValueError as error:
             bounds = None
             sessions.setdefault(key, dict(net_pnl=0., trades=0, status=str(error)))
-        if not state.get("position") and (bounds is None or not bounds[0] <= candle.start < bounds[-1]):
+        if not unified and not state.get("position") and (bounds is None or not bounds[0] <= candle.start < bounds[-1]):
             continue
         summary = sessions.setdefault(key, dict(net_pnl=0., trades=0, status="Incomplete session"))
         if config.uses_previous_profile and bounds and day not in references:
@@ -248,7 +250,7 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
         try:
             updates = GoldPaper.step(state, candle, bounds, config,
                                      funding=funding_by_minute.get(candle.start, ()), reference=references.get(day),
-                                     eligible=trade_from is None or candle.start >= trade_from,
+                                     eligible=not warming and (trade_from is None or candle.start >= trade_from),
                                      audit_profile=audit_profile, contract=contract, historical=True)
         except ValueError as error:
             blocked = str(error)
@@ -257,6 +259,9 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
         if bounds:
             summary["status"] = ("Incomplete session" if state["gap"] or not state["levels"]
                                  else "Profile available")
+        if warming:
+            events.extend(event for event in updates if event.get("window") is not None)
+            continue
         events.extend(updates)
         for event in updates:
             summary["net_pnl"] += event.get("pnl", 0)
@@ -292,7 +297,7 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
         execution = dict(confirmed=confirmations, executed=len(entries),
                          rejected=sum(event["kind"] == "Entry skipped" for event in events),
                          expired=sum(event["kind"] == "Entry expired" for event in events),
-                         pending_at_end=bool(state.get("pending_entry")),
+                         pending_at_end=bool(state.get("replay_market_entry")),
                          execution_rate=len(entries) / confirmations if confirmations else None)
         for key in ("entry_deviation_bps", "entry_slippage_bps", "delay_ms"):
             values = [event[key] for event in entries if key in event]

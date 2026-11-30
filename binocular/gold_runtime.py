@@ -51,7 +51,13 @@ class GoldRuntime:
         self.enabled_key = "gold_enabled" if self.portfolio == GOLD_ASIAN else self.portfolio + "_enabled"
         self.paper = GoldPaper(scanner.database, self.portfolio)
         self.checkpoint = self.paper.load()
-        self.config = config_class.model_validate_json(scanner.load(self.settings_key) or "{}")
+        raw_settings = scanner.load(self.settings_key)
+        self.config = config_class.model_validate_json(raw_settings or "{}")
+        if self.portfolio == GOLD_UNIFIED and raw_settings:
+            if set(json.loads(raw_settings)) - set(type(self.config).model_fields):
+                with scanner.database:
+                    scanner.database.execute("UPDATE settings SET value=? WHERE key=? AND value=?",
+                                             (self.config.model_dump_json(), self.settings_key, raw_settings))
         self.enabled = scanner.load(self.enabled_key) == "true"
         self.chart_symbol = self.checkpoint.get("market_symbol")
         self.chart = deque(self.paper.candles(self.chart_symbol), maxlen=600)
@@ -198,10 +204,11 @@ class GoldRuntime:
                              and candle.end > max(self.reset_floor, state.get("manual_close_at", 0)))
             quote = None
             quote_now = int(stamp + (monotonic() - fetched_at) * 1000)
-            if (eligible and self.portfolio == GOLD_UNIFIED
-                    and (state.get("pending_entry") or (candle.end % (5 * MINUTE) == 0
-                         and any(getattr(config, f"{family}_execution") != "LEGACY"
-                                 for family in ("breakout", "reversal"))))):
+            confirmation_due = any(
+                (session.get("pending") or {}).get("expires") == candle.end
+                for session in state.get("gold_sessions", {}).values()
+            )
+            if eligible and self.portfolio == GOLD_UNIFIED and confirmation_due:
                 try:
                     quote = await self.exchange.entry_quote(self.market)
                     quote_now = await self.exchange.time()
@@ -212,8 +219,6 @@ class GoldRuntime:
                 state["generation"] = self.generation
                 eligible = (quote_now - candle.end <= 30_000
                             and candle.end > max(self.reset_floor, state.get("manual_close_at", 0)))
-            if self.portfolio == GOLD_UNIFIED:
-                state["runtime_trace"] = True
             events = self.paper.step(state, candle, candle_bounds, config, eligible=eligible,
                                      funding=funding, reference=references.get(candle_day), contract=contract,
                                      quote=quote, quote_now=quote_now)
@@ -508,18 +513,14 @@ class GoldRuntime:
             account["daily_locked"] = bool(current and state.get("daily_locked"))
         if self.portfolio == GOLD_UNIFIED:
             position = account["position"]
-            notional = margin = 0.
             if position:
-                notional = position["quantity"] * position["fill"]
-                margin = notional / position["costs"]["leverage"]
+                margin = account["estimated_margin"]
                 account["return_on_margin"] = account["unrealized"] / margin if margin else None
                 stop_fill = self.paper.fill(position["stop"], -position["side"], position["costs"])
                 stop_fee = stop_fill * position["costs"]["fee_bps"] / 10_000
                 account["remaining_loss_at_stop"] = max(
                     0., position["quantity"] * (position["side"] * (position["fill"] - stop_fill) + stop_fee)
                 )
-            account.update(estimated_margin=margin, entry_notional=notional,
-                           unallocated_wallet_balance=max(0., account["balance"] - margin))
         events = self.paper.events()
         confirmation = next((event["kind"] for event in events
                              if event["session"] == local.date().isoformat()
@@ -551,7 +552,7 @@ class GoldRuntime:
                 if key:
                     bucket[key] += 1
                 bucket["pnl"] += event.get("pnl", 0.)
-            diagnostics = dict(pending_order=state.get("pending_entry"), session_activity=list(counts.values()))
+            diagnostics = dict(session_activity=list(counts.values()))
         return dict(**diagnostics, identifier=self.portfolio, timeframe=config.native_interval,
                     interpretation=("Four session calendars · breakout and reversal" if self.portfolio == GOLD_UNIFIED else
                                     "Morning sweep and reversal" if config.morning_reversal else

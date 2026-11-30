@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from binocular.api import app
 from binocular.domain import Candle
+from binocular.entry import Quote
 from binocular.gold import MINUTE
 from binocular.gold_unified import SessionWindow, UnifiedGoldConfig, paper_quantity
 from binocular.paper import GoldPaper
@@ -43,7 +44,8 @@ def scenario(missing=None):
         price = 100 if offset < 15 else 103 if offset < 30 else 104 if offset < 35 else 100.2
         radius = .1 if offset >= 35 else 1
         bar = Candle(opened + offset * MINUTE, MINUTE, price, price + radius, price - radius, price, 20)
-        events += GoldPaper.step(state, bar, bounds, config, contract=TERMS)
+        events += GoldPaper.step(state, bar, bounds, config, contract=TERMS,
+                                 quote=Quote.historical(bar.close,bar.end,config.spread_bps))
         if offset == 34:
             state = json.loads(json.dumps(state))
         assert not GoldPaper.step(state, bar, bounds, config, contract=TERMS)
@@ -126,7 +128,7 @@ def test_worker_reconciles_existing_paper_position_after_restart(monkeypatch, tm
     from binocular.persistence import database_session
 
     opened = stamp("2026-01-12T08:00")
-    config = UnifiedGoldConfig(breakout_execution=policy, sessions=(SessionWindow(name="London", opens=time(8), closes=time(10),
+    config = UnifiedGoldConfig(sessions=(SessionWindow(name="London", opens=time(8), closes=time(10),
                                                        opening_minutes=15),))
     now = opened + 35 * MINUTE + 1000
     bars = []
@@ -157,9 +159,16 @@ def test_worker_reconciles_existing_paper_position_after_restart(monkeypatch, tm
     monkeypatch.setattr(gold_runtime, "time", lambda: now / 1000)
     with database_session(tmp_path / "worker.sqlite") as db:
         scanner = SimpleNamespace(exchange=Exchange(), database=db.driver_connection, stop=False,
-                                  load=lambda key: config.model_dump_json() if key == "gold_unified" else None)
+                                  load=lambda key: raw if key == "gold_unified" else None)
+        raw = json.dumps({**config.model_dump(mode="json"), "breakout_execution": policy,
+                          "reversal_execution": "LIMIT", "max_entry_age_ms": 120000})
+        with db.driver_connection:
+            db.driver_connection.execute("INSERT INTO settings VALUES ('gold_unified',?)", (raw,))
         socket = SimpleNamespace(attach=lambda *_: None)
         worker = gold_runtime.GoldRuntime(scanner, socket, UnifiedGoldConfig)
+        saved = json.loads(db.driver_connection.execute("SELECT value FROM settings WHERE key='gold_unified'").fetchone()[0])
+        assert not {"breakout_execution", "reversal_execution", "max_entry_age_ms"} & saved.keys()
+        assert saved["sessions"] == config.model_dump(mode="json")["sessions"]
         asyncio.run(worker.reconcile())
         asyncio.run(worker.reconcile())
         assert worker.checkpoint["position"]
@@ -168,7 +177,9 @@ def test_worker_reconciles_existing_paper_position_after_restart(monkeypatch, tm
         asyncio.run(restored.reconcile())
         asyncio.run(restored.reconcile())
         assert restored.checkpoint["position"] is None
-        assert [event["kind"] for event in restored.paper.events()].count("Entry") == 1
+        fill, = [event for event in restored.paper.events() if event["kind"] == "Entry"]
+        assert fill["execution_type"] == fill["execution_policy"] == "MARKET"
+        assert not any(event["kind"] == "Entry pending" for event in restored.paper.events())
         assert [event["kind"] for event in restored.paper.events()].count("Early exit") == 1
 
 
@@ -215,7 +226,8 @@ def test_visual_replay_matches_execution_and_links_profile_signal_and_trade():
     for offset in range(120):
         price = 100 if offset < 15 else 103 if offset < 30 else 104 if offset < 35 else 100.2
         radius = .1 if offset >= 35 else 1
-        rows.append(Candle(opened+offset*MINUTE, MINUTE, price, price+radius, price-radius, price, 20))
+        rows.append(Candle(opened+offset*MINUTE, MINUTE, 104 if offset==35 else price,
+                           104 if offset==35 else price+radius, price-radius, price, 20))
     params = dict(start=opened, end=rows[-1].end, contract=TERMS)
     run = replay_gold(rows, config, **params, visual=True)
     assert run == replay_gold(rows, config, **params, visual=True)
@@ -232,6 +244,24 @@ def test_visual_replay_matches_execution_and_links_profile_signal_and_trade():
     assert exit_["entry_id"] == fill["id"]
     assert fill["stop"] < fill["fill"] < fill["target"]
     assert run["breakdown"][0]["entries"] == 1
+    live, live_state = [], {}
+    for index, bar in enumerate(rows):
+        executable = rows[index+1].open if index+1 < len(rows) else bar.close
+        live.extend(GoldPaper.step(live_state, bar, config.bounds(config.local(bar.start).date()),
+                    config, contract=TERMS, quote=Quote.historical(executable, bar.end, config.spread_bps)))
+    types = {"Session started", "Analysis started", "Developing profile", "Profile frozen", "Profile activated",
+             "Profile validity ended", "Session completed", "Candidate", "Confirmed", "Expired"}
+    projection = lambda events: [
+        tuple(event.get(key) for key in ("kind", "time", "session_id", "session_local_date", "vah", "val", "poc",
+                                         "stop", "target", "side", "family"))
+        for event in events if event["kind"] in types
+    ]
+    assert projection(live) == projection(run["events"])
+    live_fill, = [event for event in live if event["kind"] == "Entry"]
+    assert live_fill["fill"] == fill["fill"]
+    assert live_fill["initial_risk"] == fill["initial_risk"]
+    assert live_state["realized"] == pytest.approx(run["net_pnl"])
+    assert fill["observed_at"] == fill["time"] + MINUTE
     prefix = replay_gold(rows, config, **{**params, "end": setup["time"]}, visual=True)
     assert prefix["events"] == [event for event in run["events"] if event["time"] <= setup["time"]]
     assert prefix["equity_points"] == [point for point in run["equity_points"] if point["time"] <= setup["time"]]
@@ -239,3 +269,46 @@ def test_visual_replay_matches_execution_and_links_profile_signal_and_trade():
     skip, = [event for event in rejected["events"] if event["kind"] == "Entry skipped"]
     assert skip["signal_id"] == setup["signal_id"]
     assert not any(event["kind"] == "Entry" for event in rejected["events"])
+
+
+@pytest.mark.parametrize("mode", ["cross", "isolated"])
+def test_gold_paper_collateral_funding_and_release(mode):
+    config = UnifiedGoldConfig(starting_balance=400, margin_mode=mode, leverage=3,
+                               fee_bps=0, slippage_bps=0, spread_bps=0)
+    now = stamp("2026-01-12T14:01")
+    position = dict(side=1, fill=100, stop=90, target=120, quantity=3, opened_at=now-MINUTE,
+                    costs=config.model_dump(), partial=False, trade_pnl=0., entry_id="gold")
+    state = dict(cursor=now, position=position, mark=100, start_balance=400)
+    bounds = config.bounds(config.local(now).date())
+    candle = Candle(now, MINUTE, 100, 101, 99, 100, 1)
+    GoldPaper.step(state, candle, bounds, config, funding=((now, 100, .01),))
+    account = GoldPaper.account(state, config)
+    assert account["balance"] == 397
+    assert account["reserved_margin"] == (97 if mode == "isolated" else 100)
+    assert account["position_collateral_equity"] == (97 if mode == "isolated" else 397)
+    assert account["unallocated_wallet_balance"] + account["reserved_margin"] == 397
+    close = Candle(candle.end, MINUTE, 100, 120, 99, 110, 1)
+    GoldPaper.step(state, close, bounds, config)
+    closed = GoldPaper.account(state, config)
+    assert closed["balance"] == closed["unallocated_wallet_balance"] == 457
+    assert closed["reserved_margin"] == 0
+    assert closed["funding_pnl"] == -3
+
+
+@pytest.mark.parametrize("leverage", [1, 3])
+def test_gold_market_margin_and_trade_loss_budgets_are_independent(leverage, monkeypatch):
+    config = UnifiedGoldConfig(starting_balance=400, max_margin_usdt=100, leverage=leverage,
+                               fee_bps=0, slippage_bps=0, spread_bps=0)
+    now = stamp("2026-01-12T14:01")
+    window = next(w for w in config.windows(now) if w["name"] == "London" and w["start"] <= now < w["end"])
+    signal = dict(session_id=window["id"], session_name="London", family="breakout",
+                  side=1, stop=99, target=102)
+    monkeypatch.setattr(UnifiedGoldConfig,"evaluate",lambda *_:(
+        [dict(kind="Confirmed",price=100,**signal)],dict(signal)))
+    bar = Candle(now, MINUTE, 100, 101, 99, 100, 1)
+    events = GoldPaper.step({}, bar, config.bounds(config.local(now).date()), config, contract=TERMS,
+                            quote=Quote(100,100,bar.end))
+    fill, = [event for event in events if event["kind"]=="Entry"]
+    assert fill["quantity"] == 1
+    assert fill["initial_risk"] == 1
+    assert fill["margin"] == pytest.approx(100/leverage)

@@ -25,7 +25,7 @@ class Quote:
 @dataclass(frozen=True)
 class EntryProtection:
     """Experimental bounds shared by both paper ledgers."""
-    max_deviation_bps: float = 10
+    max_deviation_bps: float | None = 10
     max_atr_deviation: float = .5
     max_spread_bps: float = 8
     max_slippage_bps: float = 5
@@ -35,8 +35,9 @@ class EntryProtection:
 
     def __post_init__(self):
         if not (all(isfinite(value) and value >= 0 for value in (
-                self.max_deviation_bps, self.max_atr_deviation, self.max_spread_bps,
-                self.max_slippage_bps, self.min_net_rr)) and self.max_age_ms >= 1 and self.quote_age_ms >= 1):
+                self.max_atr_deviation, self.max_spread_bps,
+                self.max_slippage_bps, self.min_net_rr)) and (self.max_deviation_bps is None or
+                (isfinite(self.max_deviation_bps) and self.max_deviation_bps >= 0)) and self.max_age_ms >= 1 and self.quote_age_ms >= 1):
             raise ValueError("Invalid entry protection")
 
 
@@ -102,12 +103,13 @@ def decide_entry(policy, quote, *, now, confirmed, side, intended, stop, target,
     if boundary is not None and side * (fill - boundary) <= 0:
         return None, "Signal invalidated at estimated fill"
     deviation = side * (fill - intended)
-    price_cap = intended * protection.max_deviation_bps / 10_000
+    price_cap = (intended * protection.max_deviation_bps / 10_000
+                 if protection.max_deviation_bps is not None else None)
     atr_cap = atr * protection.max_atr_deviation if atr is not None and atr > 0 else None
     if diagnostics is not None:
         diagnostics.update(adverse_entry_deviation=deviation, price_deviation_cap=price_cap,
                            atr_deviation_cap=atr_cap)
-    if deviation > price_cap or (atr_cap is not None and deviation > atr_cap):
+    if (price_cap is not None and deviation > price_cap) or (atr_cap is not None and deviation > atr_cap):
         return None, "Adverse entry deviation too high"
     cost = entry_economics(side=side, intended=intended, fill=fill, stop=stop, target=target,
                            fee_rate=fee_bps / 10_000, slip_bps=0, spread_bps=0,

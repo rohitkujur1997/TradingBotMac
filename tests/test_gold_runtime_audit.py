@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import pytest
 
 from binocular.domain import Candle
+from binocular.entry import Quote
 from binocular.gold import MINUTE
 from binocular.gold_unified import UnifiedGoldConfig
 from binocular.notifications import Notice, paper_notice
@@ -37,7 +38,7 @@ def test_session_direction_confirmation_and_exit_matrix(name, family, side, conf
     failed = invalid_session["pending"]
     recent = bars[1:] + [invalid]
     assert config.confirm(invalid_session, [asdict(bar) for bar in recent], invalid, [2]*14) is None
-    assert failed["reason_code"] == "CONFIRMATION_FAILED"
+    assert failed["reason_code"] == "FOLLOW_THROUGH_FAILED"
     if family == "reversal":
         no_target = deepcopy(session)
         no_target["levels"]["poc"] = subsequent
@@ -56,7 +57,8 @@ def test_session_direction_confirmation_and_exit_matrix(name, family, side, conf
     monkeypatch.setattr(UnifiedGoldConfig, "evaluate", evaluate)
     bounds = config.bounds(config.local(candle.start).date())
     state = {}
-    confirmed, executed = GoldPaper.step(state, candle, bounds, config, contract=TERMS)
+    confirmed, executed = GoldPaper.step(state, candle, bounds, config, contract=TERMS,
+                                        quote=Quote(candle.close,candle.close,candle.end))
     assert executed["kind"] == "Entry"
     assert executed["margin"] <= 10 and executed["initial_risk"] <= 400 * config.risk_fraction
     assert confirmed["signal_id"] == executed["signal_id"]
@@ -65,6 +67,12 @@ def test_session_direction_confirmation_and_exit_matrix(name, family, side, conf
     assert not GoldPaper.step(state, candle, bounds, config, contract=TERMS)
     blocked = GoldPaper.step({}, candle, bounds, config, eligible=False, contract=TERMS)
     assert blocked[-1]["reason_code"] == "STALE_SIGNAL"
+    unavailable = GoldPaper.step({}, candle, bounds, config, contract=TERMS)
+    assert unavailable[-1]["reason_code"] == "MARKET_UNAVAILABLE"
+    stale = GoldPaper.step({}, candle, bounds, config, contract=TERMS,
+                           quote=Quote(candle.close,candle.close,candle.end-1))
+    assert stale[-1]["reason_code"] == "STALE_MARKET_QUOTE"
+
     for threshold, kind in ((signal["stop"], "Stop"), (signal["target"], "Target")):
         restored = deepcopy(state)
         following = Candle(candle.end, MINUTE, candle.close, max(candle.close, threshold),
@@ -133,7 +141,7 @@ def test_recovery_candle_stop_precedes_target_and_prefill_funding_is_ignored(sid
                  target=100+side*2, opened_at=UTC+1000, costs=config.model_dump(),
                  quantity=1, entry_id="open", trade_pnl=0, partial=False))
     events = GoldPaper.step(state, candle, bounds, config, funding=((UTC, 100, .01),))
-    exit_event, = events
+    exit_event, = [event for event in events if event["kind"]=="Stop"]
     assert exit_event["kind"] == "Stop"
     assert exit_event["fill"] == candle.open
     assert exit_event["pnl"] == -3

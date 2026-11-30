@@ -1,4 +1,4 @@
-"""Compare execution policies for the fixed November 23–30, 2026 UTC sample."""
+"""Run Gold market replay and compare Binocular policies for the fixed November 23–30, 2026 UTC sample."""
 import argparse
 import asyncio
 from dataclasses import replace
@@ -50,18 +50,17 @@ async def evaluate(cached_db=None):
     print("Coverage",len(rows),len(funding),len(btc),len(daily),flush=True)
     gold_config=UnifiedGoldConfig()
     for family in ("breakout","reversal"):
-        for policy in POLICIES:
-            config=gold_config.model_copy(update={"signal_family":family,"breakout_execution":policy,"reversal_execution":policy})
-            run=replay_gold(rows,config,start=start,end=end,funding=funding,contract=contract,visual=True)
-            entries=[e for e in run["events"] if e["kind"]=="Entry"]
-            print(family,policy,json.dumps({**{key:run[key] for key in ("closed_trades","net_pnl","profit_factor","expectancy","max_drawdown")},
-                "fees":run["account"]["fees"],"win_rate":run["win_rate"],
-                "candidate_count":sum(e["kind"]=="Candidate" for e in run["events"]),
-                "total_execution_cost":sum(run["account"][key] for key in ("fees","spread","slippage")),
-                "session_results":{group["session"]:{key:group[key] for key in ("entries","net")} for group in run["breakdown"] if group["family"]==family},
-                "confirmed":sum(e["kind"]=="Confirmed" for e in run["events"]),
-                "entries":len(entries),"expired":sum(e["kind"]=="Entry expired" for e in run["events"]),
-                "rejections":run["rejected_signals"],"session_entries":{group["session"]:group["entries"] for group in run["breakdown"] if group["family"]==family}}),flush=True)
+        config=gold_config.model_copy(update={"signal_family":family})
+        run=replay_gold(rows,config,start=start,end=end,funding=funding,contract=contract,visual=True)
+        entries=[e for e in run["events"] if e["kind"]=="Entry"]
+        print(family,"MARKET",json.dumps({**{key:run[key] for key in ("closed_trades","net_pnl","profit_factor","expectancy","max_drawdown")},
+            "fees":run["account"]["fees"],"win_rate":run["win_rate"],
+            "candidate_count":sum(e["kind"]=="Candidate" for e in run["events"]),
+            "total_execution_cost":sum(run["account"][key] for key in ("fees","spread","slippage")),
+            "session_results":{group["session"]:{key:group[key] for key in ("entries","net")} for group in run["breakdown"] if group["family"]==family},
+            "confirmed":sum(e["kind"]=="Confirmed" for e in run["events"]),
+            "entries":len(entries),"expired":sum(e["kind"]=="Entry expired" for e in run["events"]),
+            "rejections":run["rejected_signals"],"session_entries":{group["session"]:group["entries"] for group in run["breakdown"] if group["family"]==family}}),flush=True)
     config=replace(Config(),tick=10**-int(btc_contract["pricePrecision"]))
     for policy in POLICIES:
         orders, metrics=paper_timeline(btc,config,Risk(entry_policy=policy),btc_contract,"BTC-USDT","15m",start,end,daily)

@@ -546,10 +546,9 @@ def active_paper_summary(s, scanner_account, gold_account, daily_from):
         order["quantity"] * order["fill_price"] / (order.get("leverage") or s.paper.risk.leverage)
         for order in scanner_account["positions"]
     )
-    gold_margin = position["quantity"] * position["fill"] / position["costs"]["leverage"] if position else 0.
-    available = max(0., scanner_account["balance"] - scanner_margin) + max(0., gold_account["balance"] - gold_margin)
+    available = max(0., scanner_account["balance"] - scanner_margin) + gold_account["unallocated_wallet_balance"]
     return dict(**totals, equity=totals["balance"] + totals["unrealized"],
-                margin_used=scanner_margin + gold_margin, available_balance=available,
+                margin_used=scanner_margin + gold_account["reserved_margin"], available_balance=available,
                 daily=scanner_daily + gold_daily, positions=len(scanner_account["positions"]) + bool(position),
                 exposure=scanner_account["exposure"] + (position["quantity"] * position["fill"] if position else 0),
                 wallet_scope="independent_virtual_wallets")
@@ -692,11 +691,6 @@ async def portfolios(include_activity: bool = False, include_ledger: bool = Fals
                 event = stored["event"]
                 ledger.append(dict(id=f"pending:{symbol}:{interval}", symbol=symbol, time=stored["confirmed"],
                                    side=event["signal"]["side"], price=event["price"], kind="Entry pending", engine=BINOCULAR))
-        intent = gold.checkpoint.get("pending_entry")
-        if intent and 0 <= now - intent["confirmed"] <= gold.effective_config(now).max_entry_age_ms:
-            ledger.append(dict(id="gold-pending", symbol=gold.config.symbol, time=intent["confirmed"],
-                               side=intent["signal"]["side"], price=intent.get("limit_price") or intent["intended"],
-                               kind="Entry pending", engine=GOLD_UNIFIED))
         for (symbol, interval), evaluated in s.data.items():
             signal = evaluated.get("active")
             if signal:
@@ -1072,8 +1066,7 @@ async def unified_gold_replay(start: int, end: int, holdout: bool = False,
         updates["confirmation_minutes"] = confirmation_minutes
     if capital is not None:
         updates["starting_balance"] = capital
-    if entry_policy is not None:
-        updates.update(breakout_execution=entry_policy, reversal_execution=entry_policy)
+    # Old replay links may supply a policy. Unified Gold always uses market entry.
     return await replay_gold_api(app.state.unified, start, end, None, None, holdout, updates=updates)
 
 
@@ -1164,6 +1157,7 @@ async def replay_gold_api(gold, start, end, candidate_profile_start, candidate_p
             history_start = max(0, min(start, config.reference_window(config.local(start).date())[0]))
         visual = gold.portfolio == GOLD_UNIFIED
         if visual:
+            history_start = max(0, start - DAY)
             candles, quality = await research_history(gold.exchange, gold.scanner.database, market, "1m", history_start, end)
             if not candles:
                 raise ValueError("BingX returned no completed Gold candles for the requested range")

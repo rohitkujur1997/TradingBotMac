@@ -263,3 +263,7 @@ tr.notification-highlight { background:#1b4043; outline:1px solid #50d9ba; outli
 .history-scroll{max-height:65vh;overflow:auto}
 .gold-tape th:first-child,.gold-tape td:first-child{white-space:nowrap}
 .gold-tape :is(th,td):last-child{min-width:120px}
+.gold-profile-boundary{position:absolute;bottom:26px;border-left:1px dashed currentColor;padding-left:4px;white-space:nowrap;font-size:.67rem;text-shadow:0 1px 2px #000}
+.gold-chart-panel .historical-chart{height:clamp(300px,47vh,560px)}
+.gold-chart-panel .gold-replay{gap:6px;padding:7px}
+.session-shading{z-index:3}
