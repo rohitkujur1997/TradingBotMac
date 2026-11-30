@@ -520,6 +520,8 @@ class GoldPaper:
             for cost in ("fee", "slippage", "spread"):
                 if cost in event:
                     state[cost] = state.get(cost, 0) + event[cost]
+            if unified and kind in ("Entry", "Stop", "Target", "Partial", "Early exit"):
+                event["wallet_balance"] = state["start_balance"] + state["realized"]
             if kind == "Funding":
                 state["funding_pnl"] = state.get("funding_pnl", 0) + event["pnl"]
 
@@ -532,7 +534,7 @@ class GoldPaper:
             record("Profile unavailable", reason="Previous configured session is missing completed candles")
 
         def entry_link(signal):
-            return {key: signal[key] for key in ("session_id", "session_name", "family", "signal_id", "side")
+            return {key: signal[key] for key in ("session_id", "session_name", "session_local_date", "family", "signal_id", "side")
                     if key in signal}
 
         def signal_diagnostics(signal, intended):
@@ -612,7 +614,9 @@ class GoldPaper:
                 record("Entry", at=entry_time, fill=fill, price=execution.intended if execution else candle.close,
                        side=side, quantity=quantity, **(execution.audit() if execution else {}),
                        **(dict(diagnostics=economics) if unified else {}),
-                       **{key: signal[key] for key in ("session_id", "session_name", "family", "signal_id") if key in signal},
+                       **{key: signal[key] for key in ("session_id", "session_name", "session_local_date", "family", "signal_id", "levels") if key in signal},
+                       **(dict(leverage=config.leverage, notional=quantity*fill,
+                               margin=quantity*fill/config.leverage) if unified else {}),
                        stop=stop, target=target, initial_risk=quantity*risk, fee=fee, pnl=-fee,
                        slippage=quantity * (abs(fill-(execution.quote.ask if side == 1 else execution.quote.bid))
                                             if execution and execution.kind == "MARKET" else
@@ -689,7 +693,7 @@ class GoldPaper:
             stop, target = position["stop"], position["target"]
             costs = position["costs"]
             for stamp, mark, rate in funding:
-                if candle.start <= stamp < candle.end:
+                if max(candle.start, position.get("opened_at", candle.start)) <= stamp < candle.end:
                     pnl = -side * position["quantity"] * mark * rate
                     position["trade_pnl"] += pnl
                     record("Funding", pnl=pnl, price=mark, funding_rate=rate, funding_time=stamp,
@@ -718,7 +722,9 @@ class GoldPaper:
                 record(kind, fill=fill, price=price, side=side, quantity=quantity, pnl=pnl, fee=fee,
                        slippage=quantity * price * costs["slippage_bps"] / 10_000,
                        spread=quantity * price * costs["spread_bps"] / 20_000,
-                       **{key: position[key] for key in ("session_id", "session_name", "family") if key in position},
+                       **{key: position[key] for key in ("session_id", "session_name", "session_local_date", "family", "signal_id") if key in position},
+                       **(dict(protection=position.get("protection"), stop=stop, target=target,
+                               gross_pnl=side * quantity * (fill - position["fill"])) if unified else {}),
                        entry_id=position["entry_id"], trade_pnl=position["trade_pnl"])
                 if fraction:
                     position["quantity"] -= quantity
@@ -739,12 +745,16 @@ class GoldPaper:
                         protective *= (1 + side * fee) / ((1 - side * fee) * (1 - side * adverse))
                     if side * (candle.close - protective) > 0 and side * (protective - position["stop"]) > 0:
                         position["stop"] = protective
+                        if unified:
+                            position["protection"] = "Break-even"
                         record("Trail", stop=protective, entry_id=position["entry_id"], reason="Break-even")
             if state.get("position") and position["partial"] and costs["trailing_atr"] > 0 and len(state["ranges"]) == config.atr_period:
                 atr = sum(state["ranges"]) / config.atr_period
                 candidate = candle.close - side * atr * costs["trailing_atr"]
                 if side * (candidate - position["stop"]) > 0:
                     position["stop"] = candidate
+                    if unified:
+                        position["protection"] = "ATR trail"
                     record("Trail", stop=candidate, entry_id=position["entry_id"])
 
         if unified:

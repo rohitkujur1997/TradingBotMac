@@ -131,10 +131,12 @@ class UnifiedGoldConfig(GoldConfig):
         references = state.setdefault("gold_references", [])
         recent = state.setdefault("gold_minutes", [])
         visual = state.get("visual")
+        runtime_trace = state.get("runtime_trace")
+        trace_signals = visual or runtime_trace
         events, candidates = [], []
         if not contiguous:
             recent.clear()
-            if visual:
+            if trace_signals:
                 events.extend(dict(kind="Profile invalidated", session_id=key, reason="Missing candles")
                               for key in book)
             for item in book.values():
@@ -144,7 +146,10 @@ class UnifiedGoldConfig(GoldConfig):
         active = {w["id"]: w for w in self.windows(candle.start) if w["enabled"] and not w["closed"]
                   and w["start"] <= candle.start < w["end"]}
         for key in list(book.keys() - active.keys()):
-            del book[key]
+            session = book.pop(key)
+            if runtime_trace and not session.get("complete") and session.get("window"):
+                events.append(dict(kind="Session ended", session_id=key, window=session["window"],
+                                   reason="Complete session profile unavailable"))
         for key, window in active.items():
             if key not in book:
                 completed = [ref for ref in references if ref["end"] <= window["start"]]
@@ -153,7 +158,12 @@ class UnifiedGoldConfig(GoldConfig):
                                  previous_same=next((ref for ref in reversed(completed)
                                                      if ref["name"] == window["name"]), None),
                                  previous_chronological=completed[-1] if completed else None)
-                if visual and not book[key]["valid"]:
+                if runtime_trace:
+                    book[key]["window"] = window
+                    events.append(dict(kind="Session started", session_id=key, window=window,
+                                       previous=book[key]["previous_chronological"],
+                                       joined=candle.start > window["start"]))
+                if trace_signals and not book[key]["valid"]:
                     events.append(dict(kind="Profile unavailable", session_id=key, reason="Missing opening candles"))
                 if visual and completed:
                     prior = completed[-1]
@@ -182,17 +192,20 @@ class UnifiedGoldConfig(GoldConfig):
                     if visual:
                         opening_range = dict(range_high=max(bar["high"] for bar in session["bars"]),
                                              range_low=min(bar["low"] for bar in session["bars"]))
-                    events.append(dict(kind="Profile frozen", session_id=key, **levels, **opening_range))
+                    events.append(dict(kind="Profile frozen", session_id=key, window=window, **levels, **opening_range))
                 if candle.end == window["end"]:
                     references.append(dict(window, levels=levels))
                     del references[:-32]
-                    events.append(dict(kind="Session completed", session_id=key, **levels))
+                    session["complete"] = True
+                    events.append(dict(kind="Session completed", session_id=key, window=window, **levels))
             if candle.start >= window["freeze"] and session["levels"] and candle.end < window["end"]:
                 pending = session.get("pending")
                 signal = self.confirm(session, recent, candle, state["ranges"])
                 next_pending = session.get("pending")
                 trace = dict(session_id=key, session_name=window["name"])
-                if visual:
+                if runtime_trace:
+                    trace["session_local_date"] = window["local_date"]
+                if trace_signals:
                     trace.update(levels=session["levels"], context=state.get("gold_context"), signal_interval="15m")
                     if next_pending and next_pending is not pending:
                         signal_id = f"{key}:{candle.end}:{next_pending['family']}"
@@ -200,11 +213,11 @@ class UnifiedGoldConfig(GoldConfig):
                         events.append(dict(kind="Candidate", **trace, signal_id=signal_id,
                                            price=candle.close, side=next_pending["side"], family=next_pending["family"]))
                     if pending and next_pending is not pending and not signal:
-                        events.append(dict(kind="Expired", **trace, signal_id=pending["signal_id"], price=candle.close,
+                        events.append(dict(kind="Expired", **trace, signal_id=pending.get("signal_id"), price=candle.close,
                                            side=pending["side"], family=pending["family"],
                                            reason="Five-minute follow-through or valid target missing"))
                     if signal and pending:
-                        trace["signal_id"] = pending["signal_id"]
+                        trace["signal_id"] = pending.get("signal_id")
                 if signal:
                     candidates.append(dict(signal, **trace))
         hourly = aggregate([Candle(**row) for row in recent], 60 * MINUTE, candle.end)
@@ -215,7 +228,7 @@ class UnifiedGoldConfig(GoldConfig):
                                          "Bearish" if change < 0 else "Balanced", range=bar.high - bar.low)
         state["levels"] = next((book[key]["levels"] for key in active if book[key]["valid"] and book[key]["levels"]), None)
         if len({candidate["side"] for candidate in candidates}) > 1:
-            if visual:
+            if trace_signals:
                 events.extend(dict(kind="Confirmed", price=candle.close, **candidate) for candidate in candidates)
                 return events + [dict(kind="Entry skipped", reason="Opposing session signals",
                                       price=candle.close, **candidate) for candidate in candidates], None
@@ -224,7 +237,7 @@ class UnifiedGoldConfig(GoldConfig):
             return events, None
         chosen = min(candidates, key=lambda candidate: abs(candle.close - candidate["stop"]) /
                      abs(candidate["target"] - candle.close))
-        if visual:
+        if trace_signals:
             events.extend(dict(kind="Confirmed", price=candle.close, **candidate) for candidate in candidates)
             events.extend(dict(kind="Entry skipped", reason="Higher reward-to-risk candidate selected",
                                price=candle.close, **candidate) for candidate in candidates if candidate is not chosen)

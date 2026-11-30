@@ -311,3 +311,46 @@ def test_routine_entry_skips_are_local_but_portfolio_guards_deduplicate():
     assert first.id == second.id and first.critical
     assert paper_guard("Daily loss limit reached", "binocular", 200_000) != paper_guard(
         "Daily loss limit reached", "binocular", 300_000)
+
+
+def test_unified_gold_rejections_and_pending_notifications_are_persistently_deduplicated(tmp_path):
+    from binocular.macos_notifications import NativePreferences
+
+    class MockTransport:
+        async def send(self, *args):
+            return None
+
+    async def run():
+        with database_session(tmp_path / "settings.sqlite") as database:
+            db = database.driver_connection
+            keychain = Keychain()
+            notify = service(db, MockTransport(), keychain)
+            notify.mac.transport = MockTransport()
+            await notify.configure(preferences(), TOKEN)
+            notify.mac.configure(NativePreferences(enabled=True))
+            stamp = NOW * 1000
+            with db:
+                for index, (kind, reason) in enumerate((
+                    ("Entry pending", "Waiting for valid retest"), ("Entry pending", "Waiting for valid retest"),
+                    ("Entry skipped", "The target leaves no positive reward after modeled trading costs"),
+                )):
+                    row = dict(id=f"audit:{index}", kind=kind, time=stamp, session="2026-11-25",
+                               session_name="London", family="reversal", side=-1, signal_id="london-reversal",
+                               symbol="NCCOGOLD2USD-USDT", reason=reason,
+                               reason_code="NONPOSITIVE_NET_REWARD" if kind=="Entry skipped" else "WAITING_FOR_RETEST")
+                    db.execute("INSERT INTO unified_gold_event VALUES (?,?,?,?)",
+                               (row["id"], row["session"], stamp, json.dumps(row)))
+            notify.capture(NOW)
+            await notify.deliver_one(NOW)
+            await notify.mac.deliver_one(NOW)
+            assert db.execute("SELECT count(*) FROM notification_outbox WHERE status='sent'").fetchone()[0] == 1
+            assert db.execute("SELECT count(*) FROM mac_notification WHERE status='accepted'").fetchone()[0] == 1
+            reopened = service(db, None, keychain)
+            reopened.capture(NOW)
+            for table in ("notification_outbox", "mac_notification"):
+                messages = db.execute(f"SELECT message FROM {table} WHERE scope='gold_unified'").fetchall()
+                assert len(messages) == 2
+                assert any("NONPOSITIVE_NET_REWARD" in text and "London" in text for text, in messages)
+                assert all("opened" not in text for text, in messages)
+
+    asyncio.run(run())

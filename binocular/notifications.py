@@ -585,6 +585,48 @@ class NotificationService:
                 pass
 
 
+def gold_event_details(row):
+    """Format only fields persisted by Unified Gold."""
+    def ist(ms):
+        return datetime.fromtimestamp(ms / 1000, KOLKATA).strftime("%d %b %H:%M:%S IST")
+
+    session = row.get("window") or {}
+    context = [row.get("session_name") or session.get("name"),
+               row.get("session_local_date") or session.get("local_date"), row.get("family"), ist(row["time"])]
+    if session:
+        context.append(f"Window {ist(session['start'])}–{ist(session['end'])}")
+    previous = row.get("previous")
+    if previous:
+        levels = previous["levels"]
+        context.append(f"Previous {previous['name']} {previous['local_date']} "
+                       f"VAH {levels['vah']:.2f} · VAL {levels['val']:.2f} · POC {levels['poc']:.2f}")
+    if row.get("modeled_recovery"):
+        context.append("Estimated recovery fill from completed candle")
+    levels = row.get("levels") or row
+    if all(key in levels for key in ("vah", "val", "poc")):
+        context.append(f"VAH {levels['vah']:.2f} · VAL {levels['val']:.2f} · POC {levels['poc']:.2f}")
+    diagnostics = row.get("diagnostics") or {}
+    values = (
+        ("Signal", row.get("price") if row["kind"] == "Confirmed" else diagnostics.get("signal_price")),
+        ("Quantity", row.get("quantity")), ("Notional", row.get("notional")), ("Margin", row.get("margin")),
+        ("Leverage", row.get("leverage")), ("SL", row.get("stop")), ("TP", row.get("target")),
+        ("Gross R:R", diagnostics.get("gross_rr")), ("Net R:R", diagnostics.get("net_rr")),
+        ("Fee", row.get("fee")), ("Spread", row.get("spread")), ("Slippage", row.get("slippage")),
+        ("Gross fill P&L", row.get("gross_pnl")), ("Net trade P&L", row.get("trade_pnl")),
+        ("Wallet", row.get("wallet_balance")),
+    )
+    context.extend(f"{label} {amount:.4g}" for label, amount in values if amount is not None)
+    if row.get("confirmation_time") is not None:
+        context.append(f"Confirmed {ist(row['confirmation_time'])}")
+    context.extend(str(row[key]) for key in ("execution_type", "reason_code") if row.get(key))
+    if row.get("signal_id"):
+        context.append(f"Signal ID {row['signal_id']}")
+    trade_id = row.get("entry_id") or (row["id"] if row["kind"] == "Entry" else None)
+    if trade_id:
+        context.append(f"Trade ID {trade_id}")
+    return " · ".join(str(item) for item in context if item)
+
+
 def paper_notice(table, row):
     gold = table in ("gold_event", "ny_gold_event", "unified_gold_event")
     if not gold and (len(row.get("targets", ())) == 4 or row.get("portfolio_id") == "gg_shot"):
@@ -605,6 +647,8 @@ def paper_notice(table, row):
                  "TARGET HIT": "Take-profit", "EARLY EXIT": "Early exit", "Early exit": "Early exit", "REVERSAL": "Reversal"}[kind]
         critical = kind in ("Stop", "STOP LOSS")
         notice = Notice.STOP_LOSS if critical else Notice.TAKE_PROFIT if kind in ("Target", "TARGET HIT") else Notice.CLOSED
+        if kind == "Stop" and row.get("protection"):
+            label = f"{row['protection']} stop hit"
         text = f"{text} · {label} at {price:g} · realized {row['pnl']:+.2f} USDT"
     elif kind in ("Manual close", "MANUAL CLOSE"):
         notice, text = Notice.CLOSED, f"{text} · manual exit at {price:g} · realized {row['pnl']:+.2f} USDT"
@@ -616,12 +660,29 @@ def paper_notice(table, row):
         notice, text = Notice.GOLD_SWEEP, f"{text} liquidity sweep at {row['price']:g}"
     elif kind == "Confirmed":
         notice, text = Notice.SIGNAL, f"{text} signal confirmed at {row['price']:g}"
+    elif scope == GOLD_UNIFIED and kind in ("Entry pending", "Entry expired"):
+        notice, text = Notice.SIGNAL, f"{text} · {kind}"
+        if kind == "Entry pending" and row.get("signal_id"):
+            identifier = f"{scope}:pending:{row['signal_id']}"
+        if row.get("reason"):
+            text += f" · {row['reason']}"
+    elif scope == GOLD_UNIFIED and kind == "Session started":
+        notice = Notice.GOLD_STARTED
+        action = "joined session" if row.get("joined") else "session started · building opening profile"
+        text = f"{text} · {action}"
+    elif scope == GOLD_UNIFIED and kind == "Session ended":
+        notice, text = Notice.GOLD_COMPLETED, f"{text} · session ended · {row['reason']}"
+    elif scope == GOLD_UNIFIED and kind == "Profile invalidated":
+        notice, text = Notice.MISSING, f"{text} · profile invalidated · {row['reason']}"
     elif kind == "Entry skipped":
         guard = paper_guard(row.get("reason"), scope, row["time"] // 1000, session=row.get("session"))
         if guard is None:
-            return None
-        notice, identifier = guard
-        critical, text = True, f"{text} · paper entries paused · {row['reason']}"
+            if scope != GOLD_UNIFIED or not row.get("reason_code"):
+                return None
+            notice, text = Notice.SIGNAL, f"{text} · entry rejected · {row['reason']}"
+        else:
+            notice, identifier = guard
+            critical, text = True, f"{text} · paper entries paused · {row['reason']}"
     elif kind == "Daily loss lockout":
         notice, identifier = paper_guard(kind, scope, row["time"] // 1000, session=row["session"])
         critical, text = True, f"{text} · daily loss lockout active"
@@ -635,6 +696,8 @@ def paper_notice(table, row):
         notice, text = Notice.MISSING, f"{text} · profile unavailable · {row['reason']}"
     else:
         return None
+    if scope == GOLD_UNIFIED:
+        text += "\n" + gold_event_details(row)
     if gold:
         label = {GOLD_UNIFIED: "Unified Gold", GOLD_NY: "Gold New York", GOLD_ASIAN: "Gold Asian"}[scope]
         text = text.replace("PAPER · ", f"PAPER · {label} · ", 1)

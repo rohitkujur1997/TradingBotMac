@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 from time import monotonic, time
+from uuid import uuid4
 
 import httpx
 
@@ -60,6 +61,9 @@ class GoldRuntime:
         self.had_connection = False
         self.retiring = False
         self.seek = 0
+        self.sync_pending = False
+        self.sync_failed = False
+        self.synced_once = bool(self.checkpoint.get("cursor"))
 
     def start(self):
         if self.enabled and not self.scanner.stop and (self.task is None or self.task.done()):
@@ -115,16 +119,16 @@ class GoldRuntime:
         cursor = self.checkpoint.get("cursor", 0)
         same_day = self.checkpoint.get("session") == day.isoformat()
         start = cursor if position else max(bounds[0], cursor, self.seek)
-        if self.portfolio == GOLD_UNIFIED and not cursor and not self.seek:
+        if self.portfolio == GOLD_UNIFIED and not position:
             active = [w["start"] for w in config.windows(stamp) if w["enabled"] and not w["closed"]
-                      and w["start"] <= stamp < w["end"]]
-            start = min([start, *active])
+                      and w["start"] <= stamp and bounds[0] < w["end"]]
+            start = max(cursor, self.seek, min([bounds[0], *active]))
         width = config.candle_interval
         last_closed = stamp // width * width
         end = min(last_closed, start + 480 * width)
         if not position:
             end = min(end, bounds[-1])
-        if start >= end:
+        if start >= end and self.portfolio != GOLD_UNIFIED:
             return
         if not self.market or self.requested_symbol != config.symbol:
             market = await gold_contract(self.exchange, config.symbol)
@@ -137,6 +141,10 @@ class GoldRuntime:
                 self.chart.extend(self.paper.candles(market))
                 self.chart_symbol = market
             self.socket.attach(self, [f"{market}@kline_{config.native_interval}"], self.on_packet, self.on_status)
+        if start >= end:
+            if cursor >= last_closed and self.portfolio == GOLD_UNIFIED:
+                self.publish_sync(config, stamp)
+            return
         contract = None
         if self.portfolio == GOLD_UNIFIED:
             try:
@@ -195,6 +203,8 @@ class GoldRuntime:
                 state["generation"] = self.generation
                 eligible = (quote_now - candle.end <= 30_000
                             and candle.end > max(self.reset_floor, state.get("manual_close_at", 0)))
+            if self.portfolio == GOLD_UNIFIED:
+                state["runtime_trace"] = True
             events = self.paper.step(state, candle, candle_bounds, config, eligible=eligible,
                                      funding=funding, reference=references.get(candle_day), contract=contract,
                                      quote=quote, quote_now=quote_now)
@@ -208,6 +218,9 @@ class GoldRuntime:
             for event in events:
                 event["symbol"] = config.symbol
                 event["portfolio_id"] = self.portfolio
+                if (self.portfolio == GOLD_UNIFIED and event["kind"] in ("Stop", "Target", "Partial", "Early exit")
+                        and stamp - candle.end > 30_000):
+                    event["modeled_recovery"] = True
             self.paper.commit(state, events, candle=candle)
             self.checkpoint = state
             self.chart.append(asdict(candle))
@@ -218,8 +231,46 @@ class GoldRuntime:
                 self.seek = end
             raise ValueError(f"Waiting for missing completed {config.native_interval} candle at {datetime.fromtimestamp(expected / 1000, timezone.utc).isoformat()}")
 
+        if self.portfolio == GOLD_UNIFIED and expected == last_closed:
+            self.publish_sync(config, stamp)
+
         if self.retiring and not self.checkpoint.get("position"):
             self.apply(self.config, False)
+
+    def publish_sync(self, config, stamp):
+        notice = getattr(self.scanner, "notice", None)
+        if not notice or not (self.sync_pending or self.sync_failed):
+            return
+        active = [w for w in config.windows(stamp - 1) if w["enabled"] and not w["closed"]
+                  and w["start"] <= stamp - 1 < w["end"]]
+        sessions = self.checkpoint.get("gold_sessions", {})
+        lines, unavailable = [], False
+        for window in active:
+            progress = sessions.get(window["id"], {})
+            profile = progress.get("levels") if progress.get("valid") else None
+            awaiting_first = stamp < window["start"] + config.candle_interval and not progress
+            missing = (not progress.get("valid") or (stamp >= window["freeze"] and not profile)) and not awaiting_first
+            unavailable |= missing
+            status = "Opening profile unavailable" if missing else "Opening profile building"
+            if profile:
+                status = f"Frozen VAH {profile['vah']:.2f} · VAL {profile['val']:.2f} · POC {profile['poc']:.2f}"
+            reference = progress.get("previous_chronological")
+            if reference:
+                status += f" · Previous {reference['name']} {reference['local_date']}"
+            lines.append(f"{window['name']} {window['local_date']} · {status}")
+        transition = "Synchronized after recovery" if self.sync_failed or self.synced_once else "Startup synchronized"
+        if unavailable:
+            transition = "Synchronized candles · session profile unavailable"
+        text = "\n".join(lines) if lines else "No configured session currently open"
+        now = datetime.fromtimestamp(stamp / 1000, IST).strftime("%d %b %H:%M:%S IST")
+        position = int(bool(self.checkpoint.get("position")))
+        notice(Notice.MISSING if unavailable else Notice.CONNECTION,
+               f"PAPER · {config.symbol} · {transition} · {now}\n{text}\n"
+               f"Breakout {config.breakout_execution} · Reversal {config.reversal_execution} · Open paper positions {position}",
+               f"gold-sync:{uuid4().hex}", scope=self.portfolio)
+        self.sync_pending = False
+        self.sync_failed = False
+        self.synced_once = True
 
     async def previous_profile(self, config, day, now):
         try:
@@ -271,7 +322,9 @@ class GoldRuntime:
     def on_status(self, connected):
         notice = getattr(self.scanner, "notice", None)
         if notice and self.connected != connected:
-            if connected:
+            if connected and self.portfolio == GOLD_UNIFIED:
+                self.sync_pending |= self.had_connection
+            elif connected:
                 status = "restored" if self.had_connection else "connected"
                 notice(Notice.CONNECTION, f"{self.label} worker · BingX WebSocket {status}", scope=self.portfolio)
             else:
@@ -284,6 +337,7 @@ class GoldRuntime:
     async def run(self):
         self.wake = asyncio.Event()
         self.bucket = None
+        self.sync_pending = self.portfolio == GOLD_UNIFIED
         try:
             while self.enabled:
                 self.wake.clear()
@@ -293,6 +347,12 @@ class GoldRuntime:
                     self.error = None
                 except (ValueError, KeyError, TypeError, httpx.HTTPError, sqlite3.OperationalError) as error:
                     self.error = str(error)
+                    if self.portfolio == GOLD_UNIFIED and not self.sync_failed:
+                        self.sync_failed = True
+                        notice = getattr(self.scanner, "notice", None)
+                        if notice:
+                            notice(Notice.MISSING, f"PAPER · {self.config.symbol} · Gold market data synchronization failed",
+                                   f"gold-sync-error:{uuid4().hex}", critical=True, scope=self.portfolio)
                 try:
                     await asyncio.wait_for(self.wake.wait(), timeout=10 if self.portfolio == GOLD_UNIFIED else 15 if self.error else 30)
                 except TimeoutError:
@@ -332,7 +392,7 @@ class GoldRuntime:
                          "Signal monitoring" if progress.get("levels") else "Profile building")
                 completed = [ref for ref in profiles if ref["end"] <= window["start"]]
                 same = next((ref for ref in reversed(completed) if ref["name"] == window["name"]), None)
-                visible.append(dict(window, phase=phase, levels=progress.get("levels"), previous_same=same,
+                visible.append(dict(window, phase=phase, levels=progress.get("levels") if progress.get("valid") else None, previous_same=same,
                                     latest_signal=signals.get(window["id"]),
                                     developing=progress.get("developing"), previous_chronological=max(
                                         completed, key=lambda ref: ref["end"], default=None)))
@@ -406,7 +466,24 @@ class GoldRuntime:
         else:
             status = "Degraded" if self.error else "Running"
         calendar, market_availability = self.session_status(now, config, events)
-        return dict(identifier=self.portfolio, timeframe=config.native_interval,
+        diagnostics = {}
+        if self.portfolio == GOLD_UNIFIED:
+            counts = {(window.name, family): dict(session=window.name, family=family, candidates=0,
+                      confirmations=0, rejections=0, entries=0, targets=0, stops=0, early_exits=0, pnl=0.)
+                      for window in config.sessions for family in ("breakout", "reversal")}
+            entries = {event["id"]: event for event in events if event["kind"] == "Entry"}
+            for event in events:
+                origin = entries.get(event.get("entry_id"), event)
+                bucket = counts.get((origin.get("session_name"), origin.get("family")))
+                if bucket is None:
+                    continue
+                key = {"Candidate": "candidates", "Confirmed": "confirmations", "Entry skipped": "rejections",
+                       "Entry": "entries", "Target": "targets", "Stop": "stops", "Early exit": "early_exits"}.get(event["kind"])
+                if key:
+                    bucket[key] += 1
+                bucket["pnl"] += event.get("pnl", 0.)
+            diagnostics = dict(pending_order=state.get("pending_entry"), session_activity=list(counts.values()))
+        return dict(**diagnostics, identifier=self.portfolio, timeframe=config.native_interval,
                     interpretation=("Four session calendars · breakout and reversal" if self.portfolio == GOLD_UNIFIED else
                                     "Morning sweep and reversal" if config.morning_reversal else
                                     "Previous completed New York session profile" if config.uses_previous_profile else

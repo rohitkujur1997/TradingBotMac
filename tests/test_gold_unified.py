@@ -1,3 +1,4 @@
+import pytest
 from datetime import datetime, time, timezone
 import json
 
@@ -117,14 +118,15 @@ def test_daily_loss_lockout_survives_serialization_and_rolls_at_utc_midnight():
     assert resumed["day_open_equity"] < 1000
 
 
-def test_worker_reconciles_existing_paper_position_after_restart(monkeypatch, tmp_path):
+@pytest.mark.parametrize("policy", ["LEGACY", "MARKET", "LIMIT", "SMART_HYBRID"])
+def test_worker_reconciles_existing_paper_position_after_restart(monkeypatch, tmp_path, policy):
     import asyncio
     from types import SimpleNamespace
     from binocular import gold_runtime
     from binocular.persistence import database_session
 
     opened = stamp("2026-01-12T08:00")
-    config = UnifiedGoldConfig(sessions=(SessionWindow(name="London", opens=time(8), closes=time(10),
+    config = UnifiedGoldConfig(breakout_execution=policy, sessions=(SessionWindow(name="London", opens=time(8), closes=time(10),
                                                        opening_minutes=15),))
     now = opened + 35 * MINUTE + 1000
     bars = []
@@ -144,6 +146,10 @@ def test_worker_reconciles_existing_paper_position_after_restart(monkeypatch, tm
         async def candles(self, symbol, interval, limit, startTime, endTime):
             assert (symbol, interval) == (config.symbol, "1m")
             return [row for row in bars if startTime <= row.start <= endTime][:limit]
+
+        async def entry_quote(self, _):
+            from binocular.entry import Quote
+            return Quote(103.98, 103.99, now, 50, 50)
 
         async def funding(self, *_):
             return []

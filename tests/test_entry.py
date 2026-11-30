@@ -194,7 +194,9 @@ def test_reported_signal_paper_ledger_and_notification_lifecycle(monkeypatch, tm
             assert decision["reason_code"] == "NONPOSITIVE_NET_REWARD"
             assert ledger.load().get("position") is None
             assert GoldPaper.account(state, config)["balance"] == config.starting_balance
-            assert paper_notice("unified_gold_event", decision) is None
+            notice = paper_notice("unified_gold_event", decision)
+            assert notice.kind == Notice.SIGNAL
+            assert "NONPOSITIVE_NET_REWARD" in notice.text
         else:
             assert decision["kind"] == "Entry"
             row = dict(decision, symbol=config.symbol)

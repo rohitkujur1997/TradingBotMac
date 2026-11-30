@@ -20,6 +20,9 @@ type GoldState = {execution_mode:string; calendar:{sessions?:SessionWindow[];nex
   levels:{side:number; val:number; vah:number; poc:number}|null; confirmation:string|null;
   account:{balance:number; position:{side:number; fill:number; quantity:number; stop:number; target:number; partial:boolean;session_id?:string}|null;
     estimated_margin?:number; daily_locked?:boolean; daily:number; realized:number; unrealized:number; fees:number; spread:number; slippage:number; funding_pnl:number};
+  pending_order?:{signal:{session_name:string;family:string;side:number};intended:number}|null;
+  session_activity?:{session:string;family:string;candidates:number;confirmations:number;rejections:number;entries:number;
+    targets:number;stops:number;early_exits:number;pnl:number}[];
   events:Audit[]; candles:Candle[]; heartbeat:number|null; last_market_update:number|null;
   context?:{direction:string; range:number; as_of:number}; error:string|null; websocket:boolean; status:string; service:string; funding_status:string; funding_unverified_minutes:number
 }
@@ -69,10 +72,19 @@ function GoldChart({data,zone}:{data:GoldState;zone:string}) {
     candles.setData(data.candles.map(bar=>({...bar,time:utc(bar.start)})))
     const width=data.timeframe==='15m'?900_000:60_000
     const starts=new Set(data.candles.map(bar=>bar.start))
-    markers.current.setMarkers(data.events.filter(event=>starts.has(event.time-width) && ['Sweep','Confirmed','Entry'].includes(event.kind))
-      .reverse().map(event=>({time:utc(event.time-width),position:event.side===1?'belowBar':'aboveBar',
-        shape:event.kind==='Entry'?(event.side===1?'arrowUp':'arrowDown'):'circle',
-        color:event.kind==='Sweep'?'#ffb55a':'#56d6bb',text:event.kind})))
+    const markerKinds=['Sweep','Candidate','Confirmed','Entry skipped','Entry','Stop','Target','Early exit','Manual close','Partial']
+    const plotted=data.events.flatMap(event=>{
+      const start=event.kind==='Entry'&&event.time%width!==0
+        ?Math.floor(event.time/width)*width:Math.floor((event.time-1)/width)*width
+      if(!starts.has(start)||!markerKinds.includes(event.kind))return []
+      const entry=event.kind==='Entry'
+      const setup=event.family ? event.family+' '+(event.side===1?'long':'short') : ''
+      const text=event.kind==='Confirmed'?setup+' confirmed':event.kind
+      return [{time:utc(start),position:event.side===1?'belowBar' as const:'aboveBar' as const,
+        shape:entry?(event.side===1?'arrowUp' as const:'arrowDown' as const):'circle' as const,
+        color:entry?'#56d6bb':event.kind==='Entry skipped'||event.kind==='Stop'?'#e56d81':'#eeb36b',text}]
+    })
+    markers.current.setMarkers(plotted.sort((a,b)=>a.time-b.time))
     const levels:[string,number|undefined,string][]=[
       ['VAH',data.levels?.vah,'#6cacf4'],['VAL',data.levels?.val,'#6cacf4'],['POC',data.levels?.poc,'#ffb55a'],
       ['Stop',data.account.position?.stop,'#e56d81'],['Target',data.account.position?.target,'#56d6bb'],
@@ -248,7 +260,22 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
       <dl className="levels">{Object.entries(metrics).filter(([label])=>(!isNY && !unified) || label!=='Morning direction').map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
       {unified && data.context && <p>Last completed hourly candle · {data.context.direction} · range {number(data.context.range)} · {timestamp(data.context.as_of,zone)}</p>}
       {data.account.daily_locked && <p role="status">Daily loss lockout active until the next UTC trading day</p>}
+      {unified&&<dl className="levels">
+        <div><dt>Breakout policy</dt><dd>{String(data.effective_config.breakout_execution)}</dd></div>
+        <div><dt>Reversal policy</dt><dd>{String(data.effective_config.reversal_execution)}</dd></div>
+        <div><dt>Latest candidate</dt><dd>{data.events.find(event=>event.kind==='Candidate')?.family??'—'}</dd></div>
+        <div><dt>Latest rejection</dt><dd>{data.events.find(event=>event.kind==='Entry skipped')?.reason??'—'}</dd></div>
+        <div><dt>Pending paper entry</dt><dd>{data.pending_order
+          ? [data.pending_order.signal.session_name,data.pending_order.signal.family,number(data.pending_order.intended)].join(' · ')
+          : 'None'}</dd></div>
+      </dl>}
       <GoldChart data={data} zone={zone}/>
+      {unified&&data.session_activity&&<details><summary>Session activity · latest {data.events.length} paper events</summary>
+        <div className="table-wrap"><table><thead><tr>{['Session','Setup','Candidates','Confirmed','Rejected','Entries','TP','SL','Early exits','Net P&L (USDT)'].map(label=><th key={label}>{label}</th>)}</tr></thead>
+          <tbody>{data.session_activity.map(row=><tr key={row.session+row.family}>
+            <td>{row.session}</td><td>{row.family}</td><td>{row.candidates}</td><td>{row.confirmations}</td>
+            <td>{row.rejections}</td><td>{row.entries}</td><td>{row.targets}</td><td>{row.stops}</td>
+            <td>{row.early_exits}</td><td>{row.pnl.toFixed(2)}</td></tr>)}</tbody></table></div></details>}
       <details open={highlightedEvent!=null}><summary>Session and paper events</summary><AuditTable events={data.events} zone={zone} highlighted={highlightedEvent}/></details>
     </>}
     {view==='Workspace' && advanced && <button aria-expanded={workspaceSettings} onClick={()=>setWorkspaceSettings(!workspaceSettings)}>
