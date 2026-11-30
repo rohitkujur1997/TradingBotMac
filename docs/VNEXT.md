@@ -29,3 +29,9 @@ Both New York variants replayed the same 384 completed public BingX 15-minute ca
 ## Run on macOS
 
 Follow the [README](../README.md#run-on-macos) for Python, Node, and native Tauri commands. Use [LaunchAgent commands](GOLD_ASIAN_SESSION.md#optional-macos-launchagent) only when you choose login startup. The LaunchAgent setup configures rotation for runtime logs. The application respects macOS sleep and relies on gap recovery after wake.
+
+## Automation supervisor
+
+The backend checks opted-in paper workers every 30 seconds. A stopped worker or a heartbeat over three minutes old triggers an isolated restart. Repeated data failures generate a strategy-scoped service alert using the existing macOS and Telegram outboxes and preferences. Recovery respects the saved worker intent, emergency stop and reset lock. Strategy settings and risk rules remain user-controlled.
+
+The workers retain their current checkpoints and candle validation. The supervisor reports worker heartbeats, data timestamps and process-local restart counts in **System health**. Gold workers can be healthy and idle outside a session. Shared socket reconnects and pending delivery totals are process-level indicators. Peak RSS is a high-water mark, and CPU is sampled between supervisor checks. A real Mac sleep/wake and live-session soak is separate from the simulated-clock coverage.

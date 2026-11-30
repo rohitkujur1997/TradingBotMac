@@ -62,7 +62,8 @@ def test_research_api_keeps_paper_state_separate(tmp_path, monkeypatch):
         return 1000*60_000
 
     async def contracts(self):
-        return [{"symbol": "BTC-USDT", "pricePrecision": 2, "maxLongLeverage": 25}]
+        return [{"symbol": "BTC-USDT", "pricePrecision": 2, "maxLongLeverage": 25,
+                 "quantityPrecision": 3, "tradeMinQuantity": .001, "tradeMinUSDT": 2}]
 
     async def fetch(self, symbol, interval, limit, startTime, endTime):
         return candles(startTime//60_000, endTime//60_000+1)
@@ -83,6 +84,14 @@ def test_research_api_keeps_paper_state_separate(tmp_path, monkeypatch):
         study = client.get("/api/research/replay", params={**params, "train": 80, "test": 30, "holdout": 30})
         assert study.status_code == 200, study.text
         assert study.json()["holdout"]["test_start"] == 170*60_000
+        paper = client.get("/api/research/replay", params={**params, "paper_rules": True})
+        assert paper.is_success and paper.json()["assumptions"]["paper_rules"]
+        assert paper.json()["funding"] == []
+        paper_study = client.get("/api/research/replay", params={**params, "paper_rules": True,
+                                                                  "train": 80, "test": 30, "holdout": 30})
+        assert paper_study.is_success and "selection_counts" in paper_study.json()
+        assert client.get("/api/research/replay", params={**params, "paper_rules": True,
+                                                          "leverage": 10}).status_code == 422
         after = client.get("/api/portfolios").json()["portfolios"]
         assert [p["account"] for p in initial] == [p["account"] for p in after]
 
@@ -144,3 +153,81 @@ def test_binocular_capital_sizes_positions_when_leverage_is_selected(monkeypatch
     assert run(1000, 1)["metrics"]["net_pnl"] == 100
     assert run(2000, 1)["metrics"]["net_pnl"] == 200
     assert run(1000, 2)["trades"][0]["quantity"] == pytest.approx(20)
+
+
+def test_paper_timeline_matches_runtime_settlement_and_cannot_see_future(monkeypatch):
+    from dataclasses import asdict, dataclass
+    import sqlite3
+    from binocular import research
+    from binocular.paper import Paper, Risk
+    from binocular.strategy import Config
+
+    @dataclass
+    class Entry:
+        time: int
+        state: str = "LONG"
+        price: float = 100
+        signal: dict = None
+
+    class FixtureStrategy:
+        def __init__(self, config):
+            pass
+
+        def update(self, candle, exchange_time):
+            if candle.start == 0:
+                return Entry(0, signal=dict(side=1, time=0, price=100, stop=95, targets=[105, 110, 115]))
+
+    rows = [Candle(i * 60_000, 60_000, max(100, low), high, low, close, 1)
+            for i, (high, low, close) in enumerate([(102, 99, 100), (111, 99, 107), (110, 106, 109), (107, 99, 100)])]
+    contract = dict(quantityPrecision=3, minSizeCoin=.001, minSizeUsd=1)
+    risk = Risk(partial_fraction=.5, trailing_pct=1)
+    config = Config()
+    monkeypatch.setattr(research, "Strategy", FixtureStrategy)
+    fills, metrics = research.paper_timeline(rows, config, risk, contract, "BTC-USDT", "1m", 0, rows[-1].end)
+    prefix, _ = research.paper_timeline(rows, config, risk, contract, "BTC-USDT", "1m", 0, rows[1].end)
+    assert prefix == fills[:2]
+    assert [row["state"] for row in fills] == ["LONG", "PARTIAL EXIT", "TRAIL STOP", "STOP LOSS"]
+    with sqlite3.connect(":memory:") as db:
+        paper = Paper(db, risk)
+        strategy = FixtureStrategy(config)
+        for row in rows:
+            event = strategy.update(row, row.end)
+            paper.process_candle("BTC-USDT", "1m", asdict(row), asdict(event) if event else None,
+                                 row.end, contract, config, allow_entry=True)
+        assert fills == list(reversed(paper.orders()))
+        assert metrics["net_pnl"] == paper.realized()
+
+
+def test_cancelled_history_restarts_from_durable_page_boundary(tmp_path):
+    import pytest
+
+    class Exchange:
+        requests = []
+        fail = True
+
+        async def time(self):
+            return 1000 * 60_000
+
+        async def candles(self, symbol, interval, limit, startTime, endTime):
+            self.requests.append(startTime)
+            if self.fail and startTime > 0:
+                raise asyncio.CancelledError
+            return candles(startTime // 60_000, endTime // 60_000 + 1)
+
+    path = tmp_path / "research.sqlite"
+    exchange = Exchange()
+    with database_session(path) as db:
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(history(exchange, db.driver_connection, "BTC-USDT", "1m", 0, 600 * 60_000))
+    exchange.fail = False
+    with database_session(path) as db:
+        rows, quality = asyncio.run(history(exchange, db.driver_connection, "BTC-USDT", "1m", 0, 600 * 60_000))
+    assert len(rows) == 600 and quality["cached_native"] == 500
+    assert exchange.requests == [0, 500 * 60_000, 500 * 60_000]
+
+
+def test_replay_boundary_excludes_candle_that_finishes_after_cutoff():
+    from binocular.replay import replay_candles
+
+    rows = candles(0, 3)
+    assert list(replay_candles(rows, rows[1].end - 1)) == rows[:1]

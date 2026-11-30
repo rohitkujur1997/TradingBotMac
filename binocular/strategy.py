@@ -112,12 +112,38 @@ class Strategy:
         self.day = None
         self.pv = self.volume = 0.
         self.daily = deque(maxlen=config.hv_length + 1)
-        self.external_daily = {}
+        self._external_daily = {}
+        self._daily_keys = ()
+        self._expected_move = None
         self.support = self.resistance = None
         self.active = None
         self.index = -1
         self.last_signal = -config.cooldown
         self.indicators = {}
+
+    @property
+    def external_daily(self):
+        return self._external_daily
+
+    @external_daily.setter
+    def external_daily(self, closes):
+        if closes == self._external_daily:
+            return
+        self._external_daily = dict(closes)
+        self._daily_keys = tuple(sorted(closes))
+        self._expected_move = None
+
+    def expected_move(self, day):
+        if self._expected_move is None or self._expected_move[0] != day:
+            cfg = self.config
+            cutoff = bisect_left(self._daily_keys, day)
+            prices = ([self._external_daily[key]
+                       for key in self._daily_keys[max(0, cutoff - cfg.hv_length - 1):cutoff]]
+                      if self._daily_keys else list(self.daily))
+            value = (prices[-1] * pstdev([log(b / a) for a, b in zip(prices, prices[1:])])
+                     * sqrt(cfg.move_days) if len(prices) > cfg.hv_length else None)
+            self._expected_move = day, value, prices[-1] if prices else None
+        return self._expected_move[1:]
 
     def tick_round(self, value):
         tick = Decimal(str(self.config.tick))
@@ -170,12 +196,7 @@ class Strategy:
         self.volume += candle.volume
         self.pv += (candle.high + candle.low + close) / 3 * candle.volume
         vwap = self.pv / self.volume if self.volume else None
-        days = sorted(self.external_daily)
-        cutoff = bisect_left(days, day)
-        daily = ([self.external_daily[key] for key in days[max(0, cutoff - cfg.hv_length - 1):cutoff]]
-                 if self.external_daily else list(self.daily))
-        expected = (daily[-1] * pstdev([log(b / a) for a, b in zip(daily, daily[1:])])
-                    * sqrt(cfg.move_days) if len(daily) > cfg.hv_length else None)
+        expected, previous_daily_close = self.expected_move(day)
         prior = list(self.window)[-cfg.breakout:]
         upper = max((bar.high for bar in prior), default=None)
         lower = min((bar.low for bar in prior), default=None)
@@ -195,7 +216,7 @@ class Strategy:
         bear = fast < slow and close < fast and (not cfg.use_major or close < major)
         self.indicators = dict(ema_fast=fast, ema_slow=slow, ema_major=major, rsi=rsi, adx=adx,
                                plus_di=plus_di, minus_di=minus_di, atr=atr, vwap=vwap,
-                               previous_daily_close=daily[-1] if daily else None,
+                               previous_daily_close=previous_daily_close,
                                expected_move=expected, support=self.support, resistance=self.resistance,
                                trend="Bullish" if bull else "Bearish" if bear else "Mixed")
 

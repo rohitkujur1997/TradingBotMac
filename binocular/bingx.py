@@ -158,6 +158,7 @@ class MarketSocket:
     def __init__(self, ssl_context):
         self.ssl_context = ssl_context
         self.clients = {}
+        self.connections = 0
         self.changed = asyncio.Event()
         self.connected = False
         self.task = None
@@ -189,6 +190,7 @@ class MarketSocket:
         while self.clients:
             try:
                 async with connect(WS, open_timeout=10, ssl=self.ssl_context) as socket:
+                    self.connections += 1
                     subscribed = set()
                     self.status(True)
                     while self.clients:

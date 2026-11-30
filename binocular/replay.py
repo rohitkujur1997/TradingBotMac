@@ -12,7 +12,7 @@ from .strategy import Strategy
 def replay_candles(candles, end=None):
     """Traverse candles up to an exclusive replay boundary."""
     for candle in candles:
-        if end is not None and candle.start >= end:
+        if end is not None and candle.end > end:
             break
         yield candle
 
@@ -226,6 +226,8 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
         if config.uses_previous_profile and bounds and day not in references:
             try:
                 first, last = config.reference_window(day)
+                if last > candle.start:
+                    raise ValueError("Profile reference has not closed")
                 source = [candles_by_start[stamp] for stamp in range(first,last,config.candle_interval)]
                 references[day] = volume_profile(source, first, last, config)
             except (KeyError, ValueError):
@@ -267,7 +269,7 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
     gain = sum(p for p in outcomes if p > 0)
     loss = -sum(p for p in outcomes if p < 0)
     count = len(outcomes)
-    return dict(events=events, sessions=sessions, candles=sum((start is None or row.start >= start) and (end is None or row.start < end) for row in candles), gaps=gap_count,
+    return dict(events=events, sessions=sessions, candles=sum((start is None or row.start >= start) and (end is None or row.end <= end) for row in candles), gaps=gap_count,
                 blocked=blocked, account=GoldPaper.account(state, config), closed_trades=count,
                 complete_profiles=sum(row["status"] == "Profile available" for row in sessions.values()),
                 win_rate=sum(p > 0 for p in outcomes) / count if count else None,

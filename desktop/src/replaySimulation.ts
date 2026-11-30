@@ -4,11 +4,15 @@ export type Ticket = {side:1|-1; kind:'Market'|'Limit'|'Stop'; price:number; sto
   sizing:'Risk %'|'USDT'|'Base units'; size:number; leverage:number; mode:'Isolated'|'Cross'; reserve:number;
   maintenance:number; fee:number; slippage:number; spread:number; trailing:number; breakEven:number}
 export type Position = {quantity:number; entry:number; stop:number; target:number; margin:number;
-  liquidation:number; fillTime:number; initialRisk:number; initialDistance:number; costs:number}
+  liquidation:number; fillTime:number; initialRisk:number; initialDistance:number; isolatedFunding:number}
 export type Execution = {time:number; kind:string; price?:number; pnl?:number}
-export type Ledger = {balance:number; position?:Position; pending?:Ticket; events:Execution[]; peak:number;
+export type Ledger = {side?:1|-1;balance:number; position?:Position; pending?:Ticket; events:Execution[]; peak:number;
   equity:number; dailyLoss:number; day:number; fees:number; funding:number; drawdown:number; utilization:number}
 export type Action = {at:number; type:'Submit'|'Cancel'|'Close'|'Half'|'Adjust'; ticket?:Ticket; stop?:number; target?:number}
+
+function liquidationPrice(side:1|-1, entry:number, collateral:number, quantity:number, maintenance:number, fee:number) {
+  return Math.max(0,(entry-side*(collateral/quantity))/(1-side*(maintenance+fee)))
+}
 
 export function quote(t:Ticket, equity:number, entry:number, dailyLoss=0) {
   const adverse=(t.slippage+t.spread/2)/10000
@@ -22,7 +26,7 @@ export function quote(t:Ticket, equity:number, entry:number, dailyLoss=0) {
   const margin=notional/t.leverage
   const entryFee=notional*fee
   const collateral=t.mode==='Isolated'?margin:equity-entryFee
-  const liquidation=Math.max(0,(entry-t.side*(collateral/quantity))/(1-t.side*(maintenance+fee)))
+  const liquidation=liquidationPrice(t.side,entry,collateral,quantity,maintenance,fee)
   const planned=quantity*riskUnit
   const reason=!Object.values(t).every(v=>typeof v!=='number'||Number.isFinite(v)) ||
     !(equity>0 && quantity>0 && entry>0 && t.stop>0 && t.target>0 && distance>0 &&
@@ -52,8 +56,8 @@ export function simulate(bars:Bar[], count:number, actions:Action[], initial:num
     state.fees+=fee
     state.dailyLoss+=Math.max(0,-pnl)
     state.events.push({time:bar.start+bar.interval,kind,price,pnl})
-    if (fraction===1) state.position=undefined
-    else {p.quantity-=quantity;p.margin*=1-fraction}
+    if (fraction===1) {state.position=undefined;state.side=undefined}
+    else {p.quantity-=quantity;p.margin*=1-fraction;p.isolatedFunding*=1-fraction}
   }
   for (let index=0; index<Math.min(count,bars.length); index++) {
     const bar=bars[index]
@@ -65,6 +69,7 @@ export function simulate(bars:Bar[], count:number, actions:Action[], initial:num
       if (p && ticket && p.fillTime<=stamp) {
         const pnl=-ticket.side*p.quantity*mark*rate
         state.balance+=pnl;state.funding+=pnl
+        p.isolatedFunding+=pnl
         state.dailyLoss+=Math.max(0,-pnl)
         state.events.push({time:stamp,kind:'Funding',pnl})
       }
@@ -82,16 +87,19 @@ export function simulate(bars:Bar[], count:number, actions:Action[], initial:num
         if (q.reason || state.balance<state.peak*.95) state.events.push({time:bar.start+bar.interval,kind:q.reason||'Drawdown guard reached'})
         else {
           ticket=t
+          state.side=t.side
           state.balance-=q.entryFee;state.fees+=q.entryFee;state.dailyLoss+=q.entryFee
           p=state.position={quantity:q.quantity,entry,stop:t.stop,target:t.target,margin:q.margin,
             liquidation:q.liquidation,fillTime:bar.start+bar.interval,initialRisk:q.planned,
-            initialDistance:Math.abs(entry-t.stop),costs:q.entryFee}
+            initialDistance:Math.abs(entry-t.stop),isolatedFunding:0}
           state.events.push({time:p.fillTime,kind:'Entry',price:entry,pnl:-q.entryFee})
         }
       }
     }
     if (p && ticket) {
       const t=ticket
+      const collateral=t.mode==='Cross'?state.balance:p.margin+p.isolatedFunding
+      p.liquidation=liquidationPrice(t.side,p.entry,collateral,p.quantity,t.maintenance/100,t.fee/10000)
       const crossed=(price:number)=>t.side===1?bar.low<=price:bar.high>=price
       const gapPrice=(price:number)=>t.side===1?Math.min(bar.open,price):Math.max(bar.open,price)
       const liqAtOpen=p.liquidation>0&&(bar.open-p.liquidation)*t.side<=0

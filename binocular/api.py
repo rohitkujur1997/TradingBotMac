@@ -39,6 +39,7 @@ from .persistence import backend_lock, database_session
 from .replay import gold_window_trial, compare, compare_liquidity, optimize_profile, walk_forward
 from .risk_quote import RiskQuote
 from .strategy import Config, DAY, Strategy
+from .supervision import AutomationSupervisor
 from .research_api import router as research_router
 
 
@@ -79,6 +80,7 @@ class Scanner:
         self.config = Config(**json.loads(self.load("strategy") or "{}"))
         self.stop = self.load("stop") == "true"
         self.generation = self.load("paper_generation") or "legacy"
+        self.reset_floor = int(self.load("paper_reset_floor") or 0)
         self.papers = {BINOCULAR: Paper(database, Risk(**json.loads(self.load("risk") or "{}")))}
         self.mode = self.load("mode") or "Paper"
         self.paper.generation = self.generation
@@ -95,6 +97,7 @@ class Scanner:
         self.status = "Paused"
         self.logs = []
         self.task = None
+        self.heartbeat = self.last_data = None
         self.notice = lambda *args, **kwargs: None
         self.needs_recovery_notice = False
         self.retry_after = {}
@@ -117,10 +120,12 @@ class Scanner:
             self.database.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, value))
 
     async def pause(self):
-        if self.task:
-            self.task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self.task
+        task = self.task
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            if self.task is not task:
+                return
             self.task = None
         self.status = "Emergency stop" if self.stop else "Paused"
 
@@ -214,7 +219,7 @@ class Scanner:
         if not engine:
             engine = Strategy(config)
         engine.external_daily = await self.daily(symbol, now)
-        watermark = self.watermark.get(key, now)
+        watermark = max(self.reset_floor, self.watermark.get(key, now))
         for candle in candles:
             if previous and candle.start <= previous.start:
                 continue
@@ -230,31 +235,22 @@ class Scanner:
         if self.mode == "Paper":
             events = {candle["start"]: candle["event"] for candle in series}
             active_paper = self.paper
-            position = active_paper.position(symbol)
             for candle in candles:
-                data = asdict(candle)
-                if position and position["interval"] == interval:
-                    active_paper.settle(symbol, interval, data, now)
-                    position = active_paper.position(symbol)
-                event = events.get(candle.start)
-                if event and event["state"] == "REVERSAL":
-                    active_paper.order(symbol, interval, data, event, now, contract, config)
-                    position = active_paper.position(symbol)
-                if (contract and event and event["state"] in ("LONG", "SHORT")
-                        and candle.end > watermark):
-                    reason = active_paper.order(symbol, interval, data, event, now, contract, config)
-                    position = active_paper.position(symbol)
-                    if reason:
-                        self.rejections[key] = {"reason": reason, "time": candle.end}
-                        stamp = candle.end // 1000
-                        guard = paper_guard(reason, self.portfolio_id, stamp, generation=self.generation)
-                        if guard:
-                            kind, identifier = guard
-                            self.notice(kind, f"PAPER · {config.indicator} risk guard · {reason}",
-                                        identifier, stamp=stamp, critical=True, scope=self.portfolio_id)
+                reason = active_paper.process_candle(
+                    symbol, interval, asdict(candle), events.get(candle.start), now, contract, config,
+                    allow_entry=candle.end > watermark)
+                if reason:
+                    self.rejections[key] = {"reason": reason, "time": candle.end}
+                    stamp = candle.end // 1000
+                    guard = paper_guard(reason, self.portfolio_id, stamp, generation=self.generation)
+                    if guard:
+                        kind, identifier = guard
+                        self.notice(kind, f"PAPER · {config.indicator} risk guard · {reason}",
+                                    identifier, stamp=stamp, critical=True, scope=self.portfolio_id)
         self.engines[key] = engine
         self.data[key] = dict(series=series[-600:], active=asdict(engine.active) if engine.active else None)
         self.watermark[key] = candles[-1].end
+        self.last_data = max(self.last_data or 0, candles[-1].end)
         self.retry_after.pop(key, None)
 
     async def run_supervised(self):
@@ -270,6 +266,7 @@ class Scanner:
                 delay = min(30, delay * 2)
 
     async def run(self):
+        self.heartbeat = int(time() * 1000)
         streams = self.watchlist.subscriptions()
         last_bucket = {}
         self.status = "Connecting"
@@ -324,6 +321,7 @@ class Scanner:
             await self.synchronize()
             last_sync = monotonic()
             while True:
+                self.heartbeat = int(time() * 1000)
                 changed.clear()
                 if session != generation:
                     generation = session
@@ -371,6 +369,7 @@ class Scanner:
             stamp = await self.exchange.time()
             for symbol in self.watchlist.symbols:
                 for interval in self.watchlist.intervals:
+                    self.heartbeat = int(time() * 1000)
                     try:
                         await self.refresh(symbol, interval, stamp)
                     except (ValueError, httpx.HTTPError, KeyError, TypeError) as error:
@@ -432,6 +431,9 @@ async def lifespan(app):
             if runtime.load("scanner_enabled") == "true" and not runtime.stop:
                 runtime.task = asyncio.create_task(runtime.run_supervised())
             notifier.start()
+            automation = app.state.automation = AutomationSupervisor(
+                runtime, (app.state.gold, app.state.ny), app.state.paper_reset)
+            automation.task = asyncio.create_task(automation.run())
             if runtime.load("backend_active") == "true":
                 notifier.publish(Notice.SERVICE, "Trading backend recovered after an unexpected shutdown",
                                  critical=True)
@@ -439,6 +441,7 @@ async def lifespan(app):
             try:
                 yield
             finally:
+                await automation.close()
                 await notifier.close()
                 await app.state.gold.close()
                 await app.state.ny.close()
@@ -568,6 +571,12 @@ async def portfolios():
                 rest_requests=getattr(s.exchange, "requests", 0),
                 rest_cache_hits=getattr(s.exchange, "cache_hits", 0),
                 gold_heartbeat=app.state.gold.heartbeat, ny_heartbeat=app.state.ny.heartbeat,
+                workers=app.state.automation.snapshot(),
+                resources=app.state.automation.resources(),
+                websocket_reconnects=max(0, getattr(s.market_socket, "connections", 0) - 1),
+                pending_deliveries={table: s.database.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE status='pending'").fetchone()[0]
+                    for table in ("notification_outbox", "mac_notification")},
                 combined={key: sum(item["account"][key] for item in accounts)
                           for key in ("balance", "realized", "unrealized", "daily")})
 
@@ -862,9 +871,9 @@ async def apply_gold(gold, config, enabled):
     require_paper_unlocked()
     if enabled and scanner().stop:
         raise HTTPException(409, "Clear emergency stop before starting Gold")
+    gold.apply(config, enabled)
     if not enabled:
         await gold.close()
-    gold.apply(config, enabled)
     gold.start()
     return gold.state()
 

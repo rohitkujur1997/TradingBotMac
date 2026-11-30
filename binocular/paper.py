@@ -191,6 +191,13 @@ class Paper:
             self.db.execute(f"INSERT INTO {self.order_table} VALUES (?,?,?,?)",
                             (identifier, stamp // DAY, pnl, json.dumps(payload)))
 
+    def process_candle(self, symbol, interval, candle, event, now, contract, config, *, allow_entry):
+        """Apply the same settlement-before-signal ordering in runtime and research."""
+        self.settle(symbol, interval, candle, now)
+        if event and (event["state"] == "REVERSAL" or
+                      (allow_entry and contract and event["state"] in ("LONG", "SHORT"))):
+            return self.order(symbol, interval, candle, event, now, contract, config)
+
     def loss_cooldown(self, stamp, rules):
         rows = self.db.execute(f"""SELECT payload FROM {self.order_table}
             WHERE json_extract(payload,'$.exit_fill') IS NOT NULL

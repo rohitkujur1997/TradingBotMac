@@ -15,6 +15,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .macos_notifications import MacNotificationChannel, RESEARCH_KINDS
 from .account import KeychainCredentialError
 from .telegram_transport import TelegramError
+from .paper import ACTIVE_SCANNER_ORDER
+from .persistence import expire_pending_overflow
 from .portfolio import GOLD_ASIAN, GOLD_NY
 
 KOLKATA = ZoneInfo("Asia/Kolkata")
@@ -112,6 +114,8 @@ class NotificationOutbox:
         result = self.db.execute(
             """INSERT OR IGNORE INTO notification_outbox VALUES (?,?,?,?,?,?,?,?,0,'pending',NULL,?)""",
             (event.id, event.kind, event.text, chat, event.stamp, now, now, event.critical, event.scope))
+        if result.rowcount:
+            expire_pending_overflow(self.db, "notification_outbox", now)
         return result.rowcount == 1
 
     def due(self, now):
@@ -282,12 +286,13 @@ class NotificationService:
         asyncio.get_running_loop().call_soon(self._publish, event, self.generation)
 
     def _publish(self, event, generation):
+        if generation != self.generation:
+            return
         try:
             with self.outbox.db:
                 now = int(self.clock())
                 queued = self.mac.enqueue(event, now)
-                if generation == self.generation:
-                    queued = self.route_telegram(event, now) or queued
+                queued = self.route_telegram(event, now) or queued
                 if queued:
                     self.wake.set()
         except sqlite3.Error:
@@ -409,11 +414,11 @@ class NotificationService:
 
     def summary(self, day=None, *, portfolio=None):
         if day is None:
-            label, condition, bounds = "Cumulative performance", "", ()
+            label, condition, bounds = "Cumulative performance", "1=1", ()
         else:
             start = int(datetime.combine(day, time(), KOLKATA).timestamp() * 1000)
             end = int(datetime.combine(day + timedelta(days=1), time(), KOLKATA).timestamp() * 1000)
-            condition, bounds = " WHERE CAST(json_extract(payload,'$.time') AS INTEGER)>=? AND CAST(json_extract(payload,'$.time') AS INTEGER)<?", (start, end)
+            condition, bounds = "CAST(json_extract(payload,'$.time') AS INTEGER)>=? AND CAST(json_extract(payload,'$.time') AS INTEGER)<?", (start, end)
             label = f"Trading summary {day} (Asia/Kolkata)"
         db = self.outbox.db
         accounts = (("binocular", "Binocular", "paper_order", "pnl"),
@@ -422,7 +427,10 @@ class NotificationService:
         rows = [f"PAPER · {label}"]
         for scope, name, table, amount in accounts:
             if portfolio is None or scope == portfolio:
-                realized = db.execute(f"SELECT COALESCE(SUM({amount}),0) FROM {table}" + condition,
+                where = f"({condition})"
+                if scope == "binocular":
+                    where += f" AND {ACTIVE_SCANNER_ORDER}"
+                realized = db.execute(f"SELECT COALESCE(SUM({amount}),0) FROM {table} WHERE {where}",
                                       bounds).fetchone()[0]
                 rows.append(f"{name} realized {realized:+.2f} USDT")
         return "\n".join(rows)

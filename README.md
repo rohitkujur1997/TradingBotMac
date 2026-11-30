@@ -103,7 +103,7 @@ See the [Gold strategy and LaunchAgent guide](docs/GOLD_ASIAN_SESSION.md) for th
 
 ## Telegram notifications
 
-Open **Settings → Telegram**. Create a bot with [BotFather](https://t.me/BotFather), open a private chat with your bot, and send it `/start`. Enter the bot token and the numeric ID of that chat, then save. The token is written to macOS Keychain. Select **Send test notification** and check **Delivery history**. Enable automatic messages after the test succeeds.
+Open **Telegram and Settings → Notifications → Telegram**. Create a bot with [BotFather](https://t.me/BotFather), open a private chat with your bot, and send it `/start`. Enter the bot token and the numeric ID of that chat, then save. The token is written to macOS Keychain. Select **Send test notification** and check **Delivery history**. Enable automatic messages after the test succeeds.
 
 Telegram and its read-only commands start disabled. If you enable commands, the bot answers `/status`, `/positions`, `/today`, `/performance`, and `/help` only in the exact saved chat. Use a private chat for account information. A bot already used by a webhook or another polling client may reject command polling. Command replies show paper account data.
 
@@ -127,8 +127,12 @@ To recover, stop the foreground backend or LaunchAgent. Open the chosen snapshot
 
 ## Replay Lab
 
-Open **Backtesting → Replay** for historical candle playback, a simulated futures ticket, and Advanced-mode walk-forward research. The existing strategy backtests remain available on the same page. [Replay Lab guide and benchmark](docs/REPLAY_LAB.md)
+Open **Backtesting → Replay** for historical candle playback, a simulated futures ticket, and Advanced-mode walk-forward research. Binocular defaults to saved paper limits, with the historical equity-sizing model available in the execution-model selector. In Advanced mode, choose a higher timeframe and enable **Compare timeframes** to share the replay cursor and time axis across chart panes. In manual practice, drag the simulated stop or target on the base chart or use the ticket fields. The existing strategy backtests remain available on the same page. [Replay Lab guide and benchmark](docs/REPLAY_LAB.md)
 
 ## Native macOS notifications
 
 Open **Telegram and Settings → Notifications** for Mac and Telegram preferences. [Install the macOS helper and set permissions](docs/MAC_NOTIFICATIONS.md).
+
+## Automation and workspace navigation
+
+Open **Telegram and Settings → System health** for worker heartbeats, last data, restart counts, WebSocket reconnects, backend CPU and peak RAM, and pending notifications. Only explicitly enabled paper workers are supervised. The supervisor monitors them independently and respects emergency stop and paper-reset preparation. Press **⌘K** on macOS or **Ctrl+K** to search pages.

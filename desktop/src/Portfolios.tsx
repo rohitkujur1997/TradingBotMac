@@ -7,8 +7,11 @@ type Order = {id:string;symbol?:string;kind?:string;state?:string;entry_id?:stri
 type Portfolio = {id:string;name:string;selected:boolean;running:boolean;calendar?:{next_signal:number|null;skipped:string|null};availability?:{status:string};
   account:{balance:number;daily:number;realized:number;unrealized:number;positions:Order[];orders:Order[];exposure?:number;active_risk?:number};
   metrics:{win_rate:number|null;profit_factor:number|null;realized_drawdown:number;closed_trades:number}}
+type Worker = {id:string;status:string;heartbeat:number|null;last_data:number|null;consecutive_failures:number;restarts:number}
 type Dashboard = {portfolios:Portfolio[];scanner:string;service:string;websocket:boolean;
   gold_heartbeat:number|null; ny_heartbeat:number|null;emergency_stop:boolean;rest_requests:number;rest_cache_hits:number;
+  resources?:{cpu_percent:number;peak_rss_mib:number};websocket_reconnects?:number;
+  workers?:Worker[];pending_deliveries?:Record<string,number>;
   combined:Record<'balance'|'realized'|'unrealized'|'daily',number>}
 const value=(number?:number|null)=>number==null?'—':number.toLocaleString(undefined,{maximumFractionDigits:2})
 const stamp=(time:number)=>new Date(time).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'})
@@ -73,17 +76,42 @@ export function Portfolios({request,view,navigate}:{request:Request;view:string;
   return <>
     {error && <p role="alert">{error}</p>}
     {loadError && <p role="alert">{loadError}</p>}
+    {view==='Overview' && data.portfolios.every(item=>!item.running) && <details className="panel settings">
+      <summary>Get started with paper trading</summary>
+      <ol>
+        <li>Choose a strategy and review its virtual balance and execution limits.</li>
+        <li>Start its worker to process completed market candles.</li>
+        <li>Open Replay for historical practice with a separate virtual balance.</li>
+      </ol>
+      <div className="actions"><button onClick={()=>navigate('Portfolio overview')}>Open paper accounts</button>
+        <button onClick={()=>navigate('Replay')}>Open Replay</button></div>
+    </details>}
     {view==='System health' && <section className="panel settings">
       <h2>Backend health</h2>
       <dl className="levels">
         <div><dt>Service</dt><dd>{data.service==='launchd'?'LaunchAgent':'Foreground backend'}</dd></div>
         <div><dt>Scanner</dt><dd>{data.scanner}</dd></div>
         <div><dt>WebSocket</dt><dd>{data.websocket?'Connected':'Disconnected'}</dd></div>
-        <div><dt>Gold Asian heartbeat (IST)</dt><dd>{data.gold_heartbeat?stamp(data.gold_heartbeat):'—'}</dd></div>
-        <div><dt>Gold New York heartbeat (IST)</dt><dd>{data.ny_heartbeat?stamp(data.ny_heartbeat):'—'}</dd></div>
+        {data.resources && <>
+          <div><dt>Backend CPU</dt><dd>{data.resources.cpu_percent}%</dd></div>
+          <div><dt>Peak backend RAM</dt><dd>{data.resources.peak_rss_mib} MiB</dd></div>
+          <div><dt>WebSocket reconnects</dt><dd>{data.websocket_reconnects}</dd></div>
+        </>}
+        {data.pending_deliveries && <>
+          <div><dt>Telegram pending</dt><dd>{data.pending_deliveries.notification_outbox}</dd></div>
+          <div><dt>macOS pending</dt><dd>{data.pending_deliveries.mac_notification}</dd></div>
+        </>}
         <div><dt>BingX REST calls</dt><dd>{data.rest_requests}</dd></div>
         <div><dt>REST cache hits</dt><dd>{data.rest_cache_hits}</dd></div>
       </dl>
+      {data.workers && <div className="table-wrap"><table>
+        <thead><tr>{['Paper worker','Status','Heartbeat (IST)','Last data (IST)','Failed checks','Restarts'].map(label=><th scope="col" key={label}>{label}</th>)}</tr></thead>
+        <tbody>{data.workers.map(worker=><tr key={worker.id}>
+          <th scope="row">{data.portfolios.find(item=>item.id===worker.id)?.name??worker.id}</th>
+          <td>{worker.status}</td><td>{worker.heartbeat?stamp(worker.heartbeat):'—'}</td>
+          <td>{worker.last_data?stamp(worker.last_data):'—'}</td><td>{worker.consecutive_failures}</td><td>{worker.restarts}</td>
+        </tr>)}</tbody>
+      </table></div>}
     </section>}
     {view!=='System health' && <>
       {view==='Overview' && <section className="panel settings">

@@ -139,3 +139,59 @@ def test_failed_upgrade_keeps_verified_backup_and_rolls_back_schema(tmp_path):
     with database_session(path) as connection:
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("0009",)
         assert connection.execute("SELECT id,pnl FROM paper_order").fetchall() == [("history", -10)]
+
+
+def test_supervisor_recovers_only_failed_opted_in_worker_and_respects_reset():
+    import asyncio
+    from types import SimpleNamespace
+    from binocular.supervision import AutomationSupervisor
+
+    async def scenario():
+        notices = []
+        async def wait():
+            await asyncio.Event().wait()
+
+        def worker(portfolio, enabled, heartbeat):
+            item = SimpleNamespace(portfolio=portfolio, enabled=enabled, heartbeat=heartbeat, last_data=None,
+                                   error=None, task=asyncio.create_task(wait()))
+            async def close():
+                item.task.cancel()
+                await asyncio.gather(item.task, return_exceptions=True)
+                item.task = None
+            item.close = close
+            item.start = lambda: setattr(item, "task", asyncio.create_task(wait()))
+            return item
+
+        scanner = worker("binocular", True, 500_000)
+        scanner.stop = False
+        scanner.load = lambda _: "true"
+        scanner.status = "Connected"
+        scanner.watermark = {}
+        scanner.pause = scanner.close
+        scanner.notice = lambda *args, **kw: notices.append(kw["scope"])
+        asian = worker("gold_asian_reversal", True, 100_000)
+        ny = worker("gold_ny_breakout", False, 100_000)
+        reset = SimpleNamespace(blocked=False)
+        now = 500
+        supervisor = AutomationSupervisor(scanner, (asian, ny), reset, clock=lambda: now)
+        old_asian, old_ny = asian.task, ny.task
+        try:
+            await supervisor.check()
+            assert old_asian.done() and asian.task is not old_asian and ny.task is old_ny
+            assert notices == [asian.portfolio]
+            assert supervisor.snapshot()[1]["restarts"] == 1
+            replacement = asian.task
+            for tick in range(1, 2881):
+                now = 500 + tick * 30
+                scanner.heartbeat = asian.heartbeat = now * 1000
+                await supervisor.check()
+            assert asian.task is replacement
+            assert supervisor.snapshot()[1]["restarts"] == 1
+            reset.blocked = True
+            await supervisor.check()
+            assert notices == [asian.portfolio]
+        finally:
+            for item in (scanner, asian, ny):
+                await item.close()
+
+    asyncio.run(scenario())

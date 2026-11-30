@@ -115,6 +115,8 @@ class PaperReset:
                 self.db.execute("INSERT INTO paper_reset_receipt VALUES (?,?,?,?)",
                                 (ticket, generation, now, receipt["backup"]))
             self.scanner.generation = self.scanner.paper.generation = generation
+            self.scanner.reset_floor = now
+            self.scanner.last_data = None
             self.scanner.paper.risk = risk
             self.scanner.paper.metrics_cache = None
             for cache in (self.scanner.data, self.scanner.engines, self.scanner.watermark,

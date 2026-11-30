@@ -30,10 +30,14 @@ The arm64 smoke run used public BingX OHLCV between 2026-11-24 and 2026-11-28 UT
 | Gold Asian Reversal, 1m | 5,760/5,760 | 11.837 s | 0.193 s | 0.00 | 0.00 |
 | Gold New York Breakout, 15m | 384/384 | 0.401 s | 0.005 s | −0.50 | −5.00 |
 
-Still open are trade-level history, venue-specific historical closure and maintenance calendars, tiered and multi-position margin, statistically grounded ruin estimates, drag handles, full indicator/session panels, and native Tauri browser automation.
+Still open are trade-level history, venue-specific historical closure and maintenance calendars, tiered and multi-position margin, statistically grounded ruin estimates, full indicator/session panels, and native Tauri browser automation.
 
 ## Strategy backtest and manual practice
 
 Strategy backtests open on the final result. Enter dates in IST and use **Play from start** to inspect the chart. Only complete exchange candle intervals inside the selected range are evaluated. Binocular accepts listed BingX USDT contracts. The Gold strategies use their dedicated gold instrument and fixed signal intervals.
 
-The primary Binocular backtest sizes one simulated position from current equity at the selected leverage, with entry fees allowed for. Gold uses the saved risk fraction and stop distance to size entries, subject to the entered capital and leverage cap. These strategy results include modeled fees, slippage and available funding. The simulations do not model exchange liquidation. Manual practice uses a separate virtual balance and ticket. The legacy Binocular follow-through report keeps its fixed one-unit position size.
+The default **Binocular paper limits** model uses the same candle settlement, risk guards, quantity rounding, fees, spread, slippage, partial exits, break-even and trailing rules as the running paper worker. It uses a disposable ledger for one symbol and timeframe. Starting capital and leverage are explicit scenario inputs and leverage must respect the saved paper cap. The model uses currently observed exchange order minimums and precision, so historical contract terms may differ. Funding is excluded to match the running Binocular paper ledger. **Historical equity sizing** retains the previous research model. The legacy follow-through report still uses one unit per trade.
+
+Paper-rule replay, manual fills and walk-forward require contiguous evaluation candles. A coverage report gives the missing-range count and up to twelve UTC ranges in the API. Candle pages commit independently. A later request for the same range reuses committed rows after interruption. Walk-forward results report model selection frequency across development folds and the final holdout difference against the configured baseline.
+
+Advanced mode can show base and completed higher-timeframe candles on the same time axis. Chart height, aggregation and comparison layout are saved locally. In manual practice, drag a stop or target on the base pane or edit it in the ticket. A stop may only tighten. Manual liquidation remains an estimate using candle prices and a flat maintenance input. Cross uses the simulated account balance. Isolated uses assigned margin plus funding credited or debited while the position is open. Verified historical mark candles and historical venue margin tiers are needed for venue-accurate results.

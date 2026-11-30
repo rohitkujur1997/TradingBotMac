@@ -41,3 +41,13 @@ test('higher timeframe hides unfinished buckets and cannot span missing bars',as
   assert.equal(completedBuckets(bars,2,2)[0].high,110)
   assert.deepEqual(completedBuckets([bars[0],{...bars[1],start:120_000}],2,2),[])
 })
+
+test('isolated funding debits collateral and can force an open-gap liquidation',()=>{
+  const isolated={...ticket,leverage:10,fee:0}
+  const data=[bars[0],{...bars[0],start:60_000},{...bars[0],start:120_000,open:92,low:92}]
+  const orders=[{at:1,type:'Submit',ticket:isolated}]
+  const result=simulate(data,3,orders,1000,[[120_000,100,.04]])
+  assert.deepEqual(result.events.map(event=>event.kind),['Entry','Funding','Modeled liquidation'])
+  const cross=simulate(data,3,[{...orders[0],ticket:{...isolated,mode:'Cross'}}],1000,[[120_000,100,.04]])
+  assert.deepEqual(cross.events.map(event=>event.kind),['Entry','Funding','Stop'])
+})

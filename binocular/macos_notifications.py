@@ -10,6 +10,8 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .persistence import expire_pending_overflow
+
 SUPPORT = Path.home() / "Library/Application Support/BinocularTradingTerminal"
 BRIDGE = Path.home() / "Applications/Binocular Notifications.app/Contents/MacOS/BinocularNotificationBridge"
 SCOPES = {"system", "binocular", "gold_asian_reversal", "gold_ny_breakout"}
@@ -139,6 +141,8 @@ class MacNotificationChannel:
         if event.kind in ("opened", "closed", "stop_loss", "take_profit", "partial", "trailing"):
             if event.scope == "binocular":
                 route = "Order history"
+        if event.kind == "service_failure":
+            route = "System health"
         if event.kind == "test":
             route = "Notifications"
         link = {"pane": route, "scope": event.scope}
@@ -148,9 +152,12 @@ class MacNotificationChannel:
                 """SELECT 1 FROM mac_notification WHERE kind='connection' AND scope=? AND message=?
                 AND created>? LIMIT 1""", (event.scope, event.text, now-120)).fetchone():
             return False
-        return self.db.execute("""INSERT OR IGNORE INTO mac_notification
+        result = self.db.execute("""INSERT OR IGNORE INTO mac_notification
                 (id,kind,scope,message,route,created,updated,due,critical) VALUES(?,?,?,?,?,?,?,?,?)""",
-                (event.id, event.kind, event.scope, event.text, json.dumps(link), event.stamp, now, now, event.critical)).rowcount == 1
+                (event.id, event.kind, event.scope, event.text, json.dumps(link), event.stamp, now, now, event.critical))
+        if result.rowcount:
+            expire_pending_overflow(self.db, "mac_notification", now)
+        return result.rowcount == 1
 
     def navigation(self):
         try:

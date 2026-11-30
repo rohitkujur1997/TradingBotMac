@@ -694,7 +694,7 @@ function App() {
     if(portfolio)setStrategyView(portfolio)
     if(name==='Gold Asian')setStrategyView('gold_asian_reversal')
     if(name==='Gold New York')setStrategyView('gold_ny_breakout')
-    if(name==='Strategy' && !portfolio)setStrategyView('binocular')
+    if((name==='Strategy'||name==='Workspace') && !portfolio)setStrategyView('binocular')
     setPane(name)
     setFeedback('')
     if(name==='Watchlist' && state) {
@@ -753,14 +753,14 @@ function App() {
   )
   const recentCalls = (chart?.series ?? []).filter(bar=>bar.event).slice(-25).reverse()
   const running = !!state && !['Paused','Emergency stop'].includes(state.status)
-  return <Shell page={pane==='Telegram'?'Notifications':pane} navigate={navigate} status={<>
+  return <Shell page={pane==='Telegram'?'Notifications':pane} goldWorkspace={goldSelected&&['Gold Asian','Gold New York','Workspace','Strategy'].includes(pane)} navigate={navigate} status={<>
     <span><i className={state?.status==='Connected'?'status-dot online':'status-dot'}/> BingX · {state?.status ?? 'Loading'}</span>
     <span className="badge">{state?.mode ?? 'Scanner'} mode</span>
     <span>{state?.subscriptions ?? 0} subscriptions · {rows.length} strategy streams</span>
     <span>{row ? `Candle ${stamp(candleClose(row))}` : 'Awaiting candles'}</span>
     <span>Paper equity <strong>{state ? n(state.account.balance+state.account.unrealized) : '—'}</strong></span>
     <span>{state?.account.positions.length ?? 0} paper positions</span>
-    <button aria-pressed={advanced} onClick={()=>setAdvanced(!advanced)}>{advanced?'Advanced mode':'Simple mode'}</button>
+    <button aria-pressed={advanced} onClick={()=>setAdvanced(!advanced)}>{advanced?'Advanced mode':'Beginner mode'}</button>
     <button className="danger emergency" disabled={!state||saving} onClick={()=>void change('scanner/'+(state?.emergency_stop?'reset':'stop'),'POST')}>{state?.emergency_stop?'Clear emergency stop':'Emergency stop'}</button>
   </>}>
       {error && <div role="alert" className="error">{error}<button onClick={()=>setError('')}>Dismiss</button></div>}

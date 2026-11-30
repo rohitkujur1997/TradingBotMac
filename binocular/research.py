@@ -1,15 +1,19 @@
 """Replay Lab data and experiments. This module never writes a paper ledger."""
+from contextlib import closing
 from dataclasses import asdict, replace
 from hashlib import sha256
 from itertools import groupby
 import json
+import sqlite3
 
 from .bingx import INTERVALS, NATIVE, native_interval
 from .domain import Candle, aggregate
+from .paper import Paper
 from .replay import replay, replay_gold
+from .strategy import Strategy
 
 
-async def history(exchange, db, symbol, interval, start, end):
+async def history(exchange, db, symbol, interval, start, end, *, disconnected=None):
     native = native_interval(interval)
     width, target = NATIVE[native], INTERVALS[interval]
     if start < 0 or start % target or end % target or not 0 < end - start <= 12_000 * width:
@@ -27,6 +31,8 @@ async def history(exchange, db, symbol, interval, start, end):
             continue
         missing = list(stamps)
         for index in range(0, len(missing), 500):
+            if disconnected is not None and await disconnected():
+                raise ValueError("Research download cancelled")
             first = missing[index]
             last = missing[min(index + 499, len(missing) - 1)] + width
             page = await exchange.candles(symbol, native, limit=(last-first)//width,
@@ -42,6 +48,26 @@ async def history(exchange, db, symbol, interval, start, end):
     candles = aggregate(rows.values(), target, now)
     return candles, dict(expected=(end-start)//target, available=len(candles),
                          downloaded_native=downloaded, cached_native=len(values), source="BingX REST")
+
+
+def paper_timeline(candles, config, risk, contract, symbol, interval, start, end, daily=None,
+                   cancelled=lambda: False):
+    """Replay the running paper engine against a disposable ledger."""
+    with closing(sqlite3.connect(":memory:")) as database:
+        ledger = Paper(database, risk)
+        engine = Strategy(config)
+        engine.external_daily = daily or {}
+        for candle in candles:
+            if candle.end > end:
+                break
+            if cancelled():
+                raise ValueError("Replay cancelled")
+            event = engine.update(candle, candle.end)
+            ledger.process_candle(symbol, interval, asdict(candle), asdict(event) if event else None,
+                                  candle.end, contract, config, allow_entry=candle.start >= start)
+        rows = [json.loads(value) for value, in database.execute(
+            "SELECT payload FROM paper_order ORDER BY rowid")]
+        return rows, {**ledger.performance(), "net_pnl": ledger.realized()}
 
 
 def lab_series(candles, config, strategy, start, end, funding=(), daily=None, capital=None, leverage=None):
@@ -64,7 +90,7 @@ def lab_series(candles, config, strategy, start, end, funding=(), daily=None, ca
     return sorted(frames, key=lambda item: item["time"])
 
 
-def experiment(candles, config, strategy, *, train, test, embargo, holdout, expanding, funding=(), daily=None, capital=None, leverage=None, cancelled=lambda: False):
+def experiment(candles, config, strategy, *, train, test, embargo, holdout, expanding, funding=(), daily=None, capital=None, leverage=None, cancelled=lambda: False, paper_model=None):
     if min(train, test, holdout) < 1 or embargo < 0 or train + test + embargo + holdout > len(candles):
         raise ValueError("Insufficient candles for the selected training, test, embargo and holdout windows")
     if strategy == "binocular":
@@ -81,6 +107,9 @@ def experiment(candles, config, strategy, *, train, test, embargo, holdout, expa
         labels = ["Configured profile", "Profile ends five minutes later"]
 
     def evaluate(rows, candidate, first, end):
+        if paper_model:
+            fills, metrics = paper_timeline(rows, candidate, *paper_model, first, end, daily, cancelled)
+            return {**metrics, "max_drawdown": metrics["realized_drawdown"], "trades": fills}
         if strategy == "binocular":
             result = replay(rows, candidate, start=first, end=end, funding=funding, daily=daily,
                             **({"equity": capital, "leverage": leverage} if capital is not None else {}))
@@ -117,7 +146,9 @@ def experiment(candles, config, strategy, *, train, test, embargo, holdout, expa
         raise ValueError("Insufficient training candles before the final holdout")
     final = fold(0 if expanding else split-train, split, dev_end, len(candles))
     setup = dict(train=train, test=test, embargo=embargo, holdout=holdout, expanding=expanding)
-    identity = [strategy, str(config), setup, [asdict(row) for row in candles], funding, daily, capital, leverage]
+    identity = [strategy, str(config), setup, [asdict(row) for row in candles], funding, daily, capital, leverage, str(paper_model)]
     return dict(id=sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:20],
                 folds=folds, holdout=final, labels=labels,
-                out_of_sample_pnl=sum(row["evaluation"]["net_pnl"] for row in folds))
+                out_of_sample_pnl=sum(row["evaluation"]["net_pnl"] for row in folds),
+                selection_counts={label: sum(row["selected"] == label for row in folds) for label in labels},
+                holdout_delta=final["evaluation"]["net_pnl"] - final["baseline_pnl"])

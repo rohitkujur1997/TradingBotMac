@@ -1,3 +1,4 @@
+import {usePreference} from './Shell'
 import {IstDateTime} from './IstDateTime'
 import {candleRange, istInput, istStamp} from './backtestTime'
 import {exportCsv} from './exportCsv'
@@ -8,14 +9,14 @@ import {completedBuckets, quote, scenarioStudy, simulate, type Action, type Bar,
 
 type Request = <T>(path:string,method?:string,value?:unknown,signal?:AbortSignal)=>Promise<T>
 type Event = {time:number;kind:string;price?:number;pnl?:number;reason?:string;detail?:string|null;target?:number;stop?:number;net_reward_per_unit?:number;closed?:boolean;vah?:number;val?:number;poc?:number}
-type Tape = {assumptions?:{capital:number;leverage:number;risk_fraction:number|null};symbol:string; interval:string; candles:Bar[]; events:Event[]; funding:Funding[]; funding_status:string;
-  quality:{available:number;expected:number;cached_native:number;source:string};
+type Tape = {assumptions?:{capital:number;leverage:number;risk_fraction:number|null;paper_rules?:boolean};symbol:string; interval:string; candles:Bar[]; events:Event[]; funding:Funding[]; funding_status:string;
+  quality:{available:number;expected:number;cached_native:number;source:string;gap_count?:number};
   metadata:{maxLongLeverage?:number;maxShortLeverage?:number;tradeMinQuantity?:number;tradeMinUSDT?:number}}
 type DrawingPoint = {time:number; price:number; at:number}
 type Drawing = {first:DrawingPoint; last:DrawingPoint; type:'Trendline'|'Rectangle'|'Long'|'Short'}
 type Fold = {test_start:number;test_end:number;selected:string;baseline_pnl:number;
   evaluation:{net_pnl:number;closed_trades:number;max_drawdown:number}}
-type Results = {id:string;folds:Fold[];holdout:Fold;out_of_sample_pnl:number}
+type Results = {id:string;folds:Fold[];holdout:Fold;out_of_sample_pnl:number;selection_counts?:Record<string,number>;holdout_delta?:number}
 const ticketDefaults:Ticket={side:1,kind:'Market',price:0,stop:0,target:0,sizing:'Risk %',size:.5,
   leverage:3,mode:'Isolated',reserve:70,maintenance:.5,fee:5,slippage:2,spread:1,trailing:0,breakEven:0}
 const num=(n:number|undefined)=>n==null?'—':n.toLocaleString(undefined,{maximumFractionDigits:4})
@@ -25,12 +26,15 @@ const dateInput=istInput
 const storage='binocular.replayLab.v2'
 const legacyStorage='binocular.replayLab.v1'
 
-function ReplayChart({bars, count, events, levels, height, drawings, onDraw}:{
-  bars:Bar[];count:number;events:Event[];levels:{title:string;price:number;color:string}[];height:number;drawings:Drawing[];onDraw:(point:{time:number;price:number})=>void}) {
+function ReplayChart({bars, count, events, levels, height, drawings, onDraw,onProtect,comparison}:{
+  bars:Bar[];count:number;events:Event[];levels:{title:string;price:number;color:string}[];height:number;drawings:Drawing[];onDraw:(point:{time:number;price:number})=>void;onProtect?:(level:string,price:number)=>void;comparison?:Bar[]}) {
   const host=useRef<HTMLDivElement>(null)
+  const drag=useRef<{title:string;pointer:number}|null>(null)
+  const [dragPrice,setDragPrice]=useState<number|null>(null)
   const chart=useRef<IChartApi|null>(null)
   const candles=useRef<ISeriesApi<'Candlestick'>|null>(null)
   const volume=useRef<ISeriesApi<'Histogram'>|null>(null)
+  const secondary=useRef<ISeriesApi<'Candlestick'>|null>(null)
   const markers=useRef<ISeriesMarkersPluginApi<Time>|null>(null)
   const prior=useRef({bars:[] as Bar[],count:0})
   useEffect(()=>{
@@ -51,6 +55,22 @@ function ReplayChart({bars, count, events, levels, height, drawings, onDraw}:{
     markers.current=createSeriesMarkers(candles.current,[])
     return ()=>{view.remove();chart.current=null;candles.current=null;volume.current=null;prior.current={bars:[],count:0}}
   },[])
+  const showComparison=comparison!==undefined
+  useEffect(()=>{
+    const view=chart.current
+    if(!view||!showComparison)return
+    const series=view.addSeries(CandlestickSeries,{upColor:'#50d9ba',downColor:'#fa718d',
+      borderVisible:false,wickUpColor:'#50d9ba',wickDownColor:'#fa718d'},2)
+    secondary.current=series
+    view.panes()[2].setHeight(130)
+    return ()=>{
+      if(chart.current===view)view.removeSeries(series)
+      secondary.current=null
+    }
+  },[showComparison])
+  useEffect(()=>{
+    if(comparison)secondary.current?.setData(comparison.map(bar=>({...bar,time:utc(bar.start)})))
+  },[comparison])
   useEffect(()=>{
     const candle=candles.current, histogram=volume.current
     if(!candle||!histogram)return
@@ -79,9 +99,10 @@ function ReplayChart({bars, count, events, levels, height, drawings, onDraw}:{
     const series=candles.current
     if(!series)return
     const lines=levels.filter(level=>level.price>0).map(level=>series.createPriceLine(
-      {...level,lineStyle:LineStyle.Dashed,axisLabelVisible:true}))
+      {...level,price:drag.current?.title===level.title&&dragPrice!==null?dragPrice:level.price,
+        lineStyle:LineStyle.Dashed,axisLabelVisible:true}))
     return ()=>{for(const line of lines)series.removePriceLine(line)}
-  },[levels])
+  },[levels,dragPrice])
   useEffect(()=>{
     const view=chart.current
     const candle=candles.current
@@ -112,7 +133,30 @@ function ReplayChart({bars, count, events, levels, height, drawings, onDraw}:{
     })
     return ()=>{if(chart.current===view)for(const line of series)view.removeSeries(line)}
   },[drawings])
-  return <div ref={host} style={{height}} aria-label="Replay price and volume chart"/>
+  return <div ref={host} style={{height}} aria-label="Replay price and volume chart"
+    onPointerDownCapture={e=>{
+      if(!onProtect||e.pointerType!=='mouse'||e.button!==0)return
+      const y=e.clientY-e.currentTarget.getBoundingClientRect().top
+      const level=levels.find(level=>{
+        const coordinate=candles.current?.priceToCoordinate(level.price)
+        return ['Stop','Target'].includes(level.title)&&coordinate!=null&&Math.abs(coordinate-y)<=7
+      })
+      if(level){e.preventDefault();e.stopPropagation();e.currentTarget.setPointerCapture(e.pointerId)
+        drag.current={title:level.title,pointer:e.pointerId};setDragPrice(level.price)}
+    }}
+    onPointerMove={e=>{
+      if(drag.current?.pointer!==e.pointerId)return
+      const price=candles.current?.coordinateToPrice(e.clientY-e.currentTarget.getBoundingClientRect().top)
+      if(price&&price>0)setDragPrice(price)
+    }}
+    onPointerUp={e=>{
+      const active=drag.current
+      if(active?.pointer!==e.pointerId)return
+      const price=candles.current?.coordinateToPrice(e.clientY-e.currentTarget.getBoundingClientRect().top)
+      drag.current=null;setDragPrice(null)
+      if(price&&price>0)onProtect?.(active.title,price)
+    }}
+    onPointerCancel={()=>{drag.current=null;setDragPrice(null)}}/>
 }
 
 export default function ReplayLab({request,symbol,interval,strategy,advanced,onStrategy,watchlist}:{
@@ -121,6 +165,7 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
   const yesterday=today-86400000
   const [start,setStart]=useState(dateInput(yesterday)),[end,setEnd]=useState(dateInput(yesterday+86400000))
   const [market,setMarket]=useState(symbol),[tf,setTf]=useState(interval),[capital,setCapital]=useState(1000),[leverage,setLeverage]=useState(1)
+  const [paperRules,setPaperRules]=useState(true)
   const choice=strategy
   const [mode,setMode]=useState<'strategy'|'manual'>('strategy')
   const [contracts,setContracts]=useState<string[]>([])
@@ -140,7 +185,9 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
   const validRange=Number.isFinite(range.start)&&range.start<range.end&&range.end<=Date.now()
   const adjusted=validRange&&(range.start!==istStamp(start)||range.end!==istStamp(end))
   const [tape,setTape]=useState<Tape|null>(null),[cursor,setCursor]=useState(1),[origin,setOrigin]=useState(1)
-  const [playing,setPlaying]=useState(false),[speed,setSpeed]=useState(1),[height,setHeight]=useState(520)
+  const [playing,setPlaying]=useState(false),[speed,setSpeed]=useState(1)
+  const [height,setHeight]=usePreference('binocular.replay.height',520)
+  const [split,setSplit]=usePreference('binocular.replay.split',false)
   const [initial,setInitial]=useState(1000),[ticket,setTicket]=useState(ticketDefaults)
   const [actions,setActions]=useState<Action[]>([]),[note,setNote]=useState('')
   const [bookmarks,setBookmarks]=useState<{at:number;text:string}[]>([])
@@ -148,7 +195,7 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
   const [drawings,setDrawings]=useState<Drawing[]>([])
   const [drawType,setDrawType]=useState<Drawing['type']|''>('')
   const [firstPoint,setFirstPoint]=useState<DrawingPoint|null>(null)
-  const [multiplier,setMultiplier]=useState(1)
+  const [multiplier,setMultiplier]=usePreference('binocular.replay.multiplier',1)
   const [scenarioRows,setScenarioRows]=useState<ReturnType<typeof scenarioStudy>>([])
   const [results,setResults]=useState<Results|null>(null)
   const [windows,setWindows]=useState({train:100,test:40,holdout:40,embargo:0,expanding:false})
@@ -201,7 +248,8 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
     flight.current=controller
     setPlaying(false);setBusy(true);setMessage('');setScenarioRows([])
     const params=new URLSearchParams({symbol:choice==='binocular'?contract:'NCCOGOLD2USD-USDT',interval:effectiveTf,strategy:choice,
-      start:String(range.start),end:String(range.end),capital:String(capital),leverage:String(leverage)})
+      start:String(range.start),end:String(range.end),capital:String(capital),leverage:String(leverage),
+      paper_rules:String(choice==='binocular'&&mode==='strategy'&&paperRules)})
     if(walk) for(const [key,value] of Object.entries(windows))params.set(key,String(value))
     try {
       if(walk){
@@ -236,6 +284,9 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
     return ()=>window.removeEventListener('keydown',key)
   },[limit,bars])
   function act(type:Action['type']) {
+    if(type==='Submit' && tape && tape.quality.available<tape.quality.expected){
+      setMessage('Manual fills require contiguous completed candles.');return
+    }
     setPlaying(false)
     setScenarioRows([])
     setActions(previous=>[...previous.filter(action=>action.at<=cursor),
@@ -289,6 +340,9 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
       <IstDateTime label="Start" value={start} onChange={value=>setStart(value)}/>
       <IstDateTime label="End" value={end} onChange={value=>setEnd(value)}/>
       {mode==='strategy' && <>
+        {choice==='binocular' && <label>Execution model<select value={paperRules?'paper':'historical'} onChange={e=>{cancelLoad();setTape(null);setResults(null);setPaperRules(e.target.value==='paper')}}>
+          <option value="paper">Binocular paper limits</option><option value="historical">Historical equity sizing</option>
+        </select></label>}
         <label>Starting capital (USDT)<input type="number" min="1" value={capital} onChange={e=>setCapital(+e.target.value)}/></label>
         <label>{choice==='binocular'?'Position leverage':'Leverage cap'}<input type="number" min="1" max="20" step="0.1"
           value={leverage} onChange={e=>setLeverage(+e.target.value)}/></label>
@@ -310,12 +364,12 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
       {mode==='strategy' && tape.assumptions && <div className="notice">
         <strong>{tape.symbol} · {tape.interval}</strong> · {time(bars[0].start)} to {time(bars[limit-1].start+bars[limit-1].interval)}<br/>
         Starting capital {num(tape.assumptions.capital)} USDT · {num(tape.assumptions.leverage)}× {tape.assumptions.risk_fraction===null?'position leverage':'leverage cap'}<br/>
-        {tape.assumptions.risk_fraction===null?'Binocular sizes each entry from simulated equity at the selected leverage. This single-contract backtest excludes exposure from other positions and BingX minimum order sizes.':
+        {tape.assumptions.paper_rules?'Uses saved paper limits with the selected starting capital and leverage. Funding is excluded to match the running Binocular paper ledger.':tape.assumptions.risk_fraction===null?'Binocular sizes each entry from simulated equity at the selected leverage. This single-contract backtest excludes exposure from other positions and BingX minimum order sizes.':
           `Gold sizes entries for ${num(tape.assumptions.risk_fraction*100)}% risk per trade, subject to the leverage cap. Raising the cap can leave P&L unchanged when risk sizing sets the quantity.`} {' '}
-        Strategy P&L includes modeled costs and available funding. The strategy backtest does not model exchange liquidation.
+        {tape.assumptions.paper_rules?'Strategy P&L includes modeled fees, spread and slippage.':'Strategy P&L includes modeled costs and available funding.'} The strategy backtest does not model exchange liquidation.
       </div>}
       <p>{tape.symbol} · {tape.interval} · {tape.quality.available}/{tape.quality.expected} completed candles · {tape.quality.source}. {tape.funding_status}.</p>
-      {tape.quality.available<tape.quality.expected && <p role="status">Gaps in the selected range. Review fills around gaps before interpreting results.</p>}
+      {tape.quality.available<tape.quality.expected && <p role="status">{tape.quality.gap_count??1} missing candle ranges. Reload a contiguous range for manual fills and paper-rule studies.</p>}
       <div className="actions">
         <button onClick={()=>{if(cursor===limit){setCursor(origin);setPlaying(true)}else setPlaying(!playing)}}>{playing&&cursor<limit?'Pause':cursor===limit?'Play from start':'Play'}</button>
         {mode==='strategy' && cursor<limit && <button onClick={()=>{setPlaying(false);setCursor(limit)}}>Show final result</button>}
@@ -326,11 +380,24 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
         <label>Speed <select value={speed} onChange={e=>setSpeed(+e.target.value)}>{[1,2,5,10,25,50].map(value=><option key={value} value={value}>{value}×</option>)}</select></label>
         <label>Replay candle <input type="range" min={1} max={limit} value={cursor} onChange={e=>{setPlaying(false);setCursor(+e.target.value)}}/></label>
         {advanced && <><label>Chart candles <select value={multiplier} onChange={e=>setMultiplier(+e.target.value)}>{[1,3,4,12].map(value=><option key={value} value={value}>{value===1?'Base timeframe':value+'× completed buckets'}</option>)}</select></label>
+        {multiplier>1&&<label>Compare timeframes <input type="checkbox" checked={split} onChange={e=>setSplit(e.target.checked)}/></label>}
         <label>Chart height <input type="range" min={320} max={820} value={height} onChange={e=>setHeight(+e.target.value)}/></label></>}
       </div>
       <div className={mode==='manual'?'replay-grid':undefined}>
         <div><p>{stamp?time(stamp):'—'} · candle {cursor}/{limit}</p>
-          <ReplayChart bars={multiplier===1?bars:upper} count={multiplier===1?cursor:upper.length} events={chartEvents} levels={levels} height={height} drawings={visibleDrawings} onDraw={point=>{
+          <ReplayChart bars={multiplier===1||split?bars:upper} count={multiplier===1||split?cursor:upper.length} comparison={multiplier>1&&split?upper:undefined} events={chartEvents} levels={levels} height={height} drawings={visibleDrawings}
+            onProtect={mode==='manual'&&ledger.position?(level,price)=>{
+              const position=ledger.position
+              if(!position||!bar)return
+              const stop=level==='Stop'?price:position.stop
+              const target=level==='Target'?price:position.target
+              const side=ledger.side
+              if(side===undefined||(bar.close-stop)*side<=0||(target-bar.close)*side<=0||(stop-position.stop)*side<0){
+                setMessage('Keep protection on the correct side of price and only tighten the stop.');return
+              }
+              setPlaying(false);setScenarioRows([]);setMessage('')
+              setActions(previous=>[...previous.filter(action=>action.at<=cursor),{at:cursor,type:'Adjust',stop,target}])
+            }:undefined} onDraw={point=>{
             if(!drawType)return
             const selected={...point,at:cursor}
             if(!firstPoint){setFirstPoint(selected);return}
@@ -418,6 +485,7 @@ export default function ReplayLab({request,symbol,interval,strategy,advanced,onS
       </div>
       <button disabled={busy} onClick={()=>void load(true)}>Run walk-forward</button>
       {results && <><p>Experiment {results.id} · Fold P&amp;L {num(results.out_of_sample_pnl)} USDT</p>
+        {results.selection_counts && <p>Training selections {Object.entries(results.selection_counts).map(([label,count])=>label+' '+count).join(' · ')}. Holdout difference from baseline {num(results.holdout_delta)} USDT.</p>}
         <table><thead><tr><th>Window</th><th>Start IST</th><th>Selected</th><th>Net P&amp;L</th><th>Baseline</th><th>Trades</th></tr></thead>
           <tbody>{[...results.folds,results.holdout].map((fold,index)=><tr key={fold.test_start}>
             <td>{index===results.folds.length?'Final holdout':index+1}</td><td>{time(fold.test_start)}</td>

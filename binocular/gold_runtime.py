@@ -63,9 +63,12 @@ class GoldRuntime:
             self.task = asyncio.create_task(self.run())
 
     async def close(self):
-        if self.task:
-            self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
+        task = self.task
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            if self.task is not task:
+                return
             self.task = None
         self.connected = False
         self.market = None

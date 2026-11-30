@@ -92,3 +92,37 @@ def test_quiet_hours_retries_restart_and_connection_grouping(tmp_path):
         assert history["connection"]["attempts"] == 2
         with db:
             assert not service.route(NotificationEvent("stale", Notice.OPENED, "PAPER · Entry", now-901), now)
+
+
+def test_delayed_native_notification_cannot_cross_reset_generation(tmp_path):
+    with database_session(tmp_path / "data.sqlite") as connection:
+        db = connection.driver_connection
+        service = NotificationService(Scanner(db), None, None, None, lambda: 1000, mac_transport=Bridge())
+        service.mac.configure(NativePreferences(enabled=True))
+
+        async def scenario():
+            service.publish(Notice.SIGNAL, "Old paper signal", "old-generation")
+            service.generation += 1
+            await asyncio.sleep(0)
+            assert not db.execute("SELECT id FROM mac_notification WHERE id='old-generation'").fetchone()
+            service.publish(Notice.SIGNAL, "New paper signal", "new-generation")
+            await asyncio.sleep(0)
+            assert db.execute("SELECT id FROM mac_notification WHERE id='new-generation'").fetchone()
+
+        asyncio.run(scenario())
+
+
+def test_notification_backlogs_are_bounded_and_keep_critical_alerts(tmp_path):
+    with database_session(tmp_path / "data.sqlite") as connection:
+        db = connection.driver_connection
+        service = NotificationService(Scanner(db), None, None, None, lambda: 1000, mac_transport=Bridge())
+        service.mac.configure(NativePreferences(enabled=True))
+        with db:
+            for index in range(260):
+                event = NotificationEvent(str(index), Notice.SIGNAL, "Signal", 1000, critical=index == 0)
+                service.mac.enqueue(event, 1000)
+                service.outbox.enqueue(event, "1234", 1000)
+        for table in ("mac_notification", "notification_outbox"):
+            assert db.execute(f"SELECT COUNT(*) FROM {table} WHERE status='pending'").fetchone()[0] == 250
+            assert db.execute(f"SELECT status FROM {table} WHERE id='0'").fetchone()[0] == "pending"
+            assert db.execute(f"SELECT status FROM {table} WHERE id='1'").fetchone()[0] == "expired"

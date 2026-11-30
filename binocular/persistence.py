@@ -29,6 +29,16 @@ def backup_sqlite(source: Path, target: Path):
         raise
 
 
+def expire_pending_overflow(database, table, now, *, limit=250):
+    """Keep critical and recent deliveries first while retaining expired audit rows."""
+    database.execute(
+        f"""UPDATE {table} SET status='expired', updated=?
+            WHERE rowid IN (SELECT rowid FROM {table} WHERE status='pending'
+                            ORDER BY critical DESC, created DESC, rowid DESC LIMIT -1 OFFSET ?)""",
+        (now, limit),
+    )
+
+
 @contextmanager
 def database_session(path: Path, *, revision="head"):
     """Migrate the local schema before opening an application transaction connection."""
