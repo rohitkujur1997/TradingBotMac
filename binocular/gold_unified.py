@@ -21,10 +21,12 @@ async def instrument_terms(exchange):
     if not row or int(row["status"]) != 1 or str(row["apiStateOpen"]).lower() != "true":
         raise ValueError("Exact BingX Gold contract is unavailable for new entries")
     precision = int(row["quantityPrecision"])
+    price_precision = int(row.get("pricePrecision", 2))
     minimum, notional = (Decimal(str(row[key])) for key in ("tradeMinQuantity", "tradeMinUSDT"))
-    if not 0 <= precision <= 12 or not all(value.is_finite() and value > 0 for value in (minimum, notional)):
+    if not (0 <= precision <= 12 and 0 <= price_precision <= 12) or not all(value.is_finite() and value > 0 for value in (minimum, notional)):
         raise ValueError("BingX Gold sizing terms are invalid")
-    return dict(precision=precision, minimum=str(minimum), notional=str(notional))
+    return dict(precision=precision, minimum=str(minimum), notional=str(notional),
+                price_precision=price_precision)
 
 
 def paper_quantity(quantity, fill, terms):
@@ -99,6 +101,7 @@ class UnifiedGoldConfig(GoldConfig):
     max_entry_spread_bps: float = Field(8, ge=0, le=100)
     max_entry_slippage_bps: float = Field(5, ge=0, le=100)
     max_entry_age_ms: int = Field(120_000, ge=1, le=300_000)
+    sync_alert_seconds: int = Field(30, ge=5, le=300)
     quote_age_ms: int = Field(5_000, ge=1, le=30_000)
     signal_family: Literal["both", "breakout", "reversal"] = "both"
     session_filter: Literal["all", "Sydney", "Tokyo", "London", "New York"] = "all"
@@ -184,6 +187,7 @@ class UnifiedGoldConfig(GoldConfig):
                         events.append(dict(kind="Profile unavailable", reason=str(error), session_id=key))
                     continue
                 session["developing"] = levels
+                session["developing_at"] = candle.end
                 if visual:
                     events.append(dict(kind="Developing profile", session_id=key, **levels))
                 if candle.end == window["freeze"]:
@@ -192,7 +196,7 @@ class UnifiedGoldConfig(GoldConfig):
                     if visual:
                         opening_range = dict(range_high=max(bar["high"] for bar in session["bars"]),
                                              range_low=min(bar["low"] for bar in session["bars"]))
-                    events.append(dict(kind="Profile frozen", session_id=key, window=window, **levels, **opening_range))
+                    events.append(dict(kind="Profile frozen", session_id=key, window=window, signal_family=self.signal_family, **levels, **opening_range))
                 if candle.end == window["end"]:
                     references.append(dict(window, levels=levels))
                     del references[:-32]
@@ -206,7 +210,8 @@ class UnifiedGoldConfig(GoldConfig):
                 if runtime_trace:
                     trace["session_local_date"] = window["local_date"]
                 if trace_signals:
-                    trace.update(levels=session["levels"], context=state.get("gold_context"), signal_interval="15m")
+                    trace.update(levels=session["levels"], profile_available_at=window["freeze"],
+                                 context=state.get("gold_context"), signal_interval="15m")
                     if next_pending and next_pending is not pending:
                         signal_id = f"{key}:{candle.end}:{next_pending['family']}"
                         next_pending["signal_id"] = signal_id

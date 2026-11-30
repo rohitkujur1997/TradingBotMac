@@ -3,6 +3,7 @@ from collections import OrderedDict
 import gzip
 import json
 import logging
+from random import uniform
 from time import monotonic
 from uuid import uuid4
 
@@ -253,7 +254,7 @@ class MarketSocket:
             except (OSError, ValueError, TimeoutError, WebSocketException):
                 self.status(False)
                 if self.clients:
-                    await asyncio.sleep(backoff)
+                    await asyncio.sleep(min(30, backoff + uniform(0, .5)))
                     backoff = min(30, backoff * 2)
             finally:
                 if self.connected:

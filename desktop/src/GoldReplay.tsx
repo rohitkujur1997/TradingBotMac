@@ -17,7 +17,7 @@ type Breakdown = {session:string;family:string;candidates:number;confirmed:numbe
 export type VisualRun = {events:HistoricalEvent[];session_instances:Window[];equity_points:{time:number;equity:number;realized:number}[];
   configuration_id:string;breakdown:Breakdown[]}
 const minute=60_000
-const color:Record<string,string>={Sydney:'#53cabb',Tokyo:'#8a9df5',London:'#eab66d','New York':'#ef8fab'}
+export const color:Record<string,string>={Sydney:'#44c9bb',Tokyo:'#e4ab53',London:'#69b8ff','New York':'#c4a5ef'}
 const date=new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',dateStyle:'short',timeStyle:'short'})
 const tickDay=new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',month:'short',day:'numeric'})
 const tickHour=new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',hourCycle:'h23'})
@@ -297,7 +297,7 @@ export function GoldReplay({rows,run,market,cutoff,summary,initialEquity}:{rows:
       <button disabled={mode==='completed'||complete} onClick={()=>setCursor(cursor+1)}>Next candle</button>
       <label>Speed <select value={speed} onChange={event=>setSpeed(+event.target.value)}>{[1,4,8,24,60].map(value=><option key={value}>{value}</option>)}</select></label>
       <label>Chart candles <select value={width} onChange={event=>setWidth(+event.target.value)}>
-        {[1,5,15,60].map(value=><option key={value} value={value*minute}>{value===60?'1 hour':value+' min'}</option>)}</select></label>
+        {[1,5,15,30,60].map(value=><option key={value} value={value*minute}>{value===60?'1 hour':value+' min'}</option>)}</select></label>
       <button onClick={()=>chart.current?.timeScale().fitContent()}>Fit data</button>
     </div>
     <div className="actions replay-toolbar">

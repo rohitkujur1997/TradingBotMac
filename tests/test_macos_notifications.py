@@ -67,17 +67,18 @@ def test_channel_preferences_dedup_permissions_and_click(tmp_path):
         assert service.mac.navigation() is None
 
 
-def test_quiet_hours_retries_restart_and_connection_grouping(tmp_path):
+def test_overnight_delivery_retries_restart_and_connection_grouping(tmp_path):
     now = int(datetime(2026, 11, 28, 20, tzinfo=timezone.utc).timestamp())
     with database_session(tmp_path / "data.sqlite") as connection:
         db = connection.driver_connection
-        bridge = Bridge(1)
+        bridge = Bridge()
         scanner = Scanner(db)
         service = NotificationService(scanner, None, None, None, lambda: now, mac_transport=bridge)
         service.mac.configure(NativePreferences(enabled=True))
         with db:
             assert service.route(NotificationEvent("quiet", Notice.SIGNAL, "PAPER · Signal", now), now)
         asyncio.run(service.mac.deliver_one(now))
+        bridge.failures = 1
         with db:
             first = NotificationEvent("connection", Notice.CONNECTION, "BingX lost", now, True)
             assert service.route(first, now)
@@ -87,7 +88,7 @@ def test_quiet_hours_retries_restart_and_connection_grouping(tmp_path):
         service = NotificationService(scanner, None, None, None, lambda: now, mac_transport=bridge)
         asyncio.run(service.mac.deliver_one(now))
         history = {row["id"]: row for row in service.mac.snapshot()["history"]}
-        assert history["quiet"]["status"] == "quiet_hours"
+        assert history["quiet"]["status"] == "accepted"
         assert history["connection"]["status"] == "accepted"
         assert history["connection"]["attempts"] == 2
         with db:
@@ -110,6 +111,30 @@ def test_delayed_native_notification_cannot_cross_reset_generation(tmp_path):
             assert db.execute("SELECT id FROM mac_notification WHERE id='new-generation'").fetchone()
 
         asyncio.run(scenario())
+
+
+def test_legacy_quiet_hours_do_not_suppress_overnight_alerts_after_restart(tmp_path):
+    now = int(datetime(2026, 11, 28, 20, tzinfo=timezone.utc).timestamp())
+    with database_session(tmp_path / "data.sqlite") as connection:
+        db = connection.driver_connection
+        bridge = Bridge()
+        scanner = Scanner(db)
+        service = NotificationService(scanner, None, None, None, lambda: now, mac_transport=bridge)
+        scanner.save("mac_notifications", json.dumps({"enabled": True, "quiet_start": "22:00", "quiet_end": "07:00"}))
+        service = NotificationService(scanner, None, None, None, lambda: now, mac_transport=bridge)
+        with db:
+            for scope in ("gold_unified", "binocular"):
+                assert service.route(NotificationEvent(scope, Notice.SIGNAL, scope, now, scope=scope), now)
+        service = NotificationService(scanner, None, None, None, lambda: now, mac_transport=bridge)
+
+        async def deliver():
+            await service.mac.deliver_one(now)
+            await service.mac.deliver_one(now)
+
+        asyncio.run(deliver())
+        history = {row["id"]: row["status"] for row in service.mac.snapshot()["history"]}
+        assert history == {"gold_unified": "accepted", "binocular": "accepted"}
+        assert {send[0] for send in bridge.sends} == {"gold_unified", "binocular"}
 
 
 def test_notification_backlogs_are_bounded_and_keep_critical_alerts(tmp_path):

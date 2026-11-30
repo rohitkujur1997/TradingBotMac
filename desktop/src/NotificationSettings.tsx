@@ -2,8 +2,7 @@ import {useEffect, useState} from 'react'
 import {TelegramSettings, eventLabels, scopes} from './TelegramSettings'
 
 type Request = <T>(path:string,method?:string,body?:unknown,signal?:AbortSignal)=>Promise<T>
-type Preferences = {enabled:boolean;sound:boolean;daily_time:string;quiet_start:string;quiet_end:string;
-  quiet_critical:boolean;events:Record<string,boolean>;scoped_events:Record<string,Record<string,boolean>>}
+type Preferences = {enabled:boolean;sound:boolean;daily_time:string;events:Record<string,boolean>;scoped_events:Record<string,Record<string,boolean>>}
 type Snapshot = {preferences:Preferences;permission:{status:string;identity?:string;alerts?:string;sound?:string;error?:string};
   error:string|null;history:{id:string;kind:string;scope:string;status:string;attempts:number;updated:number;error?:string}[]}
 const events=Object.entries(eventLabels).filter(([key])=>key!=='test'&&key!=='command')
@@ -70,13 +69,11 @@ export function NotificationSettings({request,tab,onTab}:{request:Request;tab:Ch
         <div className="fields">
           <label>Mac notifications <input type="checkbox" checked={prefs.enabled} onChange={e=>setDraft({...prefs,enabled:e.target.checked})}/></label>
           <label>Sound <input type="checkbox" checked={prefs.sound} onChange={e=>setDraft({...prefs,sound:e.target.checked})}/></label>
-          <label>Critical alerts during quiet hours <input type="checkbox" checked={prefs.quiet_critical} onChange={e=>setDraft({...prefs,quiet_critical:e.target.checked})}/></label>
-          {([['daily_time','Daily summary'],['quiet_start','Quiet hours start'],['quiet_end','Quiet hours end']] as const).map(([key,label])=>
+          {([['daily_time','Daily summary']] as const).map(([key,label])=>
             <label key={key}>{label} (Asia/Kolkata)<input type="time" value={prefs[key]} onChange={e=>setDraft({...prefs,[key]:e.target.value})}/></label>)}
         </div>
-        <p>Use equal start and end times to turn quiet hours off.</p>
         <details><summary>All events</summary><div className="checks">
-          {events.map(([key,label])=><label key={key}><input type="checkbox" checked={prefs.events[key]??true}
+          {events.map(([key,label])=><label key={key}><input type="checkbox" checked={prefs.events[key]??(key!=='signal_candidate'&&key!=='entry_rejected')}
             onChange={e=>setDraft({...prefs,events:{...prefs.events,[key]:e.target.checked}})}/>{label}</label>)}
         </div></details>
         {Object.entries(scopes).map(([name,scope])=><details key={scope}><summary>{name} alerts</summary>

@@ -1,21 +1,22 @@
 import {IstDateTime} from './IstDateTime'
 import {istInput,istStamp} from './backtestTime'
 import {SessionMonitor,type Session} from './Portfolios'
-import {GoldReplay,type HistoricalCandle,type VisualRun} from './GoldReplay'
+import {GoldReplay,displayBuckets,color as sessionColors,type HistoricalCandle,type VisualRun} from './GoldReplay'
 import {EntryDiagnostics,type EntryAudit} from './EntryDiagnostics'
 import {exportCsv} from './exportCsv'
 import {EquityCurve} from './AnalysisControls'
 import {useEffect, useRef, useState} from 'react'
-import {CandlestickSeries, createChart, createSeriesMarkers, type IChartApi, type ISeriesApi, type ISeriesMarkersPluginApi, type Time, type UTCTimestamp} from 'lightweight-charts'
+import {CandlestickSeries, LineSeries, LineStyle, createChart, createSeriesMarkers, type IChartApi, type ISeriesApi, type ISeriesMarkersPluginApi, type Time, type UTCTimestamp} from 'lightweight-charts'
 
 type Request = <T>(path:string, method?:string, body?:unknown, signal?:AbortSignal)=>Promise<T>
 type Settings = Record<string, string|number|boolean>
-type Candle = {start:number;interval:number; open:number; high:number; low:number; close:number}
-type Audit = EntryAudit & {id:string; signal_id?:string; time:number; kind:string; side?:number; pnl?:number; price?:number; fill?:number; fee?:number; slippage?:number; spread?:number; reason?:string; stop?:number; target?:number; quantity?:number; trade_pnl?:number}
+type Candle = HistoricalCandle
+type Audit = EntryAudit & {id:string; session_id?:string; levels?:Profile; profile_available_at?:number;
+  execution_policy?:string; entry_id?:string; trade_execution_cost?:number; vah?:number; val?:number; poc?:number; window?:{end:number}; signal_id?:string; time:number; kind:string; side?:number; pnl?:number; price?:number; fill?:number; fee?:number; slippage?:number; spread?:number; reason?:string; stop?:number; target?:number; quantity?:number; trade_pnl?:number}
 type Profile = {val:number;vah:number;poc:number}
-type SessionWindow = Session & {developing?:Profile;previous_same?:{start:number;levels:Profile};
+type SessionWindow = Session & {developing?:Profile; developing_at?:number; active?:boolean;previous_same?:{start:number;levels:Profile};
   previous_chronological?:{name:string;start:number;levels:Profile}}
-type GoldState = {execution_mode:string; calendar:{sessions?:SessionWindow[];next_observation:number|null;next_profile:number|null;next_signal:number|null;current_session:string;skipped:string|null;reference_markets?:{name:string;regular_hours:string;regular_window:boolean}[]}; market_availability:{status:string;reason:string};timeframe:string;interpretation:string;
+type GoldState = {execution_mode:string; calendar:{sessions?:SessionWindow[];next_observation:number|null;next_profile:number|null;next_signal:number|null;next_close?:number|null;next_evaluation?:number|null;current_session:string;skipped:string|null;reference_markets?:{name:string;regular_hours:string;regular_window:boolean}[]}; market_availability:{status:string;reason:string};timeframe:string;interpretation:string;
   enabled:boolean; market_symbol:string|null; morning_side:number|null; config:Settings; effective_config:Settings; phase:string; local_time:string;
   levels:{side:number; val:number; vah:number; poc:number}|null; confirmation:string|null;
   account:{balance:number; position:{side:number; fill:number; quantity:number; stop:number; target:number; partial:boolean;session_id?:string}|null;
@@ -43,12 +44,70 @@ const timestamp = (value:number|null, zone:string) => value == null ? '—' : ne
   undefined,{dateStyle:'short',timeStyle:'medium',timeZone:zone}).format(value)
 const utc = (ms:number) => (ms/1000) as UTCTimestamp
 
-function GoldChart({data,zone}:{data:GoldState;zone:string}) {
+function GoldChart({data,zone,request,unified}:{data:GoldState;zone:string;request:Request;unified:boolean}) {
   const host=useRef<HTMLDivElement>(null)
   const chartRef=useRef<IChartApi|null>(null)
   const series=useRef<ISeriesApi<'Candlestick'>|null>(null)
   const markers=useRef<ISeriesMarkersPluginApi<Time>|null>(null)
   const fitted=useRef(false)
+  const [profileMode,setProfileMode]=useState('active')
+  const [visible,setVisible]=useState(Object.keys(sessionColors))
+  const [width,setWidth]=useState(60000)
+  const [historical,setHistorical]=useState<{candles:Candle[];events:Audit[]}|null>(null)
+  const [past,setPast]=useState(false)
+  const [developing,setDeveloping]=useState(false)
+  const [previous,setPrevious]=useState(false)
+  const [selected,setSelected]=useState<Audit>()
+  const [related,setRelated]=useState<Audit[]>([])
+  const detailRequest=useRef(0)
+  const chartJump=useRef(0)
+  const olderRequest=useRef<(range:{from:number}|null)=>void>(()=>{})
+  const [chartError,setChartError]=useState('')
+  const [loading,setLoading]=useState(false)
+  const source=historical?.candles??data.candles
+  const tape=unified&&width>60000?displayBuckets(source,width):source
+  const events=historical?.events??data.events
+  const windows=(data.calendar.sessions??[]).filter(session=>
+    visible.includes(session.name)&&(profileMode==='active'||profileMode==='auto'?session.active:session.name===profileMode))
+  const current=profileMode==='auto'?windows.slice(-1):windows
+  const profilesRevision=JSON.stringify(current)
+  const inspectMarker=useRef<(id:string)=>void>(()=>{})
+  inspectMarker.current=id=>{const event=events.find(row=>row.id===id);if(event)inspect(event)}
+  async function loadChart(end:number, append=false){
+    setLoading(true);setChartError('')
+    try {
+      const page=await request<{candles:Candle[]}>('gold/unified/history/candles?end='+end)
+      if(!page.candles.length)throw new Error('No candles are available for this interval.')
+      const query='&start='+page.candles[0].start+'&end='+end
+      const [signals,profiles]=await Promise.all([
+        request<{events:Audit[]}>('gold/unified/history?limit=200'+query),
+        request<{events:Audit[]}>('gold/unified/history?kind=Profile+frozen'+query),
+      ])
+      const next=[...new Map([...profiles.events,...signals.events].map(event=>[event.id,event])).values()]
+      fitted.current=false
+      setHistorical(old=>append?{candles:[...page.candles,...(old?.candles??data.candles)],
+        events:[...next,...(old?.events??data.events)]}:{candles:page.candles,events:next})
+      setPast(true)
+    } catch(e){setChartError(String(e))}
+    finally{setLoading(false)}
+  }
+  olderRequest.current=range=>{
+    const first=source[0]?.start
+    if(unified&&range&&range.from < -5&&!loading&&first!=null&&chartJump.current!==first){
+      chartJump.current=first
+      void loadChart(first,true)
+    }
+  }
+  function inspect(event:Audit){
+    setSelected(event);setRelated([]);fitted.current=false
+    const requestId=++detailRequest.current
+    if(unified)void request<Audit[]>('gold/unified/history/detail?id='+encodeURIComponent(event.id)).then(rows=>{
+      if(detailRequest.current===requestId)setRelated(rows)
+    }).catch(()=>{})
+
+    if(event.time<(source[0]?.start??Infinity)||event.time>(source.at(-1)?.start??0)+60000)
+      void loadChart(event.time+120*60000)
+  }
   const position=data.account.position
   const chartRevision=[data.candles[0]?.start,data.candles.at(-1)?.start,data.events[0]?.id,
     data.levels?.val,data.levels?.vah,data.levels?.poc,position?.stop,position?.target].join(':')
@@ -63,40 +122,168 @@ function GoldChart({data,zone}:{data:GoldState;zone:string}) {
     const candles=chart.addSeries(CandlestickSeries)
     series.current=candles
     markers.current=createSeriesMarkers(candles,[])
+    chart.timeScale().subscribeVisibleLogicalRangeChange(range=>olderRequest.current(range))
+    chart.subscribeClick(event=>{if(typeof event.hoveredObjectId==='string')inspectMarker.current(event.hoveredObjectId)})
     fitted.current=false
     return ()=>{chart.remove();chartRef.current=null;series.current=null;markers.current=null}
   },[zone])
   useEffect(()=>{
     const candles=series.current
     if(!candles || !markers.current)return
-    candles.setData(data.candles.map(bar=>({...bar,time:utc(bar.start)})))
-    const width=data.timeframe==='15m'?900_000:60_000
-    const starts=new Set(data.candles.map(bar=>bar.start))
-    const markerKinds=['Sweep','Candidate','Confirmed','Entry skipped','Entry','Stop','Target','Early exit','Manual close','Partial']
-    const plotted=data.events.flatMap(event=>{
-      const start=event.kind==='Entry'&&event.time%width!==0
-        ?Math.floor(event.time/width)*width:Math.floor((event.time-1)/width)*width
+    candles.setData(tape.map(bar=>({...bar,time:utc(bar.start)})))
+    const interval=unified?width:data.timeframe==='15m'?900_000:60_000
+    const starts=new Set(tape.map(bar=>bar.start))
+    const markerKinds=['Sweep','Candidate','Confirmed','Entry skipped','Entry pending','Entry','Stop','Target','Early exit','Manual close','Partial']
+    const plotted=events.flatMap(event=>{
+      const start=event.kind==='Entry'&&event.time%interval!==0
+        ?Math.floor(event.time/interval)*interval:Math.floor((event.time-1)/interval)*interval
       if(!starts.has(start)||!markerKinds.includes(event.kind))return []
       const entry=event.kind==='Entry'
       const setup=event.family ? event.family+' '+(event.side===1?'long':'short') : ''
       const text=event.kind==='Confirmed'?setup+' confirmed':event.kind
-      return [{time:utc(start),position:event.side===1?'belowBar' as const:'aboveBar' as const,
+      return [{id:event.id,time:utc(start),position:event.side===1?'belowBar' as const:'aboveBar' as const,
         shape:entry?(event.side===1?'arrowUp' as const:'arrowDown' as const):'circle' as const,
-        color:entry?'#56d6bb':event.kind==='Entry skipped'||event.kind==='Stop'?'#e56d81':'#eeb36b',text}]
+        color:entry?'#56d6bb':event.kind==='Entry skipped'||event.kind==='Stop'?'#e56d81':'#eeb36b',text:entry||event.kind==='Stop'||event.kind==='Target'?text:undefined}]
     })
     markers.current.setMarkers(plotted.sort((a,b)=>a.time-b.time))
     const levels:[string,number|undefined,string][]=[
-      ['VAH',data.levels?.vah,'#6cacf4'],['VAL',data.levels?.val,'#6cacf4'],['POC',data.levels?.poc,'#ffb55a'],
-      ['Stop',data.account.position?.stop,'#e56d81'],['Target',data.account.position?.target,'#56d6bb'],
+      ['VAH',(unified?undefined:data.levels?.vah),'#6cacf4'],['VAL',(unified?undefined:data.levels?.val),'#6cacf4'],['POC',(unified?undefined:data.levels?.poc),'#ffb55a'],
+      ['Stop',(historical?undefined:data.account.position?.stop),'#e56d81'],['Target',(historical?undefined:data.account.position?.target),'#56d6bb'],
     ]
     const lines=levels.flatMap(([title,price,color])=>price==null?[]:[candles.createPriceLine({title,price,color})])
-    if(!fitted.current && data.candles.length){
-      chartRef.current?.timeScale().setVisibleLogicalRange({from:Math.max(0,data.candles.length-90),to:data.candles.length+4})
+    const chart=chartRef.current
+    const profileLines:ISeriesApi<'Line'>[]=[]
+    function draw(name:string, profile:Profile, available:number, end:number, suffix='') {
+      const bars=tape.filter(bar=>bar.start>=available&&bar.start<end)
+      if(!chart||!visible.includes(name)||!bars.length)return
+      for(const level of ['vah','poc','val'] as const){
+        const line=chart.addSeries(LineSeries,{title:name.toUpperCase()+' '+level.toUpperCase()+suffix,
+          color:sessionColors[name]??'#9ba9c1',lineStyle:level==='poc'||suffix?LineStyle.Dashed:LineStyle.Solid,
+          lineWidth:suffix===' (SIGNAL)'?3:1,pointMarkersVisible:bars.length===1,priceLineVisible:false})
+        line.setData(bars.map(bar=>({time:utc(bar.start),value:profile[level]})))
+        profileLines.push(line)
+      }
+    }
+    if(unified&&!historical)for(const session of current){
+      if(session.levels)draw(session.name,session.levels,session.freeze,session.end)
+      if(developing&&session.developing&&session.developing_at!=null)
+        draw(session.name,session.developing,session.developing_at,session.end,' (DEV)')
+      if(previous&&session.previous_chronological?.levels)
+        draw(session.previous_chronological.name,session.previous_chronological.levels,session.start,session.end,' (PRIOR)')
+    }
+    if(unified&&past)for(const event of events){
+      if(event.kind!=='Profile frozen'||event.vah==null||event.poc==null||event.val==null||!event.window)continue
+      const name=event.session_name??event.session_id?.split(':')[0]
+      const invalid=events.find(row=>row.kind==='Profile invalidated'&&row.session_id===event.session_id&&row.time>=event.time)
+      if(name&&(historical||!current.some(session=>session.id===event.session_id)))
+        draw(name,{vah:event.vah,poc:event.poc,val:event.val},event.time,Math.min(event.window.end,invalid?.time??event.window.end))
+    }
+    if(unified&&selected?.levels&&selected.session_name){
+      const available=selected.profile_available_at??events.find(event=>event.kind==='Profile frozen'&&event.session_id===selected.session_id)?.time
+        ??data.calendar.sessions?.find(session=>session.id===selected.session_id)?.freeze
+      if(available!=null)draw(selected.session_name,selected.levels,available,selected.time+interval,' (SIGNAL)')
+    }
+    if(!fitted.current && tape.length){
+      const near=selected?tape.findIndex(bar=>bar.start+interval>=selected.time):-1
+      chart?.timeScale().setVisibleLogicalRange(near>=0?{from:Math.max(0,near-40),to:near+40}:
+        {from:Math.max(0,tape.length-90),to:tape.length+4})
       fitted.current=true
     }
-    return ()=>{if(series.current===candles)lines.forEach(line=>candles.removePriceLine(line))}
-  },[chartRevision,zone])
-  return <div className="chart" ref={host} aria-label="Gold minute candles and session price levels"/>
+    return ()=>{if(series.current===candles){
+      lines.forEach(line=>candles.removePriceLine(line))
+      profileLines.forEach(line=>chart?.removeSeries(line))
+    }}
+  },[chartRevision,zone,width,profilesRevision,visible,previous,past,developing,historical,selected,profileMode])
+  return <>
+    {unified&&<div className="actions">
+      <label>Chart profiles <select value={profileMode} onChange={e=>setProfileMode(e.target.value)}>
+        <option value="active">All active sessions</option><option value="auto">Auto</option>
+        {Object.keys(sessionColors).map(name=><option key={name}>{name}</option>)}</select></label>
+      {!historical&&<span>{current.map(session=>session.name).join(', ')||'No active profile'}</span>}
+      {Object.entries(sessionColors).map(([name,color])=><label key={name} style={{color}}>
+        <input type="checkbox" checked={visible.includes(name)} onChange={()=>setVisible(old=>old.includes(name)?old.filter(value=>value!==name):[...old,name])}/>{name}</label>)}
+      <label><input type="checkbox" checked={previous} onChange={e=>setPrevious(e.target.checked)}/>Previous completed sessions</label>
+      <label><input type="checkbox" checked={past} onChange={e=>setPast(e.target.checked)}/>Historical profiles</label>
+      <label><input type="checkbox" checked={developing} onChange={e=>setDeveloping(e.target.checked)}/>Developing profiles</label>
+      <label>Chart candles <select value={width} onChange={e=>{setWidth(+e.target.value);fitted.current=false}}>
+        {[1,5,15,30,60].map(value=><option key={value} value={value*60000}>{value}m</option>)}</select></label>
+      <button disabled={loading||!source.length} onClick={()=>void loadChart(source[0].start,true)}>Load older candles</button>
+      {historical&&<button onClick={()=>{setHistorical(null);setSelected(undefined);fitted.current=false}}>Return to live</button>}
+    </div>}
+    {chartError&&<p role="alert">{chartError}</p>}
+    <div className="chart" ref={host} aria-label="Gold candles and session price levels"/>
+    {selected&&<><p>{selected.session_name} · {selected.session_id} · {selected.kind} · {timestamp(selected.time,zone)}</p>
+      {selected.levels&&<p>Original profile · VAH {number(selected.levels.vah)} · POC {number(selected.levels.poc)} · VAL {number(selected.levels.val)}</p>}
+      {selected.execution_policy&&<p>Policy {selected.execution_policy}</p>}
+      <EntryDiagnostics event={related.find(row=>row.signal_id===selected.signal_id&&row.kind==='Entry skipped')??selected}/>
+      {related.length>1&&<ul>{related.map(row=><li key={row.id}>{timestamp(row.time,zone)} · {row.kind}
+        {row.fill!=null&&' · Fill '+number(row.fill)}{row.trade_pnl!=null&&' · Net P&L '+number(row.trade_pnl)+' USDT'}
+        {row.trade_execution_cost!=null&&' · Simulated execution costs '+number(row.trade_execution_cost)+' USDT'}
+        {row.reason&&' · '+row.reason}</li>)}</ul>}</>}
+    {unified&&<GoldHistory request={request} zone={zone} inspect={inspect}/>}
+  </>
+
+}
+
+function GoldHistory({request,zone,inspect}:{request:Request;zone:string;inspect:(event:Audit)=>void}) {
+  const [range,setRange]=useState('today')
+  const [dates,setDates]=useState({start:'',end:''})
+  const [filters,setFilters]=useState({session:'',family:'',side:'',kind:'',policy:''})
+  const [rows,setRows]=useState<Audit[]>([])
+  const [next,setNext]=useState<number|null>(null)
+  const [search,setSearch]=useState('')
+  const [status,setStatus]=useState('')
+  const [busy,setBusy]=useState(false)
+  async function load(append=false){
+    setBusy(true);setStatus('')
+    try{
+      const params=new URLSearchParams(append?search:undefined)
+      if(!append){
+        const midnight=Math.floor((Date.now()+19_800_000)/86_400_000)*86_400_000-19_800_000
+        if(range==='custom'){
+          const from=istStamp(dates.start), to=istStamp(dates.end)
+          if(!Number.isFinite(from)||!Number.isFinite(to)||from>=to)throw new Error('Choose a valid custom IST date range.')
+          params.set('start',String(from));params.set('end',String(to))
+        }else if(range!=='all'){
+          const days=range==='yesterday'?1:range==='7'?6:range==='30'?29:0
+          params.set('start',String(midnight-days*86_400_000))
+          if(range==='yesterday')params.set('end',String(midnight))
+        }
+        for(const [key,value] of Object.entries(filters))if(value)params.set(key,value)
+        setSearch(params.toString())
+      }
+      if(append&&next!=null)params.set('before',String(next))
+      const page=await request<{events:Audit[];next_before:number|null}>('gold/unified/history?'+params)
+      setRows(old=>append?[...old,...page.events]:page.events)
+      setNext(page.next_before)
+      if(!page.events.length)setStatus('No saved events match these filters.')
+    }catch(e){setStatus(String(e))}
+    finally{setBusy(false)}
+  }
+  return <details><summary>Saved Gold paper history</summary>
+    <div className="actions">
+      <label>Date range <select value={range} onChange={e=>setRange(e.target.value)}>
+        {Object.entries({today:'Today',yesterday:'Yesterday',7:'Last 7 days',30:'Last 30 days',all:'All available history',custom:'Custom range'}).map(([key,label])=>
+          <option key={key} value={key}>{label}</option>)}</select></label>
+      {range==='custom'&&(['start','end'] as const).map(key=><label key={key}>{key} (IST)
+        <input type="datetime-local" value={dates[key]} onChange={e=>setDates({...dates,[key]:e.target.value})}/></label>)}
+      {(Object.entries({session:Object.keys(sessionColors),family:['breakout','reversal'],side:['1','-1'],
+        kind:['Candidate','Confirmed','Entry skipped','Entry pending','Entry expired','Entry','Stop','Target','Early exit','Profile frozen'],
+        policy:['LEGACY','LIMIT','MARKET','SMART_HYBRID']}) as [keyof typeof filters,string[]][]).map(([key,choices])=>
+        <label key={key}>{key} <select value={filters[key]} onChange={e=>setFilters({...filters,[key]:e.target.value})}>
+          <option value="">All</option>{choices.map(value=><option key={value} value={value}>
+            {key==='side'?(value==='1'?'Long':'Short'):value}</option>)}</select></label>)}
+      <button disabled={busy} onClick={()=>void load()}>Search saved events</button>
+    </div>
+    <p>Recorded paper events. Older records may lack policy or reference profile details.</p>
+    {status&&<p role="status">{status}</p>}
+    {rows.length>0&&<div className="table-wrap"><table>
+      <thead><tr>{['Time (IST)','Session','Setup','Status','Reason'].map(label=><th key={label}>{label}</th>)}</tr></thead>
+      <tbody>{rows.map(row=><tr key={row.id}><td><button onClick={()=>inspect(row)}>{timestamp(row.time,zone)}</button></td>
+        <td>{row.session_name??row.session_id?.split(':')[0]??'—'}</td><td>{row.family} {row.side===1?'Long':row.side===-1?'Short':''}</td>
+        <td>{row.kind}</td><td>{row.reason??'—'}</td></tr>)}</tbody></table></div>}
+    {next!=null&&<button disabled={busy} onClick={()=>void load(true)}>Load older events</button>}
+  </details>
 }
 
 function AuditTable({events,zone,highlighted}:{events:Audit[];zone:string;highlighted?:string}) {
@@ -212,7 +399,7 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
   const canStart=!data.enabled || data.status==='Worker stopped'
   const metrics={
     'Local session time':data.local_time,'Session timezone':zone,'Morning direction':data.morning_side==null?'—':data.morning_side===1?'Bullish':data.morning_side===-1?'Bearish':'Neutral',
-    'VAH':number(data.levels?.vah),'VAL':number(data.levels?.val),'POC':number(data.levels?.poc),
+
     'Confirmation':data.confirmation ?? '—','Balance':number(data.account.balance),
     'Daily realized P&L':number(data.account.daily),'Cumulative realized P&L':number(data.account.realized),
     'Unrealized P&L':number(data.account.unrealized),'Cumulative fees':number(data.account.fees),
@@ -235,9 +422,10 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
       <dl className="levels">
         <div><dt>Market availability</dt><dd>{data.market_availability.status}</dd></div>
         <div><dt>Session</dt><dd>{data.calendar.current_session}</dd></div>
-        <div><dt>Next observation (IST)</dt><dd>{timestamp(data.calendar.next_observation,'Asia/Kolkata')}</dd></div>
-        <div><dt>Next profile (IST)</dt><dd>{timestamp(data.calendar.next_profile,'Asia/Kolkata')}</dd></div>
-        <div><dt>Next signal window (IST)</dt><dd>{timestamp(data.calendar.next_signal,'Asia/Kolkata')}</dd></div>
+        <div><dt>Next session opening (IST)</dt><dd>{timestamp(data.calendar.next_observation,'Asia/Kolkata')}</dd></div>
+        <div><dt>Next profile finalization (IST)</dt><dd>{timestamp(data.calendar.next_profile,'Asia/Kolkata')}</dd></div>
+        <div><dt>Next session closing (IST)</dt><dd>{timestamp(data.calendar.next_close??null,zone)}</dd></div>
+        <div><dt>Next strategy evaluation (IST)</dt><dd>{timestamp(data.calendar.next_evaluation??data.calendar.next_signal,'Asia/Kolkata')}</dd></div>
       </dl>
       {unified && <SessionMonitor embedded sessions={data.calendar.sessions??[]} position={position??undefined}/>}
       {unified && <details><summary>Session profiles</summary><div className="table-wrap"><table><thead><tr>
@@ -261,15 +449,15 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
       {unified && data.context && <p>Last completed hourly candle · {data.context.direction} · range {number(data.context.range)} · {timestamp(data.context.as_of,zone)}</p>}
       {data.account.daily_locked && <p role="status">Daily loss lockout active until the next UTC trading day</p>}
       {unified&&<dl className="levels">
-        <div><dt>Breakout policy</dt><dd>{String(data.effective_config.breakout_execution)}</dd></div>
-        <div><dt>Reversal policy</dt><dd>{String(data.effective_config.reversal_execution)}</dd></div>
+        <div><dt>Breakout policy</dt><dd>{String(data.effective_config.breakout_execution)}{data.config.breakout_execution!==data.effective_config.breakout_execution&&" · Pending "+String(data.config.breakout_execution)}</dd></div>
+        <div><dt>Reversal policy</dt><dd>{String(data.effective_config.reversal_execution)}{data.config.reversal_execution!==data.effective_config.reversal_execution&&" · Pending "+String(data.config.reversal_execution)}</dd></div>
         <div><dt>Latest candidate</dt><dd>{data.events.find(event=>event.kind==='Candidate')?.family??'—'}</dd></div>
         <div><dt>Latest rejection</dt><dd>{data.events.find(event=>event.kind==='Entry skipped')?.reason??'—'}</dd></div>
         <div><dt>Pending paper entry</dt><dd>{data.pending_order
           ? [data.pending_order.signal.session_name,data.pending_order.signal.family,number(data.pending_order.intended)].join(' · ')
           : 'None'}</dd></div>
       </dl>}
-      <GoldChart data={data} zone={zone}/>
+      <GoldChart data={data} zone={zone} request={request} unified={unified}/>
       {unified&&data.session_activity&&<details><summary>Session activity · latest {data.events.length} paper events</summary>
         <div className="table-wrap"><table><thead><tr>{['Session','Setup','Candidates','Confirmed','Rejected','Entries','TP','SL','Early exits','Net P&L (USDT)'].map(label=><th key={label}>{label}</th>)}</tr></thead>
           <tbody>{data.session_activity.map(row=><tr key={row.session+row.family}>
@@ -281,7 +469,7 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
     {view==='Workspace' && advanced && <button aria-expanded={workspaceSettings} onClick={()=>setWorkspaceSettings(!workspaceSettings)}>
       {workspaceSettings?'Hide strategy settings':'Strategy settings'}</button>}
     {advanced && (view==='Strategy'||(view==='Workspace' && workspaceSettings)) && <>
-      <p>Changes take effect at the next session after any open position closes. Starting balance applies to a new ledger.</p>
+      <p>Try Smart Hybrid in paper replay to compare protected market fills and cost-viable limits. Saved Gold policies take effect at the next UTC trading day after any open position closes.</p>
       <div className="fields">{Object.entries(settings).filter(([key])=>!unified || !['sessions','news_blackouts','symbol','timezone','observation_start','profile_start','profile_end','signal_end','trend_bps','allow_same_candle','confirmation_closes'].includes(key)).filter(([key])=>!isNY || !['trend_bps','allow_same_candle','confirmation_closes','atr_buffer'].includes(key)).map(([key,value])=><label key={key}>{labels[key] ?? key.replaceAll('_',' ')}
         {key.endsWith('_execution')?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:e.target.value})}>
           {['LEGACY','LIMIT','MARKET','SMART_HYBRID'].map(policy=><option key={policy}>{policy}</option>)}

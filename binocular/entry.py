@@ -64,7 +64,7 @@ class Execution:
 
 
 def decide_entry(policy, quote, *, now, confirmed, side, intended, stop, target, slippage_bps,
-                 fee_bps, exit_adverse, atr=None, boundary=None, protection=EntryProtection(), waiting=False, diagnostics=None, diagnostic_cost_bps=(0, 0)):
+                 fee_bps, exit_adverse, atr=None, boundary=None, protection=EntryProtection(), waiting=False, diagnostics=None, diagnostic_cost_bps=(0, 0), limit_price=None):
     """Return a single estimated fill or an explicit reason. Never move strategy levels."""
     if diagnostics is not None and quote is not None:
         diagnostics.update(bid=quote.bid if isfinite(quote.bid) else None,
@@ -81,7 +81,8 @@ def decide_entry(policy, quote, *, now, confirmed, side, intended, stop, target,
     mid = (quote.bid + quote.ask) / 2
     limit = policy == "LIMIT" or (policy == "SMART_HYBRID" and waiting)
     adverse = 0 if limit else slippage_bps
-    fill = intended if limit else market * (1 + side * adverse / 10_000)
+    limit_price = intended if limit_price is None else limit_price
+    fill = limit_price if limit else market * (1 + side * adverse / 10_000)
     if diagnostics is not None:
         slip_bps, spread_bps = diagnostic_cost_bps
         diagnostics.update(entry_economics(side=side, intended=intended, fill=fill, stop=stop, target=target,
@@ -92,7 +93,7 @@ def decide_entry(policy, quote, *, now, confirmed, side, intended, stop, target,
         return None, "Signal invalidated at executable quote"
     if (quote.ask - quote.bid) / mid * 10_000 > protection.max_spread_bps:
         return None, "Spread too high"
-    if limit and side * (market - intended) > 0:
+    if limit and side * (market - limit_price) > 0:
         return None, "Waiting for valid retest"
     if not limit and slippage_bps > protection.max_slippage_bps:
         return None, "Estimated slippage too high"
@@ -196,3 +197,25 @@ def execution_reason_code(reason):
         "Net reward-to-risk below execution minimum": "NET_RR_BELOW_MINIMUM",
         "Insufficient top-of-book liquidity": "INSUFFICIENT_LIQUIDITY",
     }[reason]
+
+
+def protective_limit(*, side, intended, stop, target, boundary, fee_rate, exit_adverse, min_net_rr, price_precision):
+    """Find the nearest favorable tick that retains the original setup and net R."""
+    from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+    if side not in (-1, 1) or not 0 <= fee_rate < 1 or side * (target-stop) <= 0:
+        return None
+    stop_fill, target_fill = (level * (1-side*exit_adverse) for level in (stop, target))
+    threshold = ((target_fill + min_net_rr*stop_fill) * (1-side*fee_rate)
+                 / ((1+min_net_rr)*(1+side*fee_rate)))
+    tick = Decimal(1).scaleb(-price_precision)
+    desired = min(intended, threshold) if side == 1 else max(intended, threshold)
+    candidate = Decimal(str(desired)).quantize(tick, rounding=ROUND_FLOOR if side==1 else ROUND_CEILING)
+    for fill in (float(candidate), float(candidate - side*tick)):
+        if (min(fill, stop, target) <= 0 or side*(fill-stop) <= 0 or side*(target-fill) <= 0
+                or (boundary is not None and side*(fill-boundary) <= 0)):
+            continue
+        risk = side*(fill-stop_fill) + fee_rate*(fill+stop_fill)
+        reward = side*(target_fill-fill) - fee_rate*(fill+target_fill)
+        if risk > 0 and reward > 0 and reward >= risk*min_net_rr:
+            return fill
+    return None

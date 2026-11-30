@@ -195,12 +195,12 @@ def test_reported_signal_paper_ledger_and_notification_lifecycle(monkeypatch, tm
             assert ledger.load().get("position") is None
             assert GoldPaper.account(state, config)["balance"] == config.starting_balance
             notice = paper_notice("unified_gold_event", decision)
-            assert notice.kind == Notice.SIGNAL
-            assert "NONPOSITIVE_NET_REWARD" in notice.text
+            assert notice.kind == Notice.REJECTED
+            assert "no positive reward" in notice.text and "NONPOSITIVE_NET_REWARD" not in notice.text
         else:
             assert decision["kind"] == "Entry"
             row = dict(decision, symbol=config.symbol)
-            assert paper_notice("unified_gold_event", row).kind == Notice.OPENED
+            assert paper_notice("unified_gold_event", row).kind == Notice.SHORT_OPENED
             restored = ledger.load()
             assert restored["position"]["entry_id"] == decision["id"]
             following = Candle(candle.end, 60000, price, stop+.1 if exit_kind=="Stop" else price+.1,
@@ -233,3 +233,31 @@ def test_reported_market_replay_hits_atr_cap_before_net_reward_check():
     assert diagnostics["adverse_entry_deviation"] == pytest.approx(1.09899173)
     assert diagnostics["adverse_entry_deviation"] < diagnostics["price_deviation_cap"]
     assert economics_rejection(diagnostics)[0] == "NONPOSITIVE_NET_REWARD"
+
+
+@pytest.mark.parametrize(("side", "price", "stop", "target", "risk", "reward"), [
+    (-1, 3663.55, 3666.0567857142855, 3659.734, 8.370471518875, -2.0426266276),
+    (1, 3667.15, 3663.343785714286, 3674.7624285714287, 9.670609885218, 1.738899770436),
+    (-1, 3650.03, 3658.3126071428574, 3633.464785714286, 14.129282470962, 10.738420941926),
+    (-1, 3647.05, 3653.934821428571, 3627.72525, 12.725610318437, 13.504932698713),
+])
+def test_recorded_gold_decisions(side, price, stop, target, risk, reward):
+    from binocular.entry import entry_economics, economics_rejection
+    result = entry_economics(side=side, intended=price, fill=price * (1+side*.0003), stop=stop, target=target,
+                             fee_rate=.0005, slip_bps=2, spread_bps=2, min_net_rr=1.25)
+    assert result["net_risk"] == pytest.approx(risk)
+    assert result["net_reward"] == pytest.approx(reward)
+    assert economics_rejection(result)[0] == ("NONPOSITIVE_NET_REWARD" if reward<=0 else "NET_RR_BELOW_MINIMUM")
+
+
+def test_protective_limit_preserves_cost_floor_and_original_boundary():
+    from binocular.entry import protective_limit, entry_economics, economics_rejection
+    params = dict(side=-1, intended=3646.00, stop=3653.934821428571, target=3627.72525,
+                  boundary=3648.52, fee_rate=.0005, exit_adverse=.0003, min_net_rr=1.25, price_precision=2)
+    limit = protective_limit(**params)
+    assert params["intended"] < limit < params["boundary"]
+    cost = dict(side=-1, intended=params["intended"], stop=params["stop"], target=params["target"],
+                fee_rate=params["fee_rate"], slip_bps=2, spread_bps=2, min_net_rr=1.25)
+    assert economics_rejection(entry_economics(fill=limit, **cost)) is None
+    assert economics_rejection(entry_economics(fill=limit-.01, **cost))[0] == "NET_RR_BELOW_MINIMUM"
+    assert protective_limit(**{**params, "boundary": limit-.01}) is None

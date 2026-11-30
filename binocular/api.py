@@ -297,11 +297,27 @@ class Scanner:
         connected = False
         session = 0
         generation = 0
+        disruption = None
+        disruption_announced = False
+        startup_pending = True
+        reconnected_at = None
+
+        def gold_reports_connection():
+            worker = getattr(self, "unified_connection_reporter", None)
+            return bool(self.market_socket and worker and worker.enabled)
+
+        async def announce_disruption():
+            nonlocal disruption_announced
+            worker = getattr(self, "unified_connection_reporter", None)
+            await asyncio.sleep(worker.config.sync_alert_seconds if worker else 30)
+            if not connected and not gold_reports_connection():
+                self.notice(Notice.CONNECTION_LOST, "Scanner · BingX WebSocket connection lost", critical=True)
+                disruption_announced = True
 
         def disconnected(error):
-            nonlocal connected
-            if connected:
-                self.notice(Notice.CONNECTION, "Scanner · BingX WebSocket connection lost", critical=True)
+            nonlocal connected, disruption
+            if disruption is None:
+                disruption = asyncio.create_task(announce_disruption())
             connected = False
             previews.clear()
             changed.set()
@@ -319,11 +335,13 @@ class Scanner:
                 changed.set()
 
         def shared_status(is_connected):
-            nonlocal connected, session
+            nonlocal connected, session, disruption, reconnected_at
             if is_connected:
                 if not connected:
-                    status = "restored" if session else "connected"
-                    self.notice(Notice.CONNECTION, f"Scanner · BingX WebSocket {status}")
+                    reconnected_at = monotonic()
+                    if disruption is not None:
+                        disruption.cancel()
+                        disruption = None
                 connected = True
                 session += 1
                 changed.set()
@@ -354,6 +372,14 @@ class Scanner:
                 if monotonic() - last_sync >= (60 if connected else 15):
                     await self.synchronize()
                     last_sync = monotonic()
+                recovered = disruption_announced and reconnected_at is not None and last_sync >= reconnected_at
+                if connected and (startup_pending or recovered) and self.status != "Degraded":
+                    if not gold_reports_connection():
+                        topic = Notice.CONNECTION_RESTORED if recovered else Notice.STARTUP
+                        self.notice(topic, "Scanner · BingX market data synchronized")
+                    startup_pending = False
+                    if recovered:
+                        disruption_announced = False
                 if connected and self.data and self.status in ("Synchronizing", "REST polling"):
                     self.status = "Connected"
                 elif not connected and self.data:
@@ -363,6 +389,8 @@ class Scanner:
                 except TimeoutError:
                     continue
         finally:
+            if disruption is not None:
+                disruption.cancel()
             if self.market_socket:
                 self.market_socket.detach(self)
             elif receiver:
@@ -443,6 +471,7 @@ async def lifespan(app):
             app.state.gold = GoldRuntime(app.state.scanner, market_socket)
             app.state.ny = GoldRuntime(app.state.scanner, market_socket, NewYorkConfig)
             app.state.unified = GoldRuntime(app.state.scanner, market_socket, UnifiedGoldConfig)
+            app.state.scanner.unified_connection_reporter = app.state.unified
             for legacy in (app.state.gold, app.state.ny):
                 legacy.retiring = True
                 if legacy.enabled and not legacy.checkpoint.get("position"):
@@ -944,6 +973,37 @@ async def unified_gold_state():
 @app.put("/api/gold/unified")
 async def unified_gold_settings(settings: UnifiedGoldSettings):
     return await apply_gold(app.state.unified, settings.config, settings.enabled)
+
+
+@app.get("/api/gold/unified/history")
+async def unified_gold_history(start: int = Query(0, ge=0), end: int = Query(9_000_000_000_000, ge=1),
+                               before: int = Query(9_000_000_000, ge=0), limit: int = Query(100, ge=1, le=200),
+                               session: str | None = None, family: str | None = None, side: int | None = None,
+                               kind: str | None = None, policy: Policy | None = None):
+    if start >= end:
+        raise HTTPException(422, "History end must be after start")
+    return app.state.unified.paper.history_page(start=start, end=end, before=before, limit=limit,
+        filters=dict(session_name=session, family=family, side=side, kind=kind, policy=policy))
+
+
+@app.get("/api/gold/unified/history/detail")
+async def unified_gold_history_detail(id: str):
+    records = app.state.unified.paper.history_detail(id)
+    if records is None:
+        raise HTTPException(404, "Gold paper event not found")
+    return records
+
+
+@app.get("/api/gold/unified/history/candles")
+async def unified_gold_history_candles(end: int = Query(ge=60_000), minutes: int = Query(600, ge=1, le=1440)):
+    worker = app.state.unified
+    finish = end // 60_000 * 60_000
+    start = max(0, finish-minutes*60_000)
+    try:
+        rows, _ = await research_history(worker.exchange, worker.scanner.database, worker.config.symbol, "1m", start, finish)
+    except (ValueError, httpx.HTTPError) as error:
+        raise HTTPException(422, str(error)) from error
+    return dict(candles=[asdict(row) for row in rows], before=start)
 
 
 @app.get("/api/gold/unified/replay")

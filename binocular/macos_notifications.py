@@ -1,15 +1,15 @@
 """Async UserNotifications transport and channel outbox."""
 import asyncio
-from datetime import datetime, time
+from datetime import time
 import json
 import os
 from pathlib import Path
 import sqlite3
 import sys
-from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .notification_formatters import mac_gold_notification
 from .persistence import expire_pending_overflow
 
 SUPPORT = Path.home() / "Library/Application Support/BinocularTradingTerminal"
@@ -23,16 +23,21 @@ class NativePreferences(BaseModel):
     enabled: bool = False
     sound: bool = False
     daily_time: time = time(8)
-    quiet_start: time = time(22)
-    quiet_end: time = time(7)
-    quiet_critical: bool = True
     events: dict[str, bool] = Field(default_factory=dict)
     scoped_events: dict[str, dict[str, bool]] = Field(default_factory=dict)
 
+    @model_validator(mode="before")
+    @classmethod
+    def discard_legacy_quiet_hours(cls, data):
+        if isinstance(data, dict):
+            legacy = {"quiet_start", "quiet_end", "quiet_critical", "quiet_gold"}
+            return {key: value for key, value in data.items() if key not in legacy}
+        return data
+
     @model_validator(mode="after")
     def check_scope(self):
-        if set(self.scoped_events) - SCOPES or any(
-            value.tzinfo or value.second or value.microsecond for value in (self.quiet_start, self.quiet_end, self.daily_time)
+        if set(self.scoped_events) - SCOPES or (
+            self.daily_time.tzinfo or self.daily_time.second or self.daily_time.microsecond
         ):
             raise ValueError("Use a supported strategy and Asia/Kolkata hours and minutes")
         return self
@@ -41,13 +46,8 @@ class NativePreferences(BaseModel):
         if kind == "test":
             return True
         events = self.scoped_events.get(scope, {})
-        return self.enabled and all(self.events.get(key, True) and events.get(key, True) for key in (
+        return self.enabled and all(self.events.get(key, key not in {"signal_candidate", "entry_rejected"}) and events.get(key, True) for key in (
             (kind, "closed") if kind in ("stop_loss", "take_profit") else (kind,)))
-
-    def quiet(self, stamp):
-        current = datetime.fromtimestamp(stamp, ZoneInfo("Asia/Kolkata")).time()
-        start, end = self.quiet_start, self.quiet_end
-        return start <= current < end if start <= end else current >= start or current < end
 
 
 class NativeError(Exception):
@@ -88,8 +88,11 @@ class MacOSNotificationTransport:
         return payload
 
     async def send(self, identifier, body, scope, sound, route):
-        result = await self.invoke("send", dict(id=identifier, title="Binocular Trading Terminal",
-                                                body=body, group=scope, sound=sound, route=route))
+        link = json.loads(route)
+        title = link.pop("notification_title", "Binocular Trading Terminal")
+        subtitle = link.pop("notification_subtitle", "")
+        result = await self.invoke("send", dict(id=identifier, title=title, subtitle=subtitle,
+                                                body=body, group=scope, sound=sound, route=json.dumps(link)))
         if result.get("status") != "accepted":
             raise NativeError("macOS did not accept the notification", retry=True)
 
@@ -152,9 +155,13 @@ class MacNotificationChannel:
                 """SELECT 1 FROM mac_notification WHERE kind='connection' AND scope=? AND message=?
                 AND created>? LIMIT 1""", (event.scope, event.text, now-120)).fetchone():
             return False
+        message = event.text
+        if event.details:
+            title, subtitle, message = mac_gold_notification(event.details)
+            link.update(notification_title=title, notification_subtitle=subtitle)
         result = self.db.execute("""INSERT OR IGNORE INTO mac_notification
                 (id,kind,scope,message,route,created,updated,due,critical) VALUES(?,?,?,?,?,?,?,?,?)""",
-                (event.id, event.kind, event.scope, event.text, json.dumps(link), event.stamp, now, now, event.critical))
+                (event.id, event.kind, event.scope, message, json.dumps(link), event.stamp, now, now, event.critical))
         if result.rowcount:
             expire_pending_overflow(self.db, "mac_notification", now)
         return result.rowcount == 1
@@ -193,10 +200,6 @@ class MacNotificationChannel:
             status = "expired"
         elif not self.prefs.allows(kind, scope):
             status = "cancelled"
-        elif kind != "test" and not (critical and self.prefs.quiet_critical) and (
-            self.prefs.quiet(created) or self.prefs.quiet(now)
-        ):
-            status = "quiet_hours"
         else:
             attempts += 1
             try:

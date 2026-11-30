@@ -1,5 +1,6 @@
 """Telegram Bot API transport with sanitized failure categories."""
 from dataclasses import dataclass
+from html import escape
 import logging
 
 import httpx
@@ -60,7 +61,15 @@ class TelegramTransport:
         raise TelegramError("Telegram service unavailable or invalid response", True)
 
     async def send(self, token, chat, text):
-        await self.request(token, "sendMessage", {"chat_id": int(chat), "text": text[:4000]})
+        payload = {"chat_id": int(chat), "text": text[:4000]}
+        if " GOLD | " in text.partition("\n")[0] and len(text) <= 2500:
+            lines = text.splitlines()
+            rendered = [f"<b>{escape(lines[0])}</b>"]
+            for line in lines[1:]:
+                label, separator, value = line.partition(": ")
+                rendered.append(f"{escape(label)}: <b>{escape(value)}</b>" if separator and value else escape(line))
+            payload.update(text="\n".join(rendered), parse_mode="HTML")
+        await self.request(token, "sendMessage", payload)
 
     async def updates(self, token, offset):
         result = await self.request(token, "getUpdates", {"offset": offset, "timeout": 0,

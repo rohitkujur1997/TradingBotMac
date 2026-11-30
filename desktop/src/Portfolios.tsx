@@ -5,7 +5,7 @@ type Request = <T>(path:string,method?:string,body?:unknown,signal?:AbortSignal)
 type Order = {id:string;symbol?:string;kind?:string;state?:string;entry_id?:string;time:number;pnl?:number;side?:number;
   quantity?:number;fill?:number;fill_price?:number;stop?:number;target?:number;session_id?:string}
 export type Session = {id:string;name:string;phase:string;start:number;end:number;freeze:number;levels?:{vah:number;val:number;poc:number};
-  latest_signal?:{side:number;family:string}}
+  latest_by_family?:Record<string,{side:number}>; latest_signal?:{side:number;family:string}}
 type ArchiveGold = {id:string;name:string;running:boolean;symbol:string;account:{balance:number;unrealized:number;position:Order|null};orders:Order[]}
 type Portfolio = {id:string;name:string;selected:boolean;running:boolean;calendar?:{next_signal:number|null;skipped:string|null;sessions?:Session[]};availability?:{status:string};
   account:{balance:number;daily:number;realized:number;unrealized:number;positions:Order[];orders:Order[];exposure?:number;active_risk?:number};
@@ -191,11 +191,13 @@ export function SessionMonitor({sessions,position,embedded}:{sessions:Session[];
   }
   if(!sessions.length)return null
   return <section className={embedded?undefined:"panel settings portfolio-wide"}><h2>Gold sessions</h2><div className="table-wrap"><table>
-    <thead><tr>{['Session','Status','Open (IST)','Close (IST)','Countdown','Profile','Latest signal','Position'].map(label=><th key={label}>{label}</th>)}</tr></thead>
+    <thead><tr>{['Session','Status','Open (IST)','Close (IST)','Countdown','Profile',...(embedded?['VAH','POC','VAL','Latest breakout','Latest reversal']:['Latest signal']),'Position'].map(label=><th key={label}>{label}</th>)}</tr></thead>
     <tbody>{sessions.map(session=><tr key={session.id}><th scope="row">{session.name}</th><td>{session.phase}</td>
       <td>{stamp(session.start)}</td><td>{stamp(session.end)}</td><td>{session.end>now?remaining(session.start>now?session.start:session.end):'—'}</td>
       <td>{session.levels?'Frozen':session.phase==='Profile building'?'Building':'—'}</td>
-      <td>{session.latest_signal?`${session.latest_signal.family} ${session.latest_signal.side===1?'long':'short'}`:'—'}</td>
+      {embedded?<><td>{value(session.levels?.vah)}</td><td>{value(session.levels?.poc)}</td><td>{value(session.levels?.val)}</td>
+        {['breakout','reversal'].map(family=><td key={family}>{session.latest_by_family?.[family]?
+          (session.latest_by_family[family].side===1?'Long':'Short'):'—'}</td>)}</>:<td>{session.latest_signal?`${session.latest_signal.family} ${session.latest_signal.side===1?'long':'short'}`:'—'}</td>}
       <td>{position?.session_id===session.id?(position.side===1?'Long':'Short'):'—'}</td></tr>)}</tbody>
   </table></div></section>
 }

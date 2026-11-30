@@ -6,7 +6,7 @@ import sqlite3
 
 from .domain import Candle
 from .entry import (EntryProtection, POLICIES, Quote, decide_entry, economics_rejection,
-                    entry_economics, execution_reason_code, may_wait)
+                    entry_economics, execution_reason_code, may_wait, protective_limit)
 from .gold import morning_direction
 from .gold_unified import paper_quantity
 from .portfolio import BINOCULAR, GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED, performance
@@ -473,6 +473,61 @@ class GoldPaper:
         return [json.loads(row[0]) for row in self.db.execute(
             f"SELECT payload FROM {self.event_table} ORDER BY stamp DESC, rowid DESC LIMIT ?", (limit,))]
 
+    def history_page(self, *, start, end, before, limit, filters):
+        clauses, params = ["stamp>=?", "stamp<?", "rowid<=?"], [start, end, before]
+        expressions = {
+            "session_name": "COALESCE(json_extract(payload,'$.session_name'),json_extract(payload,'$.window.name'),"
+                            "substr(json_extract(payload,'$.session_id'),1,instr(json_extract(payload,'$.session_id'),':')-1))",
+            "family": "json_extract(payload,'$.family')",
+            "side": "json_extract(payload,'$.side')",
+            "kind": "json_extract(payload,'$.kind')",
+            "policy": "json_extract(payload,'$.execution_policy')",
+        }
+        for key, value in filters.items():
+            if value is not None:
+                clauses.append(f"{expressions[key]}=?")
+                params.append(value)
+        rows = self.db.execute(f"SELECT rowid,payload FROM {self.event_table} "
+                               f"WHERE {' AND '.join(clauses)} ORDER BY rowid DESC LIMIT ?",
+                               (*params, limit+1)).fetchall()
+        result = [json.loads(raw) for _, raw in rows[:limit]]
+        for event in result:
+            session_id = event.get("session_id")
+            if not session_id or not event.get("family"):
+                continue
+            profile = self.db.execute(f"""SELECT payload FROM {self.event_table}
+                WHERE stamp<=? AND json_extract(payload,'$.session_id')=?
+                AND json_extract(payload,'$.kind') IN ('Profile frozen','Profile invalidated')
+                ORDER BY stamp DESC, rowid DESC LIMIT 1""", (event["time"], session_id)).fetchone()
+            if profile:
+                row = json.loads(profile[0])
+                if row["kind"] == "Profile frozen":
+                    event.setdefault("levels", {key: row[key] for key in ("vah", "val", "poc")})
+                    event["profile_available_at"] = row["time"]
+        return dict(events=result, next_before=rows[limit-1][0]-1 if len(rows)>limit else None)
+
+    def history_detail(self, identifier):
+        stored = self.db.execute(f"SELECT payload FROM {self.event_table} WHERE id=?", (identifier,)).fetchone()
+        if not stored:
+            return None
+        event = json.loads(stored[0])
+        clauses, params = ["id=?"], [identifier]
+        signal = event.get("signal_id")
+        if signal:
+            clauses.append("json_extract(payload,'$.signal_id')=?")
+            params.append(signal)
+        entry = event.get("entry_id") or (identifier if event["kind"] == "Entry" else None)
+        if not entry and signal:
+            linked = self.db.execute(f"""SELECT id FROM {self.event_table}
+                WHERE json_extract(payload,'$.signal_id')=? AND json_extract(payload,'$.kind')='Entry' LIMIT 1""",
+                (signal,)).fetchone()
+            entry = linked[0] if linked else None
+        if entry:
+            clauses.extend(("id=?", "json_extract(payload,'$.entry_id')=?"))
+            params.extend((entry, entry))
+        return [json.loads(row[0]) for row in self.db.execute(
+            f"SELECT payload FROM {self.event_table} WHERE {' OR '.join(clauses)} ORDER BY stamp,rowid", params)]
+
     @staticmethod
     def fill(price, side, config):
         return execution_price(price, side, adverse_fraction(config["slippage_bps"], config["spread_bps"]))
@@ -569,6 +624,8 @@ class GoldPaper:
             update_confirmation(signal, economics)
             risk, reward = economics["net_risk"], economics["net_reward"]
             signal_link = entry_link(signal) if unified or state.get("visual") else {}
+            if unified:
+                signal_link["execution_policy"] = getattr(config, f"{signal.get('family')}_execution", "LEGACY")
 
             def skip(reason, detail=None, *, code="RISK_LIMIT_EXCEEDED"):
                 diagnostics = dict(reason_code=code, diagnostics=economics) if unified else {}
@@ -613,7 +670,7 @@ class GoldPaper:
                 fee = fill * quantity * fee_rate
                 record("Entry", at=entry_time, fill=fill, price=execution.intended if execution else candle.close,
                        side=side, quantity=quantity, **(execution.audit() if execution else {}),
-                       **(dict(diagnostics=economics) if unified else {}),
+                       **(dict(diagnostics=economics, execution_policy=signal_link["execution_policy"]) if unified else {}),
                        **{key: signal[key] for key in ("session_id", "session_name", "session_local_date", "family", "signal_id", "levels") if key in signal},
                        **(dict(leverage=config.leverage, notional=quantity*fill,
                                margin=quantity*fill/config.leverage) if unified else {}),
@@ -626,6 +683,9 @@ class GoldPaper:
                                           0 if execution else candle.close * config.spread_bps / 20_000))
                 state["position"] = dict(**signal, fill=fill, quantity=quantity, costs=costs,
                                          partial=False, initial_stop=stop, trade_pnl=-fee, opened_at=entry_time, entry_id=events[-1]["id"])
+                if unified:
+                    entry_event = events[-1]
+                    state["position"]["trade_execution_cost"] = sum(entry_event[key] for key in ("fee","spread","slippage"))
                 state["trades"] += 1
 
         def attempt(pending, executable, now):
@@ -639,7 +699,7 @@ class GoldPaper:
                               for window in config.windows(now))
             if not window_open or now - pending["confirmed"] > protection.max_age_ms:
                 record("Entry expired", reason_code="STALE_SIGNAL", price=pending["intended"], reason="Signal lifetime or session ended",
-                       diagnostics=signal_diagnostics(signal, pending["intended"]), **entry_link(signal))
+                       diagnostics=signal_diagnostics(signal, pending["intended"]), execution_policy=policy, **entry_link(signal))
                 return
             diagnostics = signal_diagnostics(signal, pending["intended"])
             result, reason = decide_entry(policy, executable, now=now, confirmed=pending["confirmed"],
@@ -647,7 +707,8 @@ class GoldPaper:
                 target=signal["target"], slippage_bps=config.slippage_bps, fee_bps=config.fee_bps,
                 exit_adverse=adverse_fraction(config.slippage_bps, config.spread_bps),
                 atr=pending["atr"], boundary=signal.get("boundary"), protection=protection, waiting=pending["waiting"],
-                diagnostics=diagnostics, diagnostic_cost_bps=(config.slippage_bps, config.spread_bps))
+                diagnostics=diagnostics, diagnostic_cost_bps=(config.slippage_bps, config.spread_bps),
+                limit_price=pending.get("limit_price"))
             update_confirmation(signal, diagnostics)
             if not result:
                 code = execution_reason_code(reason)
@@ -665,16 +726,30 @@ class GoldPaper:
             if result:
                 execute(signal, True, result)
             elif may_wait(policy, reason):
+                if policy == "SMART_HYBRID":
+                    limit = protective_limit(side=signal["side"], intended=pending["intended"],
+                        stop=signal["stop"], target=signal["target"], boundary=signal.get("boundary"),
+                        fee_rate=config.fee_bps/10_000,
+                        exit_adverse=adverse_fraction(config.slippage_bps, config.spread_bps),
+                        min_net_rr=config.min_reward_risk, price_precision=(contract or {}).get("price_precision", 2))
+                    if limit is None:
+                        record("Entry skipped", price=pending["intended"],
+                               reason="No cost-viable limit inside the original setup", reason_code="NO_FEASIBLE_LIMIT",
+                               diagnostics=diagnostics, execution_policy=policy, **entry_link(signal))
+                        return
+                    pending = dict(pending, limit_price=limit)
+                    diagnostics["protective_limit_price"] = limit
                 state["pending_entry"] = dict(pending, waiting=True)
-                record("Entry pending", price=pending["intended"], reason=message, reason_code=code, diagnostics=diagnostics, **entry_link(signal))
+                record("Entry pending", price=pending["intended"], reason=message, reason_code=code, diagnostics=diagnostics, execution_policy=policy, **entry_link(signal))
             else:
-                record("Entry skipped", price=pending["intended"], reason=message, reason_code=code, diagnostics=diagnostics, **entry_link(signal))
+                record("Entry skipped", price=pending["intended"], reason=message, reason_code=code, diagnostics=diagnostics, execution_policy=policy, **entry_link(signal))
 
         pending = state.pop("pending_entry", None)
         if pending and not position:
             if not contiguous or not eligible:
                 record("Entry expired", reason_code="STALE_SIGNAL", price=pending["intended"], reason="Entry recovery unavailable or stale",
-                       diagnostics=signal_diagnostics(pending["signal"], pending["intended"]), **entry_link(pending["signal"]))
+                       diagnostics=signal_diagnostics(pending["signal"], pending["intended"]),
+                       execution_policy=pending["policy"], **entry_link(pending["signal"]))
             elif historical:
                 attempt(pending, Quote.historical(candle.open, candle.start, config.spread_bps), candle.start)
                 position = state.get("position")
@@ -719,12 +794,16 @@ class GoldPaper:
                 fee = fill * quantity * costs["fee_bps"] / 10_000
                 pnl = side * quantity * (fill - position["fill"]) - fee
                 position["trade_pnl"] += pnl
+                if unified and "trade_execution_cost" in position:
+                    position["trade_execution_cost"] = (position["trade_execution_cost"] + fee
+                        + quantity * price * adverse_fraction(costs["slippage_bps"], costs["spread_bps"]))
                 record(kind, fill=fill, price=price, side=side, quantity=quantity, pnl=pnl, fee=fee,
                        slippage=quantity * price * costs["slippage_bps"] / 10_000,
                        spread=quantity * price * costs["spread_bps"] / 20_000,
-                       **{key: position[key] for key in ("session_id", "session_name", "session_local_date", "family", "signal_id") if key in position},
-                       **(dict(protection=position.get("protection"), stop=stop, target=target,
-                               gross_pnl=side * quantity * (fill - position["fill"])) if unified else {}),
+                       **{key: position[key] for key in ("session_id", "session_name", "session_local_date", "family", "signal_id", "execution_policy") if key in position},
+                       **(dict(protection=position.get("protection"), stop=stop, target=target, entry_fill=position["fill"],
+                               gross_pnl=side * quantity * (fill - position["fill"]),
+                               trade_execution_cost=position.get("trade_execution_cost")) if unified else {}),
                        entry_id=position["entry_id"], trade_pnl=position["trade_pnl"])
                 if fraction:
                     position["quantity"] -= quantity
@@ -764,13 +843,15 @@ class GoldPaper:
             for item in signals:
                 if item["kind"] == "Confirmed":
                     signal_id = item.get("signal_id") or f"{item['session_id']}:{candle.end}:{item['family']}"
-                    item.update(signal_id=signal_id, diagnostics=signal_diagnostics(item, item["price"]))
+                    item.update(signal_id=signal_id, diagnostics=signal_diagnostics(item, item["price"]),
+                                execution_policy=getattr(config, f"{item['family']}_execution", "LEGACY"))
                 elif item["kind"] == "Entry skipped":
                     item.update(reason_code="RISK_LIMIT_EXCEEDED",
                                 diagnostics=signal_diagnostics(item, item["price"]))
                 if item["kind"] == "Confirmed":
                     if signal and item["session_id"] == signal["session_id"]:
                         signal["signal_id"] = signal_id
+                        signal["execution_policy"] = item["execution_policy"]
                 record(**item)
             if position or state.get("position") or state.get("pending_entry"):
                 if signal:

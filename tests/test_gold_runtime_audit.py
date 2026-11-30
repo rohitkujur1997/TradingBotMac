@@ -46,8 +46,8 @@ def test_session_direction_confirmation_and_exit_matrix(name, family, side, monk
     confirmed, executed = GoldPaper.step(state, candle, bounds, config, contract=TERMS)
     assert executed["kind"] == "Entry"
     assert confirmed["signal_id"] == executed["signal_id"]
-    assert paper_notice("unified_gold_event", confirmed).kind == Notice.SIGNAL
-    assert paper_notice("unified_gold_event", executed).kind == Notice.OPENED
+    assert paper_notice("unified_gold_event", confirmed).kind == Notice.CONFIRMED
+    assert paper_notice("unified_gold_event", executed).kind == (Notice.LONG_OPENED if side == 1 else Notice.SHORT_OPENED)
     assert not GoldPaper.step(state, candle, bounds, config, contract=TERMS)
     blocked = GoldPaper.step({}, candle, bounds, config, eligible=False, contract=TERMS)
     assert blocked[-1]["reason_code"] == "STALE_SIGNAL"
@@ -94,7 +94,7 @@ def test_flat_restart_backfills_session_opening_across_utc_midnight(monkeypatch,
     with database_session(tmp_path/"overnight.sqlite") as db:
         scanner = SimpleNamespace(database=db.driver_connection, exchange=Exchange(), stop=False,
             load=lambda key: config.model_dump_json() if key=="gold_unified" else "true" if key=="gold_unified_enabled" else None,
-            notice=lambda *args, **kwargs: notices.append(args))
+            notice=lambda *args, **kwargs: notices.append(kwargs["details"]))
         socket = SimpleNamespace(attach=lambda *_: None)
         worker = gold_runtime.GoldRuntime(scanner, socket, UnifiedGoldConfig)
         state = dict(cursor=old_cursor, session="2026-11-30", session_start=config.bounds(config.local(old_cursor).date())[0],
@@ -108,7 +108,7 @@ def test_flat_restart_backfills_session_opening_across_utc_midnight(monkeypatch,
         assert calls == [window["start"]]
         assert worker.checkpoint["gold_sessions"][window["id"]]["levels"]
         assert [event["kind"] for event in worker.paper.events()].count("Profile frozen") == 1
-        assert len(notices) == 1 and "Frozen VAH" in notices[0][1]
+        assert len(notices) == 1 and notices[0]["active_sessions"][0]["status"] == "Finalized"
 
 
 @pytest.mark.parametrize("side", (1, -1))
@@ -126,3 +126,43 @@ def test_recovery_candle_stop_precedes_target_and_prefill_funding_is_ignored(sid
     assert exit_event["pnl"] == -3
     assert state["position"] is None
     assert state["realized"] == -3
+
+
+def test_overlap_and_history_keep_independent_point_in_time_profiles(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    from binocular import gold_runtime
+    from binocular.api import app
+
+    now = int(datetime(2026, 11, 30, 16, 52, tzinfo=timezone.utc).timestamp()*1000)
+    monkeypatch.setenv("BINOCULAR_DB", str(tmp_path/"history.sqlite"))
+    monkeypatch.setattr(gold_runtime, "time", lambda: now/1000)
+    with TestClient(app, base_url="http://localhost") as client:
+        worker = app.state.unified
+        config = worker.config
+        windows = {w["name"]:w for w in config.windows(now) if w["start"]<=now<w["end"]}
+        assert set(windows) == {"London", "New York"}
+        worker.checkpoint["gold_sessions"] = {
+            w["id"]:dict(valid=True, levels=dict(vah=110+index, val=90+index, poc=100+index))
+            for index,w in enumerate(windows.values())
+        }
+        rows = []
+        for index,win in enumerate(windows.values()):
+            rows.append(dict(id=f"profile-{index}", time=win["freeze"], kind="Profile frozen", session=win["local_date"],
+                session_id=win["id"], window=win, **worker.checkpoint["gold_sessions"][win["id"]]["levels"]))
+            for number in range(35):
+                rows.append(dict(id=f"signal-{index}-{number}", time=win["freeze"]+MINUTE+number,
+                    kind="Confirmed", session=win["local_date"], session_id=win["id"], session_name=win["name"],
+                    family="reversal", side=-1, execution_policy="MARKET"))
+        worker.paper.commit(worker.checkpoint, rows)
+        state = client.get("/api/gold/unified").json()
+        active = {w["name"]:w["levels"] for w in state["calendar"]["sessions"] if w["active"]}
+        assert active["London"] != active["New York"]
+        params = {"session":"London", "family":"reversal", "side":-1, "policy":"MARKET", "limit":26}
+        first = client.get("/api/gold/unified/history", params=params).json()
+        second = client.get("/api/gold/unified/history", params={**params,"before":first["next_before"]}).json()
+        history = first["events"]+second["events"]
+        assert len({row["id"] for row in history}) == 35
+        assert all(row["levels"]==active["London"] and row["profile_available_at"]<row["time"] for row in history)
+    with TestClient(app, base_url="http://localhost") as client:
+        result = client.get("/api/gold/unified/history/detail", params={"id":"signal-0-0"})
+        assert result.status_code == 200 and result.json()[0]["kind"] == "Confirmed"

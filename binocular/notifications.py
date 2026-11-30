@@ -17,6 +17,7 @@ from .account import KeychainCredentialError
 from .telegram_transport import TelegramError
 from .paper import ACTIVE_SCANNER_ORDER
 from .persistence import expire_pending_overflow
+from .notification_formatters import telegram_gold_text
 from .portfolio import GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED
 
 KOLKATA = ZoneInfo("Asia/Kolkata")
@@ -27,6 +28,19 @@ log = logging.getLogger(__name__)
 
 
 class Notice(StrEnum):
+    STARTUP = "startup"
+    CONNECTION_LOST = "connection_lost"
+    CONNECTION_RESTORED = "connection_restored"
+    CANDIDATE = "signal_candidate"
+    CONFIRMED = "signal_confirmed"
+    REJECTED = "entry_rejected"
+    PENDING = "entry_pending"
+    ENTRY_EXPIRED = "entry_expired"
+    LONG_OPENED = "long_opened"
+    SHORT_OPENED = "short_opened"
+    EARLY_EXIT = "early_exit"
+    BREAKEVEN = "breakeven"
+    TRAILING_EXIT = "trailing_exit"
     SCANNER = "scanner"
     CONNECTION = "connection"
     SIGNAL = "signal"
@@ -65,6 +79,7 @@ class NotificationEvent:
     critical: bool = False
     scope: str = "system"
     resource: str | None = None
+    details: dict | None = None
 
 
 class NotificationPreferences(BaseModel):
@@ -73,30 +88,28 @@ class NotificationPreferences(BaseModel):
     chat_id: str = Field("", pattern=r"^(?:-?[1-9][0-9]{0,15})?$")
     commands_enabled: bool = False
     daily_time: time = time(8)
-    quiet_start: time = time(22)
-    quiet_end: time = time(7)
     scoped_events: dict[str, dict[Notice, bool]] = Field(default_factory=dict)
-    quiet_critical: bool = True
-    quiet_gold: bool = False
-    events: dict[Notice, bool] = Field(default_factory=lambda: {kind: kind not in RESEARCH_KINDS for kind in TOGGLES})
+    events: dict[Notice, bool] = Field(default_factory=lambda: {kind: kind not in RESEARCH_KINDS and kind != Notice.CANDIDATE for kind in TOGGLES})
+
+    @model_validator(mode="before")
+    @classmethod
+    def discard_legacy_quiet_hours(cls, data):
+        if isinstance(data, dict):
+            legacy = {"quiet_start", "quiet_end", "quiet_critical", "quiet_gold"}
+            return {key: value for key, value in data.items() if key not in legacy}
+        return data
 
     @model_validator(mode="after")
     def validate_preferences(self):
         if (self.enabled and not self.chat_id) or (self.chat_id and abs(int(self.chat_id)) >= 2**52):
             raise ValueError("Enter a valid numeric Telegram chat ID")
-        if any(clock.tzinfo or clock.second or clock.microsecond
-               for clock in (self.daily_time, self.quiet_start, self.quiet_end)):
+        if (self.daily_time.tzinfo or self.daily_time.second or self.daily_time.microsecond):
             raise ValueError("Use local hours and minutes")
         if (not set(self.events).issubset(TOGGLES)
                 or not set(self.scoped_events).issubset({"binocular", GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED, "system"})
                 or any(not set(group).issubset(TOGGLES) for group in self.scoped_events.values())):
             raise ValueError("Unknown event preference")
         return self
-
-    def quiet(self, stamp):
-        local = datetime.fromtimestamp(stamp, KOLKATA).time()
-        start, end = self.quiet_start, self.quiet_end
-        return start <= local < end if start <= end else local >= start or local < end
 
 
 class NotificationOutbox:
@@ -113,7 +126,7 @@ class NotificationOutbox:
     def enqueue(self, event, chat, now):
         result = self.db.execute(
             """INSERT OR IGNORE INTO notification_outbox VALUES (?,?,?,?,?,?,?,?,0,'pending',NULL,?)""",
-            (event.id, event.kind, event.text, chat, event.stamp, now, now, event.critical, event.scope))
+            (event.id, event.kind, telegram_gold_text(event.details) if event.details else event.text, chat, event.stamp, now, now, event.critical, event.scope))
         if result.rowcount:
             expire_pending_overflow(self.db, "notification_outbox", now)
         return result.rowcount == 1
@@ -146,7 +159,7 @@ def notice_allowed(prefs, kind, scope):
     switches = (kind, Notice.CLOSED) if kind in (Notice.STOP_LOSS, Notice.TAKE_PROFIT) else (kind,)
     if kind == Notice.RISK and not prefs.scoped_events.get("system", {}).get(Notice.RISK, True):
         return False
-    return all(prefs.events.get(key, key not in RESEARCH_KINDS) and scoped.get(key, True) for key in switches)
+    return all(prefs.events.get(key, key not in RESEARCH_KINDS and key != Notice.CANDIDATE) and scoped.get(key, True) for key in switches)
 
 
 PAPER_GUARDS = {
@@ -269,18 +282,13 @@ class NotificationService:
             (event.scope, event.text, prefs.chat_id, now - 120),
         ).fetchone():
             return False
-        quiet_override = ((event.critical and prefs.quiet_critical) or
-                          (event.scope in (GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED) and prefs.quiet_gold) or
-                          event.kind in (Notice.COMMAND, Notice.TEST))
-        if quiet_override != event.critical:
-            event = NotificationEvent(event.id, event.kind, event.text, event.stamp, quiet_override, event.scope)
         return self.outbox.enqueue(event, prefs.chat_id, now)
 
-    def publish(self, kind, text, identifier=None, *, stamp=None, critical=False, scope="system"):
+    def publish(self, kind, text, identifier=None, *, stamp=None, critical=False, scope="system", details=None):
         if not (self.preferences.enabled or self.mac.prefs.enabled):
             return
         now = int(self.clock())
-        event = NotificationEvent(identifier or uuid4().hex, kind, text, stamp if stamp is not None else now, critical, scope)
+        event = NotificationEvent(identifier or uuid4().hex, kind, text, stamp if stamp is not None else now, critical, scope, details=details)
         # This callback is shared with scanner tasks. Delivery and SQLite writes
         # happen on later event-loop turns and errors never escape to the caller.
         asyncio.get_running_loop().call_soon(self._publish, event, self.generation)
@@ -336,7 +344,16 @@ class NotificationService:
                 rows = self.outbox.db.execute(
                     f"SELECT rowid,payload FROM {table} WHERE rowid>? ORDER BY rowid LIMIT 100", (after,))
                 for sequence, raw in rows:
-                    event = paper_notice(table, json.loads(raw))
+                    row = json.loads(raw)
+                    if table == "unified_gold_event" and row["kind"] == "Confirmed" and row.get("signal_id"):
+                        immediate = self.outbox.db.execute("""SELECT 1 FROM unified_gold_event WHERE stamp=?
+                            AND json_extract(payload,'$.signal_id')=?
+                            AND json_extract(payload,'$.kind')='Entry skipped' LIMIT 1""",
+                            (row["time"], row["signal_id"])).fetchone()
+                        if immediate:
+                            after = sequence
+                            continue
+                    event = paper_notice(table, row)
                     if event:
                         self.route(event, now)
                     after = sequence
@@ -541,10 +558,6 @@ class NotificationService:
             with self.outbox.db:
                 self.outbox.update(identifier, "expired", count, now)
             return
-        if not critical and (prefs.quiet(now) or prefs.quiet(created)):
-            with self.outbox.db:
-                self.outbox.update(identifier, "quiet_hours", count, now)
-            return
         attempts = count + 1
         try:
             token = await self.credential()
@@ -585,48 +598,6 @@ class NotificationService:
                 pass
 
 
-def gold_event_details(row):
-    """Format only fields persisted by Unified Gold."""
-    def ist(ms):
-        return datetime.fromtimestamp(ms / 1000, KOLKATA).strftime("%d %b %H:%M:%S IST")
-
-    session = row.get("window") or {}
-    context = [row.get("session_name") or session.get("name"),
-               row.get("session_local_date") or session.get("local_date"), row.get("family"), ist(row["time"])]
-    if session:
-        context.append(f"Window {ist(session['start'])}–{ist(session['end'])}")
-    previous = row.get("previous")
-    if previous:
-        levels = previous["levels"]
-        context.append(f"Previous {previous['name']} {previous['local_date']} "
-                       f"VAH {levels['vah']:.2f} · VAL {levels['val']:.2f} · POC {levels['poc']:.2f}")
-    if row.get("modeled_recovery"):
-        context.append("Estimated recovery fill from completed candle")
-    levels = row.get("levels") or row
-    if all(key in levels for key in ("vah", "val", "poc")):
-        context.append(f"VAH {levels['vah']:.2f} · VAL {levels['val']:.2f} · POC {levels['poc']:.2f}")
-    diagnostics = row.get("diagnostics") or {}
-    values = (
-        ("Signal", row.get("price") if row["kind"] == "Confirmed" else diagnostics.get("signal_price")),
-        ("Quantity", row.get("quantity")), ("Notional", row.get("notional")), ("Margin", row.get("margin")),
-        ("Leverage", row.get("leverage")), ("SL", row.get("stop")), ("TP", row.get("target")),
-        ("Gross R:R", diagnostics.get("gross_rr")), ("Net R:R", diagnostics.get("net_rr")),
-        ("Fee", row.get("fee")), ("Spread", row.get("spread")), ("Slippage", row.get("slippage")),
-        ("Gross fill P&L", row.get("gross_pnl")), ("Net trade P&L", row.get("trade_pnl")),
-        ("Wallet", row.get("wallet_balance")),
-    )
-    context.extend(f"{label} {amount:.4g}" for label, amount in values if amount is not None)
-    if row.get("confirmation_time") is not None:
-        context.append(f"Confirmed {ist(row['confirmation_time'])}")
-    context.extend(str(row[key]) for key in ("execution_type", "reason_code") if row.get(key))
-    if row.get("signal_id"):
-        context.append(f"Signal ID {row['signal_id']}")
-    trade_id = row.get("entry_id") or (row["id"] if row["kind"] == "Entry" else None)
-    if trade_id:
-        context.append(f"Trade ID {trade_id}")
-    return " · ".join(str(item) for item in context if item)
-
-
 def paper_notice(table, row):
     gold = table in ("gold_event", "ny_gold_event", "unified_gold_event")
     if not gold and (len(row.get("targets", ())) == 4 or row.get("portfolio_id") == "gg_shot"):
@@ -658,6 +629,8 @@ def paper_notice(table, row):
         notice, text = Notice.TRAILING, f"{text} · trailing stop updated to {row['stop']:g}"
     elif kind == "Sweep":
         notice, text = Notice.GOLD_SWEEP, f"{text} liquidity sweep at {row['price']:g}"
+    elif scope == GOLD_UNIFIED and kind == "Candidate":
+        notice = Notice.CANDIDATE
     elif kind == "Confirmed":
         notice, text = Notice.SIGNAL, f"{text} signal confirmed at {row['price']:g}"
     elif scope == GOLD_UNIFIED and kind in ("Entry pending", "Entry expired"):
@@ -697,8 +670,17 @@ def paper_notice(table, row):
     else:
         return None
     if scope == GOLD_UNIFIED:
-        text += "\n" + gold_event_details(row)
-    if gold:
+        notice = {
+            "Candidate": Notice.CANDIDATE, "Confirmed": Notice.CONFIRMED,
+            "Entry pending": Notice.PENDING, "Entry expired": Notice.ENTRY_EXPIRED,
+            "Entry": Notice.LONG_OPENED if row.get("side") == 1 else Notice.SHORT_OPENED,
+            "Early exit": Notice.EARLY_EXIT,
+        }.get(kind, notice)
+        if kind == "Entry skipped" and notice == Notice.SIGNAL:
+            notice = Notice.REJECTED
+        if kind == "Stop":
+            notice = {"Break-even": Notice.BREAKEVEN, "ATR trail": Notice.TRAILING_EXIT}.get(row.get("protection"), notice)
+    elif gold:
         label = {GOLD_UNIFIED: "Unified Gold", GOLD_NY: "Gold New York", GOLD_ASIAN: "Gold Asian"}[scope]
         text = text.replace("PAPER · ", f"PAPER · {label} · ", 1)
-    return NotificationEvent(identifier, notice, text, row["time"] // 1000, critical, scope, str(row["id"]))
+    return NotificationEvent(identifier, notice, text, row["time"] // 1000, critical, scope, str(row["id"]), row if scope == GOLD_UNIFIED else None)

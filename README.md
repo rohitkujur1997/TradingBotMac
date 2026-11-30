@@ -107,7 +107,7 @@ Open **Settings → Notifications → Telegram**. Create a bot with [BotFather](
 
 Telegram and its read-only commands start disabled. If you enable commands, the bot answers `/status`, `/positions`, `/today`, `/performance`, and `/help` only in the exact saved chat. Use a private chat for account information. A bot already used by a webhook or another polling client may reject command polling. Command replies show paper account data.
 
-The scheduled Binocular summary covers the previous Asia/Kolkata calendar day. Each Gold strategy has session summaries and can opt into its own daily summary. The default delivery time is 08:00. Quiet hours suppress noncritical alerts, and equal start and end times turn quiet hours off. Tests, read-only command replies, emergency stops, connection losses, stop-loss exits, and risk alerts can pass through quiet hours.
+The scheduled Binocular summary covers the previous Asia/Kolkata calendar day. Each Gold strategy has session summaries and can opt into its own daily summary. The default delivery time is 08:00. Enabled event alerts can be delivered at any time.
 
 The notification worker runs with the backend, including when it is managed by the LaunchAgent. Migration `0003` adds the notification queue and checkpoints. The queue deduplicates locally, honors Telegram rate limits, and backlogs are limited on restart. Telegram can accept a message just before a connection timeout. A retry after that ambiguous result can produce a duplicate in the chat. Paper execution and market-data processing continue independently. [Telegram Bot API](https://core.telegram.org/bots/api)
 

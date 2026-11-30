@@ -5,6 +5,7 @@ import UserNotifications
 struct Message: Decodable {
     let id: String
     let title: String
+    let subtitle: String?
     let body: String
     let group: String
     let sound: Bool
@@ -46,6 +47,7 @@ final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
                     }
                     let content = UNMutableNotificationContent()
                     content.title = message.title
+                    content.subtitle = message.subtitle ?? ""
                     content.body = message.body
                     content.threadIdentifier = message.group
                     content.userInfo = ["route": message.route]

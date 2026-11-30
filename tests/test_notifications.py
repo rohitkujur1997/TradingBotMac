@@ -126,7 +126,7 @@ def test_retry_restart_rate_limits_and_dedup(tmp_path):
     asyncio.run(run())
 
 
-def test_quiet_hours_disabled_events_and_stale_restart(tmp_path):
+def test_legacy_quiet_hours_do_not_suppress_alerts_and_stale_events_expire(tmp_path):
     path = tmp_path / "settings.sqlite"
     now = NOW
     sent = []
@@ -147,8 +147,8 @@ def test_quiet_hours_disabled_events_and_stale_restart(tmp_path):
                 assert notify.route(NotificationEvent("restart", Notice.TEST, "old test", now + 1, True), now + 1)
             await notify.deliver_one(now)
             await notify.deliver_one(now)
-            assert sent == ["risk"]
-            assert events(notify)["quiet"]["status"] == "quiet_hours"
+            assert sent == ["opened", "risk"]
+            assert events(notify)["quiet"]["status"] == "sent"
         now += 1000
         with database_session(path) as database:
             notify = service(database.driver_connection, Transport(), Keychain(), lambda: now)
@@ -279,19 +279,18 @@ def test_gold_session_lifecycle_and_once_daily_summary(tmp_path):
     asyncio.run(run())
 
 
-def test_scoped_preferences_and_quiet_gold_are_independent(tmp_path):
+def test_scoped_preferences_preserve_event_priority(tmp_path):
     async def run():
         with database_session(tmp_path / "scope.sqlite") as database:
             notify = service(database.driver_connection, None, Keychain())
-            await notify.configure(preferences(scoped_events={"binocular":{"signal":False}},
-                                               quiet_gold=True, quiet_critical=False), TOKEN)
+            await notify.configure(preferences(scoped_events={"binocular":{"signal":False}}), TOKEN)
             with notify.outbox.db:
                 assert not notify.route(NotificationEvent("legacy", Notice.SIGNAL, "legacy", NOW,
                                                           scope="binocular"), NOW)
                 assert notify.route(NotificationEvent("gold", Notice.SIGNAL, "gold", NOW,
                                                       scope="gold_asian_reversal"), NOW)
             assert notify.outbox.db.execute(
-                "SELECT scope,critical FROM notification_outbox WHERE id='gold'").fetchone() == ("gold_asian_reversal", 1)
+                "SELECT scope,critical FROM notification_outbox WHERE id='gold'").fetchone() == ("gold_asian_reversal", 0)
 
     asyncio.run(run())
 
@@ -349,8 +348,10 @@ def test_unified_gold_rejections_and_pending_notifications_are_persistently_dedu
             reopened.capture(NOW)
             for table in ("notification_outbox", "mac_notification"):
                 messages = db.execute(f"SELECT message FROM {table} WHERE scope='gold_unified'").fetchall()
-                assert len(messages) == 2
-                assert any("NONPOSITIVE_NET_REWARD" in text and "London" in text for text, in messages)
+                assert len(messages) == (2 if table == "notification_outbox" else 1)
+                if table == "notification_outbox":
+                    assert any("no positive reward" in text and "London" in text for text, in messages)
+                assert all("NONPOSITIVE_NET_REWARD" not in text for text, in messages)
                 assert all("opened" not in text for text, in messages)
 
     asyncio.run(run())

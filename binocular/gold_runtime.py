@@ -4,8 +4,10 @@ from collections import deque
 from dataclasses import asdict
 from datetime import datetime, timezone
 import json
+import logging
 import os
 import sqlite3
+from random import uniform
 from time import monotonic, time
 from uuid import uuid4
 
@@ -19,6 +21,9 @@ from .notifications import Notice
 from .paper import GoldPaper
 from .portfolio import GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED
 from .sessions import IST, MarketAvailabilityService, SessionCalendar
+
+
+log = logging.getLogger(__name__)
 
 
 async def minutes(exchange, symbol, start, end, now, *, width=MINUTE, native="1m"):
@@ -62,8 +67,12 @@ class GoldRuntime:
         self.retiring = False
         self.seek = 0
         self.sync_pending = False
+        self.startup_pending = True
         self.sync_failed = False
-        self.synced_once = bool(self.checkpoint.get("cursor"))
+        self.failure_since = None
+        self.socket_lost_since = None
+        self.failure_announced = False
+        self.consecutive_sync_errors = 0
 
     def start(self):
         if self.enabled and not self.scanner.stop and (self.task is None or self.task.done()):
@@ -143,7 +152,7 @@ class GoldRuntime:
             self.socket.attach(self, [f"{market}@kline_{config.native_interval}"], self.on_packet, self.on_status)
         if start >= end:
             if cursor >= last_closed and self.portfolio == GOLD_UNIFIED:
-                self.publish_sync(config, stamp)
+                self.publish_sync(config, stamp, self.checkpoint.get("notification_contract"))
             return
         contract = None
         if self.portfolio == GOLD_UNIFIED:
@@ -210,14 +219,23 @@ class GoldRuntime:
                                      quote=quote, quote_now=quote_now)
             if funding_unavailable and self.checkpoint.get("position"):
                 state["funding_unverified_minutes"] = state.get("funding_unverified_minutes", 0) + candle.interval // MINUTE
+            if contract and "price_precision" in contract:
+                state["notification_contract"] = {"price_precision": contract["price_precision"]}
             state["config"] = config.model_dump(mode="json")
             state["market_symbol"] = self.market
             state["last_market_update"] = int(time() * 1000)
             if candle.end <= self.reset_floor:
                 events = []
             for event in events:
+                if self.portfolio == GOLD_UNIFIED and event["kind"] in (
+                    "Session started", "Session completed", "Session ended", "Profile frozen"
+                ):
+                    event["active_sessions"], _ = self.notification_profiles(config, state, event["time"] + 1)
+                    event["signal_family"] = config.signal_family
                 event["symbol"] = config.symbol
                 event["portfolio_id"] = self.portfolio
+                if terms := state.get("notification_contract"):
+                    event["price_precision"] = terms["price_precision"]
                 if (self.portfolio == GOLD_UNIFIED and event["kind"] in ("Stop", "Target", "Partial", "Early exit")
                         and stamp - candle.end > 30_000):
                     event["modeled_recovery"] = True
@@ -232,45 +250,53 @@ class GoldRuntime:
             raise ValueError(f"Waiting for missing completed {config.native_interval} candle at {datetime.fromtimestamp(expected / 1000, timezone.utc).isoformat()}")
 
         if self.portfolio == GOLD_UNIFIED and expected == last_closed:
-            self.publish_sync(config, stamp)
+            self.publish_sync(config, stamp, contract)
 
         if self.retiring and not self.checkpoint.get("position"):
             self.apply(self.config, False)
 
-    def publish_sync(self, config, stamp):
+    def publish_sync(self, config, stamp, contract=None):
         notice = getattr(self.scanner, "notice", None)
-        if not notice or not (self.sync_pending or self.sync_failed):
+        if not notice or self.socket_lost_since is not None or not (self.sync_pending or self.sync_failed):
             return
+        if not self.startup_pending and self.sync_failed and not self.failure_announced:
+            self.sync_pending = self.sync_failed = False
+            self.failure_since = None
+            return
+        if not self.startup_pending and not self.failure_announced:
+            self.sync_pending = False
+            return
+        profiles, unavailable = self.notification_profiles(config, self.checkpoint, stamp)
+        kind = "Data unavailable" if unavailable else "Startup synchronized" if self.startup_pending else "Connection restored"
+        topic = Notice.MISSING if unavailable else Notice.STARTUP if self.startup_pending else Notice.CONNECTION_RESTORED
+        details = dict(kind=kind, time=stamp, symbol=config.symbol, mode="Paper",
+                       active_sessions=profiles, signal_family=config.signal_family,
+                       open_positions=int(bool(self.checkpoint.get("position"))))
+        if contract is not None:
+            details["price_precision"] = contract.get("price_precision", 2)
+        notice(topic, kind, f"gold-sync:{uuid4().hex}", stamp=stamp // 1000, scope=self.portfolio, details=details)
+        self.sync_pending = False
+        self.sync_failed = False
+        self.startup_pending = False
+        self.failure_since = None
+        self.failure_announced = False
+
+    @staticmethod
+    def notification_profiles(config, state, stamp):
         active = [w for w in config.windows(stamp - 1) if w["enabled"] and not w["closed"]
                   and w["start"] <= stamp - 1 < w["end"]]
-        sessions = self.checkpoint.get("gold_sessions", {})
-        lines, unavailable = [], False
+        sessions = state.get("gold_sessions", {})
+        profiles, unavailable = [], False
         for window in active:
             progress = sessions.get(window["id"], {})
             profile = progress.get("levels") if progress.get("valid") else None
             awaiting_first = stamp < window["start"] + config.candle_interval and not progress
             missing = (not progress.get("valid") or (stamp >= window["freeze"] and not profile)) and not awaiting_first
             unavailable |= missing
-            status = "Opening profile unavailable" if missing else "Opening profile building"
-            if profile:
-                status = f"Frozen VAH {profile['vah']:.2f} · VAL {profile['val']:.2f} · POC {profile['poc']:.2f}"
-            reference = progress.get("previous_chronological")
-            if reference:
-                status += f" · Previous {reference['name']} {reference['local_date']}"
-            lines.append(f"{window['name']} {window['local_date']} · {status}")
-        transition = "Synchronized after recovery" if self.sync_failed or self.synced_once else "Startup synchronized"
-        if unavailable:
-            transition = "Synchronized candles · session profile unavailable"
-        text = "\n".join(lines) if lines else "No configured session currently open"
-        now = datetime.fromtimestamp(stamp / 1000, IST).strftime("%d %b %H:%M:%S IST")
-        position = int(bool(self.checkpoint.get("position")))
-        notice(Notice.MISSING if unavailable else Notice.CONNECTION,
-               f"PAPER · {config.symbol} · {transition} · {now}\n{text}\n"
-               f"Breakout {config.breakout_execution} · Reversal {config.reversal_execution} · Open paper positions {position}",
-               f"gold-sync:{uuid4().hex}", scope=self.portfolio)
-        self.sync_pending = False
-        self.sync_failed = False
-        self.synced_once = True
+            profiles.append(dict(name=window["name"], local_date=window["local_date"], levels=profile,
+                                 status="Unavailable" if missing else "Finalized" if profile else "Developing",
+                                 reference=progress.get("previous_chronological")))
+        return profiles, unavailable
 
     async def previous_profile(self, config, day, now):
         try:
@@ -323,11 +349,15 @@ class GoldRuntime:
         notice = getattr(self.scanner, "notice", None)
         if notice and self.connected != connected:
             if connected and self.portfolio == GOLD_UNIFIED:
+                self.socket_lost_since = None
                 self.sync_pending |= self.had_connection
+            elif self.portfolio == GOLD_UNIFIED:
+                self.socket_lost_since = monotonic()
+                log.warning("Unified Gold BingX WebSocket disconnected")
             elif connected:
                 status = "restored" if self.had_connection else "connected"
                 notice(Notice.CONNECTION, f"{self.label} worker · BingX WebSocket {status}", scope=self.portfolio)
-            else:
+            elif self.portfolio != GOLD_UNIFIED:
                 notice(Notice.CONNECTION, f"{self.label} worker · BingX WebSocket connection lost",
                        critical=True, scope=self.portfolio)
         self.had_connection |= connected
@@ -338,6 +368,8 @@ class GoldRuntime:
         self.wake = asyncio.Event()
         self.bucket = None
         self.sync_pending = self.portfolio == GOLD_UNIFIED
+        self.startup_pending = True
+        self.socket_lost_since = None
         try:
             while self.enabled:
                 self.wake.clear()
@@ -347,12 +379,31 @@ class GoldRuntime:
                     self.error = None
                 except (ValueError, KeyError, TypeError, httpx.HTTPError, sqlite3.OperationalError) as error:
                     self.error = str(error)
-                    if self.portfolio == GOLD_UNIFIED and not self.sync_failed:
+                    if self.portfolio == GOLD_UNIFIED:
                         self.sync_failed = True
-                        notice = getattr(self.scanner, "notice", None)
-                        if notice:
-                            notice(Notice.MISSING, f"PAPER · {self.config.symbol} · Gold market data synchronization failed",
-                                   f"gold-sync-error:{uuid4().hex}", critical=True, scope=self.portfolio)
+                        self.consecutive_sync_errors += 1
+                        if self.failure_since is None:
+                            self.failure_since = monotonic()
+                        log.warning("Unified Gold candle reconciliation failed (%s): %s", type(error).__name__, error)
+                if self.portfolio == GOLD_UNIFIED:
+                    disruption = self.failure_since if self.sync_failed else None
+                    if self.socket_lost_since is not None:
+                        disruption = min(self.socket_lost_since, disruption) if disruption is not None else self.socket_lost_since
+                    notice = getattr(self.scanner, "notice", None)
+                    if (notice and disruption is not None and not self.failure_announced
+                            and monotonic() - disruption >= self.config.sync_alert_seconds):
+                        self.failure_announced = True
+                        reason = ("Market data synchronization is delayed." if self.sync_failed
+                                  else "BingX stream disconnected. Checking market data through REST.")
+                        notice(Notice.CONNECTION_LOST, "Gold connection lost",
+                               f"gold-sync-error:{uuid4().hex}", critical=True, scope=self.portfolio,
+                               details=dict(kind="Connection lost", time=self.heartbeat,
+                                            symbol=self.config.symbol, mode="Paper", reason=reason))
+                if self.portfolio == GOLD_UNIFIED and self.error:
+                    delay = min(30., 2 ** min(self.consecutive_sync_errors, 5) + uniform(0, 1))
+                    await asyncio.sleep(delay)
+                    continue
+                self.consecutive_sync_errors = 0
                 try:
                     await asyncio.wait_for(self.wake.wait(), timeout=10 if self.portfolio == GOLD_UNIFIED else 15 if self.error else 30)
                 except TimeoutError:
@@ -369,10 +420,12 @@ class GoldRuntime:
             tracked = self.checkpoint.get("gold_sessions", {})
             profiles = self.checkpoint.get("gold_references", [])
             visible = []
-            signals = {}
+            signals, by_family = {}, {}
             for event in events:
                 if event["kind"] == "Confirmed" and event.get("session_id"):
-                    signals.setdefault(event["session_id"], event)
+                    key = event["session_id"]
+                    signals.setdefault(key, event)
+                    by_family.setdefault(key, {}).setdefault(event.get("family"), event)
             for session in config.sessions:
                 occurrences = [w for w in windows if w["name"] == session.name and w["start"] <= now]
                 if not occurrences:
@@ -392,12 +445,17 @@ class GoldRuntime:
                          "Signal monitoring" if progress.get("levels") else "Profile building")
                 completed = [ref for ref in profiles if ref["end"] <= window["start"]]
                 same = next((ref for ref in reversed(completed) if ref["name"] == window["name"]), None)
-                visible.append(dict(window, phase=phase, levels=progress.get("levels") if progress.get("valid") else None, previous_same=same,
-                                    latest_signal=signals.get(window["id"]),
-                                    developing=progress.get("developing"), previous_chronological=max(
+                visible.append(dict(window, active=window["start"] <= now < window["end"] and window["enabled"] and not window["closed"], phase=phase, levels=progress.get("levels") if progress.get("valid") else None, previous_same=same,
+                                    latest_signal=signals.get(window["id"]), latest_by_family=by_family.get(window["id"], {}),
+                                    developing=progress.get("developing") if progress.get("valid") else None, developing_at=progress.get("developing_at"), previous_chronological=max(
                                         completed, key=lambda ref: ref["end"], default=None)))
             future = [w for w in windows if w["enabled"] and not w["closed"]]
-            calendar.update(current_session="Unified Gold", skipped=None, sessions=visible,
+            active = [w for w in future if w["start"] <= now < w["end"]]
+            next_evaluation = min((max(w["freeze"] + 5*MINUTE, (now//(5*MINUTE)+1)*5*MINUTE)
+                                   for w in active if max(w["freeze"]+5*MINUTE, (now//(5*MINUTE)+1)*5*MINUTE)<w["end"]), default=None)
+            calendar.update(current_session=", ".join(w["name"] for w in active) or "No active session",
+                            active_sessions=active, next_close=min((w["end"] for w in active), default=None),
+                            next_evaluation=next_evaluation, skipped=None, sessions=visible,
                             next_observation=min((w["start"] for w in future if w["start"] >= now), default=None),
                             next_profile=min((w["freeze"] for w in future if w["freeze"] >= now), default=None),
                             next_signal=min((w["freeze"] for w in future if w["freeze"] >= now), default=None))

@@ -55,7 +55,11 @@ async def evaluate(cached_db=None):
             run=replay_gold(rows,config,start=start,end=end,funding=funding,contract=contract,visual=True)
             entries=[e for e in run["events"] if e["kind"]=="Entry"]
             print(family,policy,json.dumps({**{key:run[key] for key in ("closed_trades","net_pnl","profit_factor","expectancy","max_drawdown")},
-                "fees":run["account"]["fees"],"confirmed":sum(e["kind"]=="Confirmed" for e in run["events"]),
+                "fees":run["account"]["fees"],"win_rate":run["win_rate"],
+                "candidate_count":sum(e["kind"]=="Candidate" for e in run["events"]),
+                "total_execution_cost":sum(run["account"][key] for key in ("fees","spread","slippage")),
+                "session_results":{group["session"]:{key:group[key] for key in ("entries","net")} for group in run["breakdown"] if group["family"]==family},
+                "confirmed":sum(e["kind"]=="Confirmed" for e in run["events"]),
                 "entries":len(entries),"expired":sum(e["kind"]=="Entry expired" for e in run["events"]),
                 "rejections":run["rejected_signals"],"session_entries":{group["session"]:group["entries"] for group in run["breakdown"] if group["family"]==family}}),flush=True)
     config=replace(Config(),tick=10**-int(btc_contract["pricePrecision"]))

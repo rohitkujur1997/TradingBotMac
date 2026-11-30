@@ -3,7 +3,7 @@ type Values = {
   stop?:number; target?:number; gross_risk?:number; gross_reward?:number; entry_fee?:number; estimated_exit_fee?:number;
   spread_cost?:number; slippage_cost?:number; funding_estimate?:number|null; total_execution_cost?:number;
   adverse_entry_deviation?:number; price_deviation_cap?:number; atr_deviation_cap?:number|null;
-  market_move?:number; net_risk?:number; net_reward?:number; gross_rr?:number|null; net_rr?:number|null; min_net_rr?:number;
+  protective_limit_price?:number; market_move?:number; net_risk?:number; net_reward?:number; gross_rr?:number|null; net_rr?:number|null; min_net_rr?:number;
 }
 export type EntryAudit = {
   diagnostics?:Values; reason_code?:string; reason?:string; detail?:string; session_name?:string;
@@ -11,7 +11,7 @@ export type EntryAudit = {
 }
 const metrics:[keyof Values,string][]=[
   ['signal_price','Signal price'],['intended_entry','Intended entry'],['evaluated_entry','Evaluated entry'],
-  ['bid','Bid'],['ask','Ask'],['adverse_entry_deviation','Adverse entry deviation'],
+  ['protective_limit_price','Protective limit'],['bid','Bid'],['ask','Ask'],['adverse_entry_deviation','Adverse entry deviation'],
   ['price_deviation_cap','Price deviation limit'],['atr_deviation_cap','ATR deviation limit'],['stop','Stop loss'],['target','Take profit'],
   ['gross_risk','Gross risk'],['gross_reward','Gross reward'],['entry_fee','Entry fee'],
   ['estimated_exit_fee','Estimated target exit fee'],['spread_cost','Round-trip spread'],

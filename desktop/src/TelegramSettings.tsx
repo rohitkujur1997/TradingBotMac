@@ -3,15 +3,19 @@ import {useEffect, useState, type FormEvent} from 'react'
 type Request = <T>(path:string, method?:string, body?:unknown, signal?:AbortSignal)=>Promise<T>
 type Preferences = {
   enabled:boolean; chat_id:string; commands_enabled:boolean; daily_time:string;
-  quiet_start:string; quiet_end:string; scoped_events:Record<string,Record<string,boolean>>;
-  quiet_critical:boolean;quiet_gold:boolean;events:Record<string,boolean>
+  scoped_events:Record<string,Record<string,boolean>>;
+  events:Record<string,boolean>
 }
 type Delivery = {id:string; kind:string;scope?:string; created:number; updated:number; attempts:number; status:string; error:string|null}
 type TelegramState = {preferences:Preferences; token_configured:boolean; error:string|null;
   command_error:string|null; history:Delivery[]; pending:number}
 
 export const eventLabels:Record<string,string> = {
-  scanner:'Scanner lifecycle', connection:'BingX connection', signal:'Trading signals', opened:'Paper entries',
+  startup:'Application startup', connection_lost:'Connection lost', connection_restored:'Connection restored',
+  signal_candidate:'Signal candidate', signal_confirmed:'Signal confirmed', entry_rejected:'Entry rejected',
+  entry_pending:'Pending entry', entry_expired:'Entry expired', long_opened:'Long opened', short_opened:'Short opened',
+  early_exit:'Early exit', breakeven:'Breakeven exit', trailing_exit:'Trailing stop exit',
+  scanner:'Scanner lifecycle' , connection:'BingX connection', signal:'Trading signals', opened:'Paper entries',
   closed:'Paper exits', stop_loss:'Stop-loss exits', take_profit:'Take-profit exits', partial:'Partial exits', trailing:'Trailing stop updates', daily_summary:'Daily paper summary',
   risk:'Risk limits', margin_warning:'Margin or liquidation warnings', replay_completed:'Replay completed',
   backtest_completed:'Backtest completed', walk_forward_completed:'Walk-forward completed', optimization_failed:'Optimization failed', missing_data:'Missing data and skipped sessions', gold_started:'Gold session start',
@@ -21,8 +25,8 @@ export const eventLabels:Record<string,string> = {
 const groups:Record<string,string[]> = {
   Binocular:['signal','opened','closed','stop_loss','take_profit','partial','trailing','daily_summary','risk'],
   'Gold Asian Session':['gold_started','gold_profile','gold_sweep','signal','opened','closed','stop_loss','take_profit','partial','trailing','gold_completed','missing_data','daily_summary','risk'],
-  System:['scanner','connection','missing_data','service_failure','risk'],
-  'Unified Gold':['gold_started','connection','signal','opened','closed','stop_loss','take_profit','partial','trailing','gold_profile','gold_completed','missing_data','daily_summary','risk'],
+  System:['startup','connection_lost','connection_restored','scanner','connection','missing_data','service_failure','risk'],
+  'Unified Gold':['startup','connection_lost','connection_restored','gold_started','signal_candidate','signal_confirmed','entry_rejected','entry_pending','entry_expired','long_opened','short_opened','early_exit','breakeven','trailing_exit','closed','stop_loss','take_profit','partial','trailing','gold_profile','gold_completed','missing_data','daily_summary','risk'],
   'Gold New York':['signal','opened','closed','stop_loss','take_profit','partial','trailing','gold_started','gold_profile','gold_completed','missing_data','daily_summary','risk'],
 }
 export const scopes:Record<string,string>={Binocular:'binocular','Gold Asian Session':'gold_asian_reversal','Gold New York':'gold_ny_breakout','Unified Gold':'gold_unified',System:'system'}
@@ -92,24 +96,17 @@ export function TelegramSettings({request}:{request:Request}) {
           onChange={e=>setDraft({...prefs,chat_id:e.target.value})}/></label>
         <label>Enable read-only commands <input type="checkbox" checked={prefs.commands_enabled}
           onChange={e=>setDraft({...prefs,commands_enabled:e.target.checked})}/></label>
-        {([['daily_time','Daily summary'],['quiet_start','Quiet hours start'],['quiet_end','Quiet hours end']] as const)
+        {([['daily_time','Daily summary']] as const)
           .map(([key,label])=><label key={key}>{label} (Asia/Kolkata)
             <input type="time" required value={prefs[key]} onChange={e=>setDraft({...prefs,[key]:e.target.value})}/>
           </label>)}
       </div>
-      <p>Quiet hours suppress noncritical alerts. Use the same start and end time to turn quiet hours off.</p>
       <fieldset className="checks">
         <legend>Events</legend>
         {Object.entries(eventLabels).filter(([key])=>key!=='test' && key!=='command').map(([key,label])=>
-          <label key={key}><input type="checkbox" checked={prefs.events[key] ?? !researchEvents.has(key)}
+          <label key={key}><input type="checkbox" checked={prefs.events[key] ?? (key!=='signal_candidate' && !researchEvents.has(key))}
             onChange={e=>setDraft({...prefs,events:{...prefs.events,[key]:e.target.checked}})}/>{label}</label>)}
       </fieldset>
-      <div className="checks">
-        <label><input type="checkbox" checked={prefs.quiet_critical??true}
-          onChange={e=>setDraft({...prefs,quiet_critical:e.target.checked})}/> Critical alerts during quiet hours</label>
-        <label><input type="checkbox" checked={prefs.quiet_gold??false}
-          onChange={e=>setDraft({...prefs,quiet_gold:e.target.checked})}/> Gold alerts during quiet hours</label>
-      </div>
       {Object.entries(groups).map(([name,kinds])=>{
         const scope=scopes[name], settings=prefs.scoped_events??{}, group=settings[scope]??{}
         return <details key={scope}><summary>{name} alert preferences</summary><div className="checks">
