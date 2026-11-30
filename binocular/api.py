@@ -26,6 +26,7 @@ from .bingx import GOLD_CONTRACT, PublicBingX, INTERVALS, MarketSocket, gold_con
 from .domain import Candle, aggregate
 from .entry import Policy
 from .gold_optimization import GoldOptimization, FIELDS as GOLD_FILTER_FIELDS
+from .gold_search import PARAMETERS, SearchOptions, search_plan
 from .gold import GoldConfig, MINUTE
 from .gold_runtime import GoldRuntime, minutes
 from .gold_ny import NewYorkConfig
@@ -1024,6 +1025,15 @@ async def unified_gold_settings(settings: UnifiedGoldSettings):
     return await apply_gold(app.state.unified, settings.config, settings.enabled)
 
 
+@app.get("/api/gold/unified/performance")
+async def gold_paper_performance():
+    gold = app.state.unified
+    from .replay import gold_breakdown
+    events = gold.paper.performance_events()
+    groups = await asyncio.to_thread(gold_breakdown, events, gold.config)
+    return dict(groups=groups, net=sum(event.get("pnl", 0) for event in events))
+
+
 @app.get("/api/gold/unified/history")
 async def unified_gold_history(start: int = Query(0, ge=0), end: int = Query(9_000_000_000_000, ge=1),
                                before: int = Query(9_000_000_000, ge=0), limit: int = Query(100, ge=1, le=200),
@@ -1091,16 +1101,34 @@ class GoldOptimizationRequest(BaseModel):
     confirmation_minutes: Literal[1, 5, 15] | None = None
 
 
-@app.post("/api/gold/unified/optimizations", status_code=202)
-async def start_gold_optimization(options: GoldOptimizationRequest):
-    saved = app.state.unified.config
-    overrides = options.model_dump(exclude_none=True, exclude={"start", "end", "capital", "session", "family"})
+    sizing_mode: Literal["risk", "fixed_margin", "equity_fraction"] | None = None
+    fixed_margin_usdt: float | None = Field(None, gt=0, le=1e9)
+    equity_sizing_fraction: float | None = Field(None, gt=0, le=.25)
+    search: SearchOptions = Field(default_factory=SearchOptions)
+
+
+def optimization_config(options, saved):
+    overrides = options.model_dump(exclude_none=True, exclude={"start", "end", "capital", "session", "family", "search"})
     if "max_margin_usdt" in options.model_fields_set:
         overrides["max_margin_usdt"] = options.max_margin_usdt
-    config = saved.model_copy(update=dict(starting_balance=options.capital, session_filter=options.session,
-                                         signal_family=options.family, **overrides))
+    return type(saved).model_validate(saved.model_dump() | dict(starting_balance=options.capital,
+                                      session_filter=options.session, signal_family=options.family, **overrides))
+
+
+@app.post("/api/gold/unified/optimizations/preview")
+async def preview_gold_optimization(options: GoldOptimizationRequest):
     try:
-        return app.state.gold_optimizer.start(config, options.start, options.end)
+        raw, effective, total, _ = search_plan(optimization_config(options, app.state.unified.config), options.search)
+        return dict(raw=raw, effective=effective, total=total)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+
+
+@app.post("/api/gold/unified/optimizations", status_code=202)
+async def start_gold_optimization(options: GoldOptimizationRequest):
+    try:
+        config = optimization_config(options, app.state.unified.config)
+        return app.state.gold_optimizer.start(config, options.start, options.end, options.search)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
 
@@ -1126,7 +1154,7 @@ async def cancel_gold_optimization(identifier: str):
 
 @app.get("/api/gold/unified/optimizations/{identifier}/results/{combination}")
 async def get_gold_optimization_replay(identifier: str, combination: int,
-                                      period: Literal["train", "validation"] = "train"):
+                                      period: Literal["train", "validation", "test"] = "train"):
     detail = await app.state.gold_optimizer.detail(identifier, combination, period)
     if detail is None:
         raise HTTPException(404, "Replay result not found")
@@ -1135,7 +1163,8 @@ async def get_gold_optimization_replay(identifier: str, combination: int,
 
 class ApplyGoldFilters(BaseModel):
     confirmed: Literal[True]
-    current: dict[str, bool]
+    current: dict[str, bool | int | float | str]
+    fields: list[str] | None = None
 
 
 @app.post("/api/gold/unified/optimizations/{identifier}/results/{combination}/apply")
@@ -1145,16 +1174,23 @@ async def apply_gold_optimization(identifier: str, combination: int, approval: A
     if run["status"] != "completed" or result is None:
         raise HTTPException(409, "Choose a result from a completed optimization")
     gold = app.state.unified
-    current = {field: getattr(gold.config, field) for field in GOLD_FILTER_FIELDS}
+    parameters = result.get("parameters", result["filters"])
+    approved = set(approval.fields if approval.fields is not None else GOLD_FILTER_FIELDS)
+    if not approved or not approved <= parameters.keys() or not approved <= set(PARAMETERS) | set(GOLD_FILTER_FIELDS):
+        raise HTTPException(422, "Choose supported strategy settings from this result")
+    current = {field: getattr(gold.config, field) for field in approved}
     if approval.current != current:
-        raise HTTPException(409, "Gold filters changed. Review the current settings before applying.")
-    config = gold.config.model_copy(update=result["filters"])
+        raise HTTPException(409, "Gold settings changed. Review the current settings before applying.")
+    try:
+        config = type(gold.config).model_validate(gold.config.model_dump() |
+                                                {field: parameters[field] for field in approved})
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
     require_paper_unlocked()
     if scanner().stop:
         raise HTTPException(409, "Clear emergency stop before changing Gold settings")
-    # Save only the three filters. Do not toggle or restart the paper worker.
     gold.apply(config, gold.enabled)
-    return {field: getattr(gold.config, field) for field in GOLD_FILTER_FIELDS}
+    return {field: getattr(gold.config, field) for field in approved}
 
 
 async def apply_gold(gold, config, enabled):

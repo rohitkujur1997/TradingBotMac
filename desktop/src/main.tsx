@@ -1,3 +1,4 @@
+import {TerminalDialog} from './TerminalDialog'
 import {IstDateTime} from './IstDateTime'
 import {lazy, Suspense, useEffect, useRef, useState} from 'react'
 import {createRoot} from 'react-dom/client'
@@ -644,7 +645,7 @@ function App() {
     try {
       const result=await api<State>(path,method,value)
       setState(result)
-      if(path==='strategy'){setConfig(result.strategy);setLimits(result.risk)}
+      if(path==='strategy'){setConfig(result.strategy);setLimits(result.risk);setBinocularSettings(false)}
       if (method === 'PUT') setFeedback('Changes saved')
     } catch(e) {
       report(e)
@@ -917,9 +918,10 @@ function App() {
           void change('watchlist','PUT',settings)
         }}>{subscriptions > watch.subscription_limit && !watchlistProblem ? `Raise limit to ${subscriptions} and save` : 'Save watchlist'}</button>
       </section>}
-      {pane==='Strategy' && binocularSettings && config && <dialog open className="strategy-drawer" aria-label="Binocular strategy settings">
-        <button onClick={()=>setBinocularSettings(false)}>Close settings</button>
-        <h2>Strategy configuration</h2>
+      {pane==='Strategy' && binocularSettings && config && <TerminalDialog title="Binocular strategy settings" subtitle="Binocular · Paper trading"
+        dirty={!!state&&JSON.stringify(config)!==JSON.stringify(state.strategy)}
+        onClose={()=>{if(state)setConfig(state.strategy);setBinocularSettings(false)}}
+        footer={<button className="primary" disabled={saving} onClick={()=>void change('strategy','PUT',config)}>Save changes</button>}>
         <div className="watch-actions">
           <select aria-label="Load strategy profile" value="" onChange={e=>{const profile=profiles[e.target.value];if(profile && state){setConfig({...state.strategy,...Object.fromEntries(Object.entries(profile.config).filter(([key])=>key!=='indicator' && key in state.strategy))});setConfigGroup('General')}}}><option value="">Load saved profile</option>{Object.keys(profiles).sort().map(name=><option key={name}>{name}</option>)}</select>
           <input aria-label="Profile name" placeholder="Profile name" value={profileName} onChange={e=>setProfileName(e.target.value)}/>
@@ -933,7 +935,7 @@ function App() {
           {({setup:['Breakout','EMA reclaim'],direction:['Both','Long only','Short only']}[key]??[]).map(v=><option key={v}>{v}</option>)}</select>:
           Array.isArray(value)?<span className="targets">{value.map((v,i)=><input key={i} aria-label={'Target '+(i+1)} type="number" min=".1" step=".1" value={v} onChange={e=>setConfig({...config,[key]:value.map((old,j)=>j===i?Number(e.target.value):old)})}/>)}</span>:
           <input type="number" step="any" value={String(value)} onChange={e=>setConfig({...config,[key]:Number(e.target.value)})}/>}
-        </label>)}</div><button disabled={saving} onClick={()=>void change('strategy','PUT',config)}>Apply strategy configuration</button></dialog>}
+        </label>)}</div></TerminalDialog>}
       {pane==='Replay' && unifiedSelected && <Suspense fallback={<p>Loading Gold study…</p>}><GoldSession request={api}
         key={strategyView} variant="unified" advanced={advanced} view="Replay"/></Suspense>}
       {pane==='Replay' && advanced && !unifiedSelected && <details className="panel settings"><summary>Advanced replay studies</summary>

@@ -41,6 +41,17 @@ def paper_quantity(quantity, fill, terms):
     return float(units)
 
 
+def paper_margin_budget(config, equity):
+    budget = equity * config.margin_fraction
+    if config.sizing_mode == "fixed_margin":
+        budget = min(budget, config.fixed_margin_usdt)
+    elif config.sizing_mode == "equity_fraction":
+        budget = min(budget, equity * config.equity_sizing_fraction)
+    if config.max_margin_usdt is not None:
+        budget = min(budget, config.max_margin_usdt)
+    return budget
+
+
 class SessionWindow(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     name: Literal["Sydney", "Tokyo", "London", "New York"]
@@ -90,6 +101,9 @@ class UnifiedGoldConfig(GoldConfig):
     max_drawdown: float = Field(.10, gt=0, le=.25)
     max_margin_usdt: float | None = Field(None, gt=0)
     margin_fraction: float = Field(.25, gt=0, le=.25)
+    sizing_mode: Literal["risk", "fixed_margin", "equity_fraction"] = "risk"
+    fixed_margin_usdt: float = Field(100, gt=0, le=1e9)
+    equity_sizing_fraction: float = Field(.10, gt=0, le=.25)
     # UTC millisecond intervals from a user-supplied economic calendar.
     news_blackouts: tuple[tuple[int, int], ...] = ()
     margin_mode: Literal["cross", "isolated"] = "cross"

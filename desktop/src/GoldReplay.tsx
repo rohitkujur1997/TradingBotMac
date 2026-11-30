@@ -453,13 +453,9 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
           <td>{date.format(item.freeze)}</td><td>{date.format(item.end)}</td><td>{status}</td></tr>
       })}</tbody></table></div></details>}
     {!live&&mode==='completed'&&<dl className="levels">{Object.entries(summary).map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>}
-    {!live&&<details open={mode==='completed'}><summary>Equity and session performance</summary>
+    {!live&&<details open={mode==='completed'}><summary>Portfolio equity</summary>
       <p>Mark-to-market equity (green) and realized wallet balance (blue) in USDT. Evaluation begins {date.format(cutoff)} IST.</p>
       <div className="replay-equity" ref={equityHost}/>
-      {mode==='completed'&&<div className="table-wrap"><table><thead><tr>{['Session','Family','Candidates','Confirmed','Rejected','Entries','Wins','Losses','Win rate','Gross','Net','Fees','Profit factor','Expectancy','Realized drawdown','Avg net R'].map(item=><th key={item}>{item}</th>)}</tr></thead>
-        <tbody>{run.breakdown.map(item=><tr key={item.session+item.family}><td>{item.session}</td><td>{item.family}</td><td>{item.candidates}</td>
-          <td>{item.confirmed}</td><td>{item.rejected}</td><td>{item.entries}</td><td>{item.wins}</td><td>{item.losses}</td><td>{item.win_rate==null?'—':price(item.win_rate*100)+'%'}</td><td>{price(item.gross)}</td>
-          <td>{price(item.net)}</td><td>{price(item.fees)}</td><td>{price(item.profit_factor)}</td><td>{price(item.expectancy)}</td><td>{price(item.max_drawdown)}</td><td>{price(item.realized_r)}</td></tr>)}</tbody></table></div>}
     </details>}
   </section>
 }

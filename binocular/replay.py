@@ -323,31 +323,45 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
 def gold_breakdown(events, config):
     groups = {(session.name, family): dict(session=session.name, family=family, candidates=0,
               confirmed=0, rejected=0, entries=0, wins=0, losses=0, net=0., fees=0., gross=0.,
-              profit_factor=None, expectancy=None, win_rate=None, realized_r=None, max_drawdown=None)
+              profit_factor=None, expectancy=None, win_rate=None, realized_r=None, max_drawdown=None,
+              expired=0, closed=0, longs=0, shorts=0, breakeven=0, tp=0, sl=0, early=0,
+              funding=0., spread=0., slippage=0., long_net=0., short_net=0., realized_curve=[])
               for session in config.sessions for family in ("breakout", "reversal")}
-    entries, outcomes, multiples = {}, defaultdict(list), defaultdict(list)
+    entries = {event["id"]: event for event in events if event["kind"] == "Entry"}
+    outcomes, multiples = defaultdict(list), defaultdict(list)
     for event in events:
         kind = event["kind"]
-        if kind == "Entry":
-            entries[event["id"]] = event
         entry = entries.get(event.get("entry_id"), event)
         key = entry.get("session_name"), entry.get("family")
         if key not in groups:
             continue
         group = groups[key]
-        name = {"Candidate": "candidates", "Confirmed": "confirmed", "Entry skipped": "rejected", "Entry": "entries"}.get(kind)
+        name = {"Candidate": "candidates", "Confirmed": "confirmed", "Entry skipped": "rejected", "Entry": "entries", "Entry expired": "expired", "Expired": "expired",
+                "Target": "tp", "Stop": "sl", "Early exit": "early"}.get(kind)
         if name:
             group[name] += 1
+        if kind == "Entry" and event.get("side") in (1, -1):
+            group["longs" if event["side"] == 1 else "shorts"] += 1
+        if kind == "Funding":
+            group["funding"] += event.get("pnl", 0)
+        for cost in ("spread", "slippage"):
+            group[cost] += event.get(cost, 0)
+        if entry.get("side") in (1, -1):
+            group["long_net" if entry["side"] == 1 else "short_net"] += event.get("pnl", 0)
         group["net"] += event.get("pnl", 0)
+        if event.get("pnl"):
+            group["realized_curve"].append(dict(time=event["time"], net=group["net"]))
         group["peak"] = max(group.get("peak", 0), group["net"])
         group["max_drawdown"] = max(group["max_drawdown"] or 0, group["peak"] - group["net"])
         group["fees"] += event.get("fee", 0)
         if kind != "Funding":
             group["gross"] += event.get("pnl", 0) + event.get("fee", 0)
-        if kind in ("Stop", "Target", "Early exit"):
+        if kind in ("Stop", "Target", "Early exit", "Manual close", "Liquidation") and "trade_pnl" in event:
             pnl = event["trade_pnl"]
-            group["wins"] += pnl > 0
-            group["losses"] += pnl < 0
+            group["closed"] += 1
+            group["breakeven"] += abs(pnl) < 1e-9
+            group["wins"] += pnl >= 1e-9
+            group["losses"] += pnl <= -1e-9
             outcomes[key].append(pnl)
             if entry.get("initial_risk"):
                 multiples[key].append(pnl / entry["initial_risk"])
@@ -359,6 +373,9 @@ def gold_breakdown(events, config):
         groups[key]["realized_r"] = mean(multiples[key]) if multiples[key] else None
     for group in groups.values():
         group.pop("peak", None)
+        curve = group["realized_curve"]
+        if len(curve) > 200:
+            group["realized_curve"] = [curve[index * (len(curve)-1)//199] for index in range(200)]
     return list(groups.values())
 
 

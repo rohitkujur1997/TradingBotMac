@@ -8,7 +8,7 @@ from .domain import Candle
 from .entry import (EntryProtection, POLICIES, Quote, decide_entry, economics_rejection,
                     entry_economics, execution_reason_code, may_wait)
 from .gold import morning_direction
-from .gold_unified import paper_quantity
+from .gold_unified import paper_margin_budget, paper_quantity
 from .portfolio import BINOCULAR, GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED, performance
 from .strategy import DAY
 
@@ -473,6 +473,12 @@ class GoldPaper:
         return [json.loads(row[0]) for row in self.db.execute(
             f"SELECT payload FROM {self.event_table} ORDER BY stamp DESC, rowid DESC LIMIT ?", (limit,))]
 
+    def performance_events(self):
+        return [json.loads(row[0]) for row in self.db.execute(
+            f"SELECT payload FROM {self.event_table} WHERE json_extract(payload,'$.kind') IN "
+            "('Candidate','Confirmed','Entry skipped','Entry expired','Expired','Entry','Funding','Partial',"
+            "'Stop','Target','Early exit','Manual close','Liquidation') ORDER BY stamp,rowid")]
+
     def history_page(self, *, start, end, before, limit, filters):
         clauses, params = ["stamp>=?", "stamp<?", "rowid<=?"], [start, end, before]
         expressions = {
@@ -685,8 +691,8 @@ class GoldPaper:
                 skip(reason, code=code)
             else:
                 margin_budget = equity * getattr(config, "margin_fraction", 1)
-                if unified and config.max_margin_usdt is not None:
-                    margin_budget = min(margin_budget, config.max_margin_usdt)
+                if unified:
+                    margin_budget = paper_margin_budget(config, equity)
                 margin_quantity = margin_budget * config.leverage / fill
                 if unified:
                     # Reserve position margin and pay the opening fee from the same wallet.

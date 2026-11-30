@@ -4,15 +4,17 @@ from bisect import bisect_left
 from collections import Counter
 from dataclasses import asdict
 import gzip
-from itertools import product
+from itertools import chain, islice, product
 import json
 import logging
 from threading import Event
 from time import time
 from uuid import uuid4
 
+from .domain import Candle
 from .gold import MINUTE
-from .gold_unified import DAY, instrument_terms
+from .gold_search import CONFIRM_AT, GRID_LIMIT, SearchOptions, refine_candidates, search_candidates, search_plan
+from .gold_unified import DAY, UnifiedGoldConfig, instrument_terms
 from .replay import replay_gold
 from .research import history
 
@@ -20,6 +22,7 @@ FIELDS = ("enforce_min_net_rr", "enforce_session_risk_limit", "require_positive_
 VERSION = "Unified Gold market replay / Boolean filters v1"
 EXITS = {"Target", "Stop", "Early exit", "Manual close"}
 log = logging.getLogger(__name__)
+RUN_STORAGE_LIMIT = 128 * 1024**2
 
 
 def combinations():
@@ -43,6 +46,13 @@ def check_cancel(flag):
         raise JobCancelled()
 
 
+def _equity_peaks(equity, initial):
+    peak = initial
+    for point in equity:
+        peak = max(peak, point["equity"])
+        yield point, peak
+
+
 def metrics(run, initial, start):
     events = [event for event in run["events"] if event["time"] >= start]
     counts = Counter(event["kind"] for event in events)
@@ -63,7 +73,8 @@ def metrics(run, initial, start):
         early=counts["Early exit"], closed=len(closes), gross=sum(e.get("gross_pnl", 0) for e in events),
         fees=costs["fees"], spread=costs["spread"], slippage=costs["slippage"], funding=costs["funding_pnl"],
         net=realized, return_pct=(run["ending_equity"] / initial - 1) * 100,
-        ending_equity=run["ending_equity"], drawdown=drawdown, win_rate=run["win_rate"],
+        ending_equity=run["ending_equity"], drawdown=drawdown,
+        drawdown_pct=max((100*(peak-p["equity"])/peak for p, peak in _equity_peaks(equity, initial)), default=0), win_rate=run["win_rate"],
         profit_factor=run["profit_factor"], expectancy=run["expectancy"], losses=run["max_consecutive_losses"],
         risk_adjusted=realized / drawdown if drawdown > 0 else None, blocked=run["blocked"],
         candles=run["candles"], equity=sampled, breakdown=run["breakdown"],
@@ -87,12 +98,25 @@ def counterfactual(run, start):
               or event.get("reason") == "Session risk limit") and event["time"] >= start})
 
 
-def evaluate_combination(rows, funding, terms, config, manifest, flag):
-    start, split, end = (manifest[key] for key in ("start", "split", "end"))
-    kwargs = dict(funding=funding, contract=terms, visual=True, cancel=lambda: check_cancel(flag))
-    train = replay_gold(rows, config, start=start, end=split, **kwargs)
-    warmup_index = bisect_left(rows, max(0, split-DAY), key=lambda bar: bar.start)
-    validation = replay_gold(rows[warmup_index:], config, start=split, end=end, **kwargs)
+def period_bounds(manifest, period):
+    if period == "train":
+        return manifest["start"], manifest["split"]
+    if period == "validation":
+        return manifest["split"], manifest.get("test_start", manifest["end"])
+    return manifest["test_start"], manifest["end"]
+
+
+def replay_period(rows, funding, terms, config, manifest, period, flag):
+    start, end = period_bounds(manifest, period)
+    first = bisect_left(rows, max(0, start-DAY), key=lambda bar: bar.start)
+    return replay_gold(rows[first:], config, start=start, end=end, funding=funding,
+                       contract=terms, visual=True, cancel=lambda: check_cancel(flag))
+
+
+def evaluate_combination(rows, funding, terms, config, manifest, flag, retain=True):
+    start, split = manifest["start"], manifest["split"]
+    train = replay_period(rows, funding, terms, config, manifest, "train", flag)
+    validation = replay_period(rows, funding, terms, config, manifest, "validation", flag)
     summary = dict(train=metrics(train, config.starting_balance, start),
                    validation=metrics(validation, config.starting_balance, split))
     matches = {"train": counterfactual(train, start), "validation": counterfactual(validation, split)}
@@ -100,7 +124,31 @@ def evaluate_combination(rows, funding, terms, config, manifest, flag):
     raw = {period: {key: run[key] for key in
                     ("events", "session_instances", "equity_points", "configuration_id", "breakdown")}
            for period, run in (("train", train), ("validation", validation))}
-    return summary, pack(raw), matches
+    return summary, pack(raw) if retain else b"", matches
+
+
+def research_candidates(config, search, blocks, effective, training):
+    candidates = search_candidates(config, search, blocks, effective)
+    if search.mode != "advanced":
+        yield from candidates
+        return
+    total = min(search.budget, effective)
+    initial = max(1, total * 3 // 4)
+    seen = set()
+    for candidate, settings in islice(candidates, initial):
+        seen.add(tuple(sorted(settings.items())))
+        yield candidate, settings
+    if len(seen) >= total:
+        return
+    leaders = sorted(training, key=lambda item: (-item[0], item[1]))[:5]
+    neighbors = refine_candidates(config, blocks, (item[2] for item in leaders))
+    for candidate, settings in chain(neighbors, candidates):
+        key = tuple(sorted(settings.items()))
+        if key not in seen:
+            seen.add(key)
+            yield candidate, settings
+        if len(seen) >= total:
+            break
 
 
 class GoldOptimization:
@@ -113,20 +161,29 @@ class GoldOptimization:
         with self.db:
             self.db.execute("UPDATE gold_filter_run SET status='interrupted' WHERE status IN ('loading','running')")
 
-    def start(self, config, start, end):
+    def start(self, config, start, end, search=None):
         if self.task and not self.task.done():
             raise ValueError("A Gold optimization is already running")
         if start < 0 or start % MINUTE or end % MINUTE or not 2 * DAY <= end - start <= 180 * DAY:
             raise ValueError("Choose minute-aligned dates spanning 2 to 180 days")
+        search = search or SearchOptions()
+        raw, effective, total, blocks = search_plan(config, search)
+        if total > GRID_LIMIT:
+            raise ValueError(f"Limit the search to {GRID_LIMIT} configurations")
+        if total >= CONFIRM_AT and not search.confirmed_large_job:
+            raise ValueError(f"Confirm this {total}-configuration research job")
         identifier = uuid4().hex
         manifest = dict(start=start, end=end, warmup=max(0, start-DAY),
-                        split=start+(end-start)//MINUTE*7//10*MINUTE,
-                        config=config.model_dump(mode="json"), version=VERSION)
+                        split=start+(end-start)//MINUTE*(6 if search.robust else 7)//10*MINUTE,
+                        search=search.model_dump(), raw=raw, effective=effective, total=total,
+                        config=config.model_dump(mode="json"), version=VERSION if search.mode == "quick" else "Unified Gold parameter search v2")
+        if search.robust:
+            manifest["test_start"] = start+(end-start)//MINUTE*8//10*MINUTE
         with self.db:
             self.db.execute("INSERT INTO gold_filter_run VALUES (?,?,'loading',?,NULL)",
                             (identifier, int(time()), json.dumps(manifest)))
         self.active, self.flag = identifier, Event()
-        self.task = asyncio.create_task(self.run(identifier, config, manifest, self.flag))
+        self.task = asyncio.create_task(self.run(identifier, config, manifest, self.flag, search, blocks, effective))
         return self.read(identifier)
 
     def status(self, identifier, status, manifest):
@@ -134,7 +191,7 @@ class GoldOptimization:
             self.db.execute("UPDATE gold_filter_run SET status=?,manifest=? WHERE id=?",
                             (status, json.dumps(manifest), identifier))
 
-    async def run(self, identifier, config, manifest, flag):
+    async def run(self, identifier, config, manifest, flag, search, blocks, effective):
         start, end = manifest["start"], manifest["end"]
         try:
             exchange = self.worker.exchange
@@ -159,11 +216,11 @@ class GoldOptimization:
             check_cancel(flag)
             rows = tuple(rows)
             funding = tuple(sorted(set(funding)))
-            manifest.update(contract=terms, funding_records=len(funding),
+            periods = ("train", "validation", "test") if search.robust else ("train", "validation")
+            manifest.update(contract=terms, funding_records=len(funding), funding_input=funding,
                             coverage={period: dict(expected=(last-first)//MINUTE,
                                                   available=sum(first <= bar.start < last for bar in rows))
-                                      for period, first, last in (("train", start, manifest["split"]),
-                                                                  ("validation", manifest["split"], end))})
+                                      for period in periods for first, last in [period_bounds(manifest, period)]})
             if any(not item["available"] for item in manifest["coverage"].values()):
                 raise ValueError("No candles available in one or both evaluation periods")
             candles = await asyncio.to_thread(lambda: pack([asdict(bar) for bar in rows]))
@@ -172,23 +229,60 @@ class GoldOptimization:
                 self.db.execute("UPDATE gold_filter_run SET candles=? WHERE id=?", (candles, identifier))
             self.status(identifier, "running", manifest)
             baseline = None
-            for number, flags in enumerate(combinations(), 1):
+            stored_bytes = len(candles)
+            shortlist, training_scores = [], []
+            for number, (candidate, settings) in enumerate(
+                    research_candidates(config, search, blocks, effective, training_scores), 1):
                 check_cancel(flag)
                 summary, replay, matched = await asyncio.to_thread(
-                    evaluate_combination, rows, funding, terms, config.model_copy(update=flags), manifest, flag)
+                    evaluate_combination, rows, funding, terms, candidate, manifest, flag, search.mode == "quick")
                 check_cancel(flag)
-                if baseline is None:
+                if search.mode == "quick" and baseline is None:
                     baseline = matched
                 for period in ("train", "validation"):
-                    fills = baseline[period][0]
+                    fills = baseline[period][0] if baseline is not None else {}
                     rejected = matched[period][1]
                     values = [fills[key] for key in fills.keys() & rejected.keys()]
                     summary[period]["paired_vs_all_off"] = dict(matched=len(values), profitable=sum(v>0 for v in values),
                                                                  losing=sum(v<0 for v in values), net=sum(values))
-                summary.update(id=number, filters=flags)
+                summary.update(id=number, filters={key: settings[key] for key in FIELDS}, parameters=settings)
+                if summary["train"]["closed"] >= search.minimum_trades and not summary["train"]["blocked"]:
+                    shortlist.append((summary, candidate))
+                    training_scores.append((summary["train"]["net"], number, settings))
+                encoded = json.dumps(summary, separators=(",", ":"))
+                stored_bytes += len(encoded.encode()) + len(replay)
+                if stored_bytes > RUN_STORAGE_LIMIT:
+                    raise ValueError("Research storage limit reached. Completed configurations are saved.")
                 with self.db:
                     self.db.execute("INSERT INTO gold_filter_result VALUES (?,?,?,?)",
-                                    (identifier, number, json.dumps(summary), replay))
+                                    (identifier, number, encoded, replay))
+            if search.robust and shortlist:
+                training = sorted(shortlist, key=lambda item: (-item[0]["train"]["net"], item[0]["id"]))[:5]
+                eligible = [item for item in training if item[0]["validation"]["closed"] >= search.minimum_trades
+                            and not item[0]["validation"]["blocked"]]
+                if not eligible:
+                    self.status(identifier, "completed", manifest)
+                    return
+                winner, candidate = max(eligible, key=lambda item: (item[0]["validation"]["net"], -item[0]["id"]))
+                test = await asyncio.to_thread(replay_period, rows, funding, terms, candidate, manifest, "test", flag)
+                check_cancel(flag)
+                winner["test"] = metrics(test, candidate.starting_balance, manifest["test_start"])
+                manifest["selected"] = winner["id"]
+                with self.db:
+                    self.db.execute("UPDATE gold_filter_result SET summary=? WHERE run_id=? AND combination=?",
+                                    (json.dumps(winner), identifier, winner["id"]))
+            if search.walk_forward and shortlist:
+                best, candidate = min(shortlist, key=lambda item: (-item[0]["train"]["net"], item[0]["id"]))
+                first, last = period_bounds(manifest, "validation")
+                boundaries = [first, first+(last-first)//MINUTE//2*MINUTE, last]
+                folds = []
+                for left, right in zip(boundaries, boundaries[1:]):
+                    check_cancel(flag)
+                    fold = manifest | {"split": left, "test_start": right}
+                    trial = await asyncio.to_thread(replay_period, rows, funding, terms, candidate, fold, "validation", flag)
+                    folds.append(dict(start=left, end=right, net=trial["net_pnl"],
+                                      drawdown=trial["max_drawdown"], closed=trial["closed_trades"], blocked=trial["blocked"]))
+                manifest["walk_forward"] = dict(configuration=best["id"], folds=folds)
             self.status(identifier, "completed", manifest)
         except JobCancelled:
             self.status(identifier, "cancelled", manifest)
@@ -218,7 +312,9 @@ class GoldOptimization:
         row = self.db.execute("SELECT created,status,manifest FROM gold_filter_run WHERE id=?", (identifier,)).fetchone()
         if row is None:
             return None
-        return dict(id=identifier, created=row[0], status=row[1], **json.loads(row[2]),
+        manifest = json.loads(row[2])
+        manifest.pop("funding_input", None)
+        return dict(id=identifier, created=row[0], status=row[1], **manifest,
                     results=[json.loads(result[0]) for result in self.db.execute(
                         "SELECT summary FROM gold_filter_result WHERE run_id=? ORDER BY combination", (identifier,))])
 
@@ -229,17 +325,27 @@ class GoldOptimization:
 
     async def detail(self, identifier, combination, period):
         job = self.db.execute("SELECT manifest,candles FROM gold_filter_run WHERE id=?", (identifier,)).fetchone()
-        result = self.db.execute("SELECT replay FROM gold_filter_result WHERE run_id=? AND combination=?",
+        result = self.db.execute("SELECT replay,summary FROM gold_filter_result WHERE run_id=? AND combination=?",
                                  (identifier, combination)).fetchone()
         if not job or not result:
             return None
 
         def decode():
             manifest = json.loads(job[0])
-            start, end = ((manifest["start"], manifest["split"]) if period == "train"
-                          else (manifest["split"], manifest["end"]))
+            summary = json.loads(result[1])
+            if period == "test" and "test" not in summary:
+                return None
+            start, end = period_bounds(manifest, period)
             rows = [bar for bar in unpack(job[1]) if max(0,start-DAY) <= bar["start"] < end]
-            return dict(rows=rows, run=unpack(result[0])[period], start=start,
+            if result[0] and period != "test":
+                replay = unpack(result[0])[period]
+            else:
+                candidate = UnifiedGoldConfig.model_validate(manifest["config"] | summary["parameters"])
+                replay = replay_period(tuple(Candle(**bar) for bar in rows), manifest["funding_input"],
+                                       manifest["contract"], candidate, manifest, period, Event())
+                replay = {key: replay[key] for key in
+                          ("events", "session_instances", "equity_points", "configuration_id", "breakdown")}
+            return dict(rows=rows, run=replay, start=start,
                         initial=manifest["config"]["starting_balance"], market=manifest["config"]["symbol"])
 
         return await asyncio.to_thread(decode)

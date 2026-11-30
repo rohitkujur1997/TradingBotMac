@@ -1,3 +1,5 @@
+import {GoldPaperPerformance,GoldPerformance,type GoldPerformanceGroup} from './GoldPerformance'
+import {TerminalDialog} from './TerminalDialog'
 import {GoldOptimization} from './GoldOptimization'
 import {IstDateTime} from './IstDateTime'
 import {istInput,istStamp} from './backtestTime'
@@ -156,21 +158,22 @@ function ReplayDetails({run,title,zone}:{run:ReplayRun;title:string;zone:string}
 const labels:Record<string,string> = {
   enforce_min_net_rr:'Enforce Minimum Net R:R', min_reward_risk:'Minimum Net R:R',
   enforce_session_risk_limit:'Enforce Session Risk Limit', require_positive_net_reward:'Require Positive Net Reward',
-  max_trades:'Maximum entries per UTC ledger day',
+  max_trades:'Maximum entries per UTC ledger day', sizing_mode:'Position sizing',
+  fixed_margin_usdt:'Fixed margin target (USDT)', max_margin_usdt:'Maximum margin cap (USDT)',
+  equity_sizing_fraction:'Equity allocation fraction',
   value_area:'Value area fraction', trend_bps:'Morning trend threshold (bps)', atr_buffer:'Stop buffer (ATR)',
   risk_fraction:'Risk fraction per trade', daily_loss_fraction:'Daily loss fraction', partial_fraction:'Partial exit fraction (0 disables)',
   trailing_atr:'Trailing stop distance (ATR, 0 disables)', signal_end:'Last eligible minute boundary',
 }
 
 const goldSettingSections:Record<string,string[]> = {
-  'Account':['starting_balance','leverage','margin_mode'],
-  'Position sizing':['margin_fraction','max_margin_usdt','risk_fraction'],
-  'Execution':['fee_bps','spread_bps','slippage_bps','max_entry_spread_bps','max_entry_slippage_bps','quote_age_ms'],
-  'Entry Filters':['enforce_min_net_rr','min_reward_risk','enforce_session_risk_limit','max_trades','require_positive_net_reward'],
-  'Risk management':['daily_loss_fraction','max_drawdown','loss_streak_limit','loss_cooldown_minutes','break_even_r'],
-  'Strategy confirmation':['confirmation_minutes','signal_family','session_filter','target_r','atr_period','atr_buffer'],
-  'Volume profile':['profile_mode','value_area','profile_variant','tick'],
-  'Position management':['partial_fraction','trailing_atr'],
+  'General':['starting_balance','profile_mode','value_area','profile_variant','tick','bins'],
+  'Execution':['sizing_mode','fixed_margin_usdt','equity_sizing_fraction','margin_fraction','max_margin_usdt','leverage','margin_mode','fee_bps','spread_bps','slippage_bps','max_entry_spread_bps','max_entry_slippage_bps','quote_age_ms'],
+  'Signals':['confirmation_minutes','signal_family','target_r','atr_period','atr_buffer','enforce_min_net_rr','min_reward_risk','require_positive_net_reward'],
+  'Risk management':['risk_fraction','daily_loss_fraction','max_drawdown','loss_streak_limit','loss_cooldown_minutes','enforce_session_risk_limit','max_trades'],
+  'Exits':['break_even_r','partial_fraction','trailing_atr'],
+  'Sessions':['session_filter','observation_start','profile_start','profile_end','signal_end'],
+  'Notifications':['sync_alert_seconds'],
 }
 
 export function GoldSession({request,view,variant,advanced,highlightedEvent}:{request:Request;view:'Workspace'|'Strategy'|'Replay';variant:'asian'|'ny'|'unified';advanced:boolean;highlightedEvent?:string}) {
@@ -183,8 +186,9 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
   const [error,setError]=useState('')
   const [pollError,setPollError]=useState('')
   const [busy,setBusy]=useState(false)
+  const [paperAnalytics,setPaperAnalytics]=useState(false)
   const [workspaceSettings,setWorkspaceSettings]=useState(false)
-  const [settingsSection,setSettingsSection]=useState("Account")
+  const [settingsSection,setSettingsSection]=useState("General")
   const currentMinute=Math.floor(Date.now()/60_000)*60_000
   const [capital,setCapital]=useState(1000)
   const [session,setSession]=useState('all')
@@ -213,7 +217,7 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
   },[request,endpoint,busy,view])
   async function save(config:Settings,enabled:boolean) {
     setBusy(true);setError('')
-    try {setData(await request<GoldState>(endpoint,'PUT',{config,enabled}));setDraft(null)}
+    try {setData(await request<GoldState>(endpoint,'PUT',{config,enabled}));setDraft(null);setWorkspaceSettings(false)}
     catch(e){setError(String(e))}
     finally{setBusy(false)}
   }
@@ -286,19 +290,31 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
         </div>
       </div>
     </>}
-    {(view==='Strategy'||(view==='Workspace' && workspaceSettings)) && <dialog open className="strategy-drawer" aria-label="Gold strategy settings">
-      {view==='Workspace'&&<button onClick={()=>setWorkspaceSettings(false)}>Close settings</button>}
+    {view==='Workspace'&&<details onToggle={event=>setPaperAnalytics(event.currentTarget.open)}>
+      <summary>Paper session performance</summary>{paperAnalytics&&<GoldPaperPerformance request={request}/>}
+    </details>}
+    {(view==='Strategy'||view==='Workspace')&&workspaceSettings && <TerminalDialog title="Gold strategy settings" subtitle="Unified Gold · Paper trading"
+      dirty={!!draft&&JSON.stringify(draft)!==JSON.stringify(data.config)}
+      onClose={()=>{setDraft(null);setWorkspaceSettings(false)}}
+      footer={<button className="primary" disabled={busy||!draft} onClick={()=>void save(settings,data.enabled)}>Save changes</button>}>
+      {error&&<p role="alert">{error}</p>}
       <p>Gold uses market entry. Strategy changes take effect at the next UTC trading day after any open position closes.</p>
-      <div className="terminal-tabs" role="group" aria-label="Gold settings categories">
+      <div className="strategy-settings-layout">
+      <div className="terminal-tabs strategy-settings-nav" role="group" aria-label="Gold settings categories">
         {[...Object.keys(goldSettingSections),'Advanced'].map(group=><button key={group}
           aria-pressed={settingsSection===group} onClick={()=>setSettingsSection(group)}>{group}</button>)}
       </div>
+      <div className="strategy-settings-section"><h3>{settingsSection}</h3>
+      {settingsSection==='Execution'&&<p>Market execution · Paper leverage 1–3×. Margin targets remain subject to wallet and risk caps.</p>}
       <div className="fields">{Object.entries(settings).filter(([key])=>!unified||(key!=='min_reward_risk'||settings.enforce_min_net_rr===true)
-        &&(key!=='max_trades'||settings.enforce_session_risk_limit===true)).filter(([key])=>!unified || !['sessions','news_blackouts','symbol','timezone','observation_start','profile_start','profile_end','signal_end','trend_bps','allow_same_candle','confirmation_closes'].includes(key)).filter(([key])=>!isNY || !['trend_bps','allow_same_candle','confirmation_closes','atr_buffer'].includes(key)).filter(([key])=>settingsSection==='Advanced'? !Object.values(goldSettingSections).some(items=>items.includes(key)):goldSettingSections[settingsSection]?.includes(key)).map(([key,value])=><label key={key}>{labels[key] ?? key.replaceAll('_',' ')}
+        &&(key!=='max_trades'||settings.enforce_session_risk_limit===true)).filter(([key])=>(key!=='fixed_margin_usdt'||settings.sizing_mode==='fixed_margin')
+          &&(key!=='equity_sizing_fraction'||settings.sizing_mode==='equity_fraction')).filter(([key])=>!unified || !['sessions','news_blackouts','symbol','timezone','observation_start','profile_start','profile_end','signal_end','trend_bps','allow_same_candle','confirmation_closes'].includes(key)).filter(([key])=>!isNY || !['trend_bps','allow_same_candle','confirmation_closes','atr_buffer'].includes(key)).filter(([key])=>settingsSection==='Advanced'? !Object.values(goldSettingSections).some(items=>items.includes(key)):goldSettingSections[settingsSection]?.includes(key)).map(([key,value])=><label key={key}>{labels[key] ?? key.replaceAll('_',' ')}
         {key==='max_margin_usdt'?<input type="number" min="0.01" step="any" value={value===null?'':String(value)}
           onChange={e=>setDraft({...settings,[key]:e.target.value===''?null:e.target.valueAsNumber})}/>
         :key==='confirmation_minutes'?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:Number(e.target.value)})}>
           {[1,5,15].map(minutes=><option key={minutes} value={minutes}>{minutes} min</option>)}
+        </select>:key==='sizing_mode'?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:e.target.value})}>
+          <option value="risk">Risk-based</option><option value="fixed_margin">Fixed margin target</option><option value="equity_fraction">Percentage of equity</option>
         </select>:key==='margin_mode'?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:e.target.value})}>
           <option value="cross">Cross · Gold paper wallet</option><option value="isolated">Isolated · Position collateral</option>
         </select>:key==='profile_variant'?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:e.target.value})}>
@@ -308,9 +324,8 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
         </select>:typeof value==='boolean'?<input type="checkbox" checked={value} onChange={e=>setDraft({...settings,[key]:e.target.checked})}/>
           :<input type={typeof value==='number'?'number':['observation_start','profile_start','profile_end','signal_end'].includes(key)?'time':'text'}
             step={typeof value==='number'?'any':undefined} value={value??''} onChange={e=>setDraft({...settings,[key]:typeof value==='number'?e.target.valueAsNumber:e.target.value})}/>}
-      </label>)}</div>
-      <button disabled={busy || !draft} onClick={()=>void save(settings,data.enabled)}>Save Gold settings</button>
-    </dialog>}
+      </label>)}</div></div></div>
+    </TerminalDialog>}
     {view==='Replay' && <>
       {research&&<>
         <div className="research-subheading"><p>Gold Engine / Strategy research</p><span className="research-status">Paper</span></div>
@@ -400,6 +415,8 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
             'Profit factor':number(replay.baseline.profit_factor),'Expectancy (USDT)':number(replay.baseline.expectancy),
             'Max drawdown (USDT)':number(replay.baseline.max_drawdown),'Consecutive losses':number(replay.baseline.max_consecutive_losses),
             'Sample size':replay.baseline.closed_trades<30?'Fewer than 30 closed trades':'30 or more closed trades'}}/>
+      {!!(replay.baseline as ReplayRun & VisualRun).breakdown?.length&&<GoldPerformance
+        groups={(replay.baseline as ReplayRun & VisualRun).breakdown as GoldPerformanceGroup[]} net={replay.baseline.net_pnl}/>}
       </>}
       {replay && !unified && <><p>{replay.market_symbol} · {replay.funding_status}</p><ReplayDetails title={isNY && range.variants?'Completed opening range':'Saved window'} run={replay.baseline} zone={zone}/>
         {replay.holdout && <p>Holdout from {timestamp(replay.evaluation_start,zone)}</p>}

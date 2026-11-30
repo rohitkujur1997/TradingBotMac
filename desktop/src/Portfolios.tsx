@@ -1,3 +1,4 @@
+import {TerminalDialog} from './TerminalDialog'
 import {useEffect,useState} from 'react'
 import {exportCsv} from './exportCsv'
 import {EquityCurve} from './AnalysisControls'
@@ -27,6 +28,7 @@ const stamp=(time:number)=>new Date(time).toLocaleString('en-IN',{timeZone:'Asia
 
 export function Portfolios({request,view,navigate}:{request:Request;view:string;
   navigate:(page:string,portfolio?:string)=>void}) {
+  const [closing,setClosing]=useState<{item:Pick<Portfolio,'id'|'name'>;row:Order}>()
   const [engine,setEngine]=useState('all')
   const [data,setData]=useState<Dashboard|null>(null)
   const [error,setError]=useState('')
@@ -57,10 +59,10 @@ export function Portfolios({request,view,navigate}:{request:Request;view:string;
   }
   async function close(item:Pick<Portfolio,'id'|'name'>,row:Order) {
     const entryId=row.entry_id??row.id
-    if(!entryId || !window.confirm(`Close this simulated ${item.name} position at the latest completed mark?`))return
+    if(!entryId)return
     setBusy(true);setError('')
     try {
-      await request('portfolios/'+item.id+'/close','POST',{symbol:row.symbol,entry_id:entryId})
+      await request('portfolios/'+item.id+'/close','POST',{symbol:row.symbol,entry_id:entryId});setClosing(undefined)
     } catch(e){setError(String(e))}
     finally{setBusy(false)}
   }
@@ -86,6 +88,10 @@ export function Portfolios({request,view,navigate}:{request:Request;view:string;
     </section>
   }
   return <>
+    {closing&&<TerminalDialog title="Close paper position?" subtitle={closing.item.name} onClose={()=>setClosing(undefined)}
+      footer={<button className="danger" disabled={busy} onClick={()=>void close(closing.item,closing.row)}>Close position</button>}>
+      <p>The simulated position will close at the latest completed mark.</p>{error&&<p role="alert">{error}</p>}
+    </TerminalDialog>}
     {error && <p role="alert">{error}</p>}
     {loadError && <p role="alert">{loadError}</p>}
     {view==='System health' && <section className="panel settings">
@@ -172,7 +178,7 @@ export function Portfolios({request,view,navigate}:{request:Request;view:string;
         </tr></thead><tbody>{data.portfolios.filter(item=>engine==='all'||engine===item.id).flatMap(item=>item.account.positions.map(row=>
           <tr key={row.entry_id??row.id}><td>{item.name}</td><td>{row.symbol}</td><td>{row.side===1?'Long':'Short'}</td>
             <td>{row.quantity?.toLocaleString(undefined,{maximumFractionDigits:4})}</td><td>{value(row.fill??row.fill_price)}</td>
-            <td>{value(row.stop)}</td><td>{value(row.target)}</td><td><button disabled={busy} onClick={()=>void close(item,row)}>Close paper position</button></td></tr>))}
+            <td>{value(row.stop)}</td><td>{value(row.target)}</td><td><button disabled={busy} onClick={()=>setClosing({item:item,row:row})}>Close paper position</button></td></tr>))}
         </tbody></table></div>}
       </section>
     </>}

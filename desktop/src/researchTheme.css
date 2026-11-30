@@ -1,5 +1,5 @@
 /* The Gold research workspace is the first consumer of the terminal theme. */
-.terminal-shell.research-theme {
+:root {
   --surface-app: #101010;
   --surface-card: #202020;
   --surface-raised: #292929;
@@ -134,3 +134,62 @@
   transform: rotate(45deg);
   pointer-events: none;
 }
+
+.terminal-shell { background: var(--surface-app); color: var(--text); }
+.terminal-shell :is(.terminal-sidebar,.terminal-status) { background: var(--surface-app); border-color: var(--line); }
+.terminal-shell .terminal-brand { background: var(--surface-card); border-color: var(--line); }
+.terminal-shell .terminal-sidebar nav button.selected { background: var(--accent-surface); color: var(--teal); border-color: transparent; box-shadow: none; }
+.terminal-shell :is(button,input,select,summary):focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
+.terminal-dialog {
+  position: fixed;
+  inset: 0;
+  width: min(820px, calc(100vw - 40px));
+  max-height: min(760px, calc(100dvh - 48px));
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  color: var(--text);
+  background: var(--surface-card);
+}
+.terminal-dialog[open] { display: flex; flex-direction: column; }
+.terminal-dialog::backdrop { background: #0009; }
+.terminal-dialog :is(header,footer) { flex: none; display: flex; align-items: center; gap: var(--space-3); margin: 0; padding: var(--space-4) var(--space-6); }
+.terminal-dialog header { border-bottom: 1px solid var(--line); }
+.terminal-dialog header h2 { font-size: 20px; }
+.terminal-dialog header p { margin: var(--space-1) 0 0; }
+.terminal-dialog footer { border-top: 1px solid var(--line); justify-content: flex-end; }
+.terminal-dialog-body { overflow: auto; padding: var(--space-6); min-height: 0; }
+.terminal-dialog-body .fields { grid-template-columns: repeat(auto-fit,minmax(min(100%,220px),1fr)); margin-top: var(--space-4); }
+.terminal-dialog-body .fields label > :is(input:not([type=checkbox]),select) { min-width: 0; width: 100%; min-height: 40px; }
+.terminal-shell button.primary { background: var(--accent-surface); color: var(--teal); border-color: transparent; }
+.gold-performance { display: grid; gap: var(--space-4); }
+.gold-performance .gold-performance-cards { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: var(--space-3); }
+.gold-performance-cards > div { padding: var(--space-4); border: 1px solid var(--line); border-radius: var(--radius-control); }
+.gold-performance-cards h3,.gold-performance-cards p { margin: 0; }
+.gold-performance-cards strong { display: block; margin-block: var(--space-2); font-size: 20px; }
+.session-performance-bar { grid-template-columns: 90px 1fr 9ch; }
+@media(max-width: 900px) { .gold-performance .gold-performance-cards { grid-template-columns: repeat(2,minmax(0,1fr)); } }
+.gold-search { display: grid; gap: var(--space-3); padding-bottom: var(--space-4); border-bottom: 1px solid var(--line); }
+.gold-search-axes { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: var(--space-3); }
+.gold-search-axes > div { display: grid; gap: var(--space-1); min-width: 0; }
+.gold-search-axes span { color: var(--muted); font-size: 12px; margin-inline-start: var(--space-6); }
+.gold-search-axes input:not([type=checkbox]) { width: 100%; }
+.strategy-settings-layout { display: grid; grid-template-columns: 150px minmax(0,1fr); gap: var(--space-6); }
+.strategy-settings-nav { flex-direction: column; align-items: stretch; align-self: start; }
+.strategy-settings-nav button { text-align: left; min-height: 36px; }
+.strategy-settings-section { min-width: 0; }
+.strategy-settings-section h3 { margin: 0; font-size: 18px; }
+@media(max-width: 650px) {
+  .strategy-settings-layout { grid-template-columns: minmax(0,1fr); }
+  .strategy-settings-nav { flex-direction: row; }
+}
+.terminal-shell .terminal-heading h1 { font-size: 24px; font-weight: 600; letter-spacing: -.025em; }
+.terminal-shell .terminal-status .badge { color: var(--warning); background: var(--surface-raised); border-color: transparent; }
+.terminal-shell :is(.settings,.terminal-dialog) :is(input:not([type=checkbox],[type=range],[type=radio]),select) {
+  border-radius: var(--radius-control);
+}
+.terminal-shell input:is([type=checkbox],[type=range],[type=radio]) { accent-color: var(--teal); }
+.terminal-shell :is(th,td) { border-color: var(--line); }
+.research-pagination { justify-content: flex-end; margin-block: var(--space-3); }
+.research-pagination [role=status] { color: var(--muted); }
