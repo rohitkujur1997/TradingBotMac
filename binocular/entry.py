@@ -85,6 +85,8 @@ def decide_entry(policy, quote, *, now, confirmed, side, intended, stop, target,
     fill = limit_price if limit else market * (1 + side * adverse / 10_000)
     if diagnostics is not None:
         slip_bps, spread_bps = diagnostic_cost_bps
+        diagnostics.pop("estimated_from_signal_close", None)
+        diagnostics.pop("reference_entry_estimate", None)
         diagnostics.update(entry_economics(side=side, intended=intended, fill=fill, stop=stop, target=target,
             fee_rate=fee_bps / 10_000, slip_bps=slip_bps, spread_bps=spread_bps,
             min_net_rr=protection.min_net_rr, quote=quote, kind="LIMIT" if limit else "MARKET"))
@@ -107,11 +109,10 @@ def decide_entry(policy, quote, *, now, confirmed, side, intended, stop, target,
                            atr_deviation_cap=atr_cap)
     if deviation > price_cap or (atr_cap is not None and deviation > atr_cap):
         return None, "Adverse entry deviation too high"
-    stop_fill, target_fill = (level * (1 - side * exit_adverse) for level in (stop, target))
-    fee = fee_bps / 10_000
-    risk = side * (fill - stop_fill) + fee * (fill + stop_fill)
-    reward = side * (target_fill - fill) - fee * (fill + target_fill)
-    if side * (fill - stop) <= 0 or risk <= 0 or reward <= 0 or reward / risk < protection.min_net_rr:
+    cost = entry_economics(side=side, intended=intended, fill=fill, stop=stop, target=target,
+                           fee_rate=fee_bps / 10_000, slip_bps=0, spread_bps=0,
+                           min_net_rr=protection.min_net_rr, exit_adverse=exit_adverse)
+    if economics_rejection(cost):
         return None, "Net reward-to-risk below execution minimum"
     result = Execution(fill, "LIMIT" if limit else "MARKET", quote, intended, confirmed, adverse, side)
     if result.max_quantity <= 0 or (result.max_quantity != float("inf") and not isfinite(result.max_quantity)):
@@ -127,11 +128,12 @@ def may_wait(policy, reason):
 
 
 def entry_economics(*, side, intended, fill, stop, target, fee_rate, slip_bps, spread_bps,
-                    min_net_rr, quote=None, kind="LEGACY"):
+                    min_net_rr, quote=None, kind="LEGACY", exit_adverse=None):
     """Price and round-trip cost estimates in USDT per base-asset unit."""
     if side not in (1, -1):
         raise ValueError("Expected numeric long (+1) or short (-1) direction")
-    exit_adverse = (slip_bps + spread_bps / 2) / 10_000
+    if exit_adverse is None:
+        exit_adverse = (slip_bps + spread_bps / 2) / 10_000
     stop_fill = stop * (1 - side * exit_adverse)
     target_fill = target * (1 - side * exit_adverse)
     entry_fee = fill * fee_rate
@@ -168,13 +170,13 @@ def entry_economics(*, side, intended, fill, stop, target, fee_rate, slip_bps, s
 
 
 def economics_rejection(cost):
-    side = "LONG" if cost["side"] == 1 else "SHORT"
+    side = "Long" if cost["side"] == 1 else "Short"
     direction = cost["side"]
     entry = cost["evaluated_entry"]
     if cost["stop"] <= 0 or direction * (entry - cost["stop"]) <= 0 or cost["net_risk"] <= 0:
-        return f"INVALID_{side}_STOP", f"{side.title()} stop is invalid for the evaluated entry"
+        return "INVALID_STOP_DIRECTION", f"{side} stop is invalid for the evaluated entry"
     if cost["target"] <= 0 or direction * (cost["target"] - entry) <= 0:
-        return f"INVALID_{side}_TARGET", f"{side.title()} target is invalid for the evaluated entry"
+        return "INVALID_TARGET_DIRECTION", f"{side} target is invalid for the evaluated entry"
     if cost["net_reward"] <= 0:
         return "NONPOSITIVE_NET_REWARD", "The target leaves no positive reward after modeled trading costs"
     if cost["net_rr"] < cost["min_net_rr"]:
@@ -214,8 +216,9 @@ def protective_limit(*, side, intended, stop, target, boundary, fee_rate, exit_a
         if (min(fill, stop, target) <= 0 or side*(fill-stop) <= 0 or side*(target-fill) <= 0
                 or (boundary is not None and side*(fill-boundary) <= 0)):
             continue
-        risk = side*(fill-stop_fill) + fee_rate*(fill+stop_fill)
-        reward = side*(target_fill-fill) - fee_rate*(fill+target_fill)
-        if risk > 0 and reward > 0 and reward >= risk*min_net_rr:
+        cost = entry_economics(side=side, intended=intended, fill=fill, stop=stop, target=target,
+                               fee_rate=fee_rate, slip_bps=0, spread_bps=0, min_net_rr=min_net_rr,
+                               exit_adverse=exit_adverse)
+        if not economics_rejection(cost):
             return fill
     return None

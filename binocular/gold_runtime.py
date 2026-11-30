@@ -506,9 +506,20 @@ class GoldRuntime:
         if self.portfolio == GOLD_UNIFIED:
             phase = "Monitoring completed minute candles"
             account["daily_locked"] = bool(current and state.get("daily_locked"))
-        if self.portfolio == GOLD_UNIFIED and account["position"]:
+        if self.portfolio == GOLD_UNIFIED:
             position = account["position"]
-            account["estimated_margin"] = position["quantity"] * position["fill"] / position["costs"]["leverage"]
+            notional = margin = 0.
+            if position:
+                notional = position["quantity"] * position["fill"]
+                margin = notional / position["costs"]["leverage"]
+                account["return_on_margin"] = account["unrealized"] / margin if margin else None
+                stop_fill = self.paper.fill(position["stop"], -position["side"], position["costs"])
+                stop_fee = stop_fill * position["costs"]["fee_bps"] / 10_000
+                account["remaining_loss_at_stop"] = max(
+                    0., position["quantity"] * (position["side"] * (position["fill"] - stop_fill) + stop_fee)
+                )
+            account.update(estimated_margin=margin, entry_notional=notional,
+                           unallocated_wallet_balance=max(0., account["balance"] - margin))
         events = self.paper.events()
         confirmation = next((event["kind"] for event in events
                              if event["session"] == local.date().isoformat()

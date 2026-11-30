@@ -131,7 +131,7 @@ def test_risk_and_gaps():
     assert result["net_pnl"] <= -cfg.starting_balance * cfg.daily_loss_fraction
     assert run(session() + [bar(5, 117, 121, 115, 120), bar(6, 116, 119, 114, 116)])["events"][-1]["reason"] == "Session risk limit"
     bad_reward = session()[:-1] + [bar(4, 119, 124, 114, 122)]
-    assert "nonpositive" in run(bad_reward)["events"][-1]["reason"]
+    assert "target is invalid" in run(bad_reward)["events"][-1]["reason"]
     gap = run(session() + [bar(6, 116, 122, 108, 120)])
     assert gap["gaps"] == 1
     assert "missing minute" in gap["blocked"]

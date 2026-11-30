@@ -1,3 +1,4 @@
+from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime, timezone
 
@@ -16,8 +17,10 @@ UTC = int(datetime(2026, 11, 30, 12, tzinfo=timezone.utc).timestamp()*1000)
 @pytest.mark.parametrize("name", ("Sydney", "Tokyo", "London", "New York"))
 @pytest.mark.parametrize("family", ("breakout", "reversal"))
 @pytest.mark.parametrize("side", (1, -1))
-def test_session_direction_confirmation_and_exit_matrix(name, family, side, monkeypatch):
-    config = UnifiedGoldConfig(fee_bps=0, slippage_bps=0, spread_bps=0)
+@pytest.mark.parametrize("confirmation", (1, 5, 15))
+def test_session_direction_confirmation_and_exit_matrix(name, family, side, confirmation, monkeypatch):
+    config = UnifiedGoldConfig(fee_bps=0, slippage_bps=0, spread_bps=0,
+                               confirmation_minutes=confirmation, starting_balance=400, max_margin_usdt=10)
     window = next(w for w in config.windows(UTC) if w["name"] == name and w["local_date"] == "2026-11-30")
     trigger = window["freeze"] + 15 * MINUTE
     initial = 100 + side * (12 if family == "breakout" else -9)
@@ -28,10 +31,20 @@ def test_session_direction_confirmation_and_exit_matrix(name, family, side, monk
     session = dict(levels=dict(val=90, vah=110, poc=100), accepted=0)
     assert config.confirm(session, [asdict(bar) for bar in bars], bars[-1], [2]*14) is None
     assert session["pending"]["family"] == family and session["pending"]["side"] == side
-    candle = Candle(trigger+4*MINUTE, MINUTE, subsequent, subsequent, subsequent, subsequent, 10)
+    candle = Candle(trigger+(confirmation-1)*MINUTE, MINUTE, subsequent, subsequent, subsequent, subsequent, 10)
     invalid = Candle(candle.start, MINUTE, initial, initial, initial, initial, 10)
-    assert config.confirm(dict(session), [None]*5, invalid, [2]*14) is None
-    signal = config.confirm(session, [None]*5, candle, [2]*14)
+    invalid_session = deepcopy(session)
+    failed = invalid_session["pending"]
+    recent = bars[1:] + [invalid]
+    assert config.confirm(invalid_session, [asdict(bar) for bar in recent], invalid, [2]*14) is None
+    assert failed["reason_code"] == "CONFIRMATION_FAILED"
+    if family == "reversal":
+        no_target = deepcopy(session)
+        no_target["levels"]["poc"] = subsequent
+        missed = no_target["pending"]
+        assert config.confirm(no_target, [asdict(bar) for bar in recent], candle, [2]*14) is None
+        assert missed["reason_code"] == "VALID_TARGET_NOT_FOUND"
+    signal = config.confirm(session, [asdict(bar) for bar in recent], candle, [2]*14)
     signal.update(session_id=window["id"], session_name=name)
     assert signal["side"] == side and signal["family"] == family
     assert side*(candle.close-signal["stop"]) > 0
@@ -45,13 +58,13 @@ def test_session_direction_confirmation_and_exit_matrix(name, family, side, monk
     state = {}
     confirmed, executed = GoldPaper.step(state, candle, bounds, config, contract=TERMS)
     assert executed["kind"] == "Entry"
+    assert executed["margin"] <= 10 and executed["initial_risk"] <= 400 * config.risk_fraction
     assert confirmed["signal_id"] == executed["signal_id"]
     assert paper_notice("unified_gold_event", confirmed).kind == Notice.CONFIRMED
     assert paper_notice("unified_gold_event", executed).kind == (Notice.LONG_OPENED if side == 1 else Notice.SHORT_OPENED)
     assert not GoldPaper.step(state, candle, bounds, config, contract=TERMS)
     blocked = GoldPaper.step({}, candle, bounds, config, eligible=False, contract=TERMS)
     assert blocked[-1]["reason_code"] == "STALE_SIGNAL"
-    from copy import deepcopy
     for threshold, kind in ((signal["stop"], "Stop"), (signal["target"], "Target")):
         restored = deepcopy(state)
         following = Candle(candle.end, MINUTE, candle.close, max(candle.close, threshold),

@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .bingx import GOLD_CONTRACT
 from .domain import Candle, aggregate
-from .entry import Policy
+from .entry import Policy, entry_economics
 from .gold import MINUTE, GoldConfig, volume_profile
 from .portfolio import GOLD_UNIFIED
 
@@ -85,6 +85,7 @@ class UnifiedGoldConfig(GoldConfig):
     risk_fraction: float = Field(.0025, gt=0, le=.01)
     daily_loss_fraction: float = Field(.01, gt=0, le=.03)
     max_drawdown: float = Field(.10, gt=0, le=.25)
+    max_margin_usdt: float | None = Field(None, gt=0)
     margin_fraction: float = Field(.25, gt=0, le=.25)
     # UTC millisecond intervals from a user-supplied economic calendar.
     news_blackouts: tuple[tuple[int, int], ...] = ()
@@ -93,6 +94,7 @@ class UnifiedGoldConfig(GoldConfig):
     max_trades: int = Field(3, ge=1, le=10)
     break_even_r: float = 1
     loss_streak_limit: int = 2
+    confirmation_minutes: Literal[1, 5, 15] = 5
     target_r: float = Field(2, gt=0, le=10)
     breakout_execution: Policy = "LEGACY"
     reversal_execution: Policy = "LEGACY"
@@ -220,7 +222,9 @@ class UnifiedGoldConfig(GoldConfig):
                     if pending and next_pending is not pending and not signal:
                         events.append(dict(kind="Expired", **trace, signal_id=pending.get("signal_id"), price=candle.close,
                                            side=pending["side"], family=pending["family"],
-                                           reason="Five-minute follow-through or valid target missing"))
+                                           reason_code=pending.get("reason_code", "CONFIRMATION_FAILED"),
+                                           reason=pending.get("reason", "Follow-through did not confirm within the allowed window"),
+                                           diagnostics=pending.get("diagnostics")))
                     if signal and pending:
                         trace["signal_id"] = pending.get("signal_id")
                 if signal:
@@ -250,22 +254,37 @@ class UnifiedGoldConfig(GoldConfig):
         return events + [dict(kind="Confirmed", price=candle.close, **chosen)], chosen
 
     def confirm(self, session, recent, candle, ranges):
-        if len(ranges) < self.atr_period or candle.end % (5 * MINUTE):
+        if len(ranges) < self.atr_period:
             return None
         atr = sum(ranges) / len(ranges)
         levels = session["levels"]
         val, vah = levels["val"], levels["vah"]
-        pending = session.pop("pending", None)
-        if pending and candle.end == pending["expires"] and len(recent) >= 5:
-            side, boundary = pending["side"], pending["boundary"]
+        pending = session.get("pending")
+        if pending and candle.end >= pending["expires"]:
+            session.pop("pending")
+            side, boundary, family = pending["side"], pending["boundary"], pending["family"]
             continued = side * (candle.close - pending["close"]) > 0
             within_value = val < candle.close < vah
-            family = pending["family"]
-            if continued and (within_value if family == "reversal" else side * (candle.close - boundary) > 0):
+            valid_location = within_value if family == "reversal" else side * (candle.close - boundary) > 0
+            if candle.end != pending["expires"] or len(recent) < self.confirmation_minutes or not continued or not valid_location:
+                pending.update(reason_code="CONFIRMATION_FAILED", reason="Follow-through close did not confirm the setup",
+                               diagnostics=dict(signal_price=pending["close"], confirmation_close=candle.close,
+                                                followed_through=continued, valid_profile_location=valid_location,
+                                                confirmation_minutes=self.confirmation_minutes))
+            else:
                 stop = pending["extreme"] - side * atr * self.atr_buffer
                 target = (levels["poc"] if family == "reversal" else
                           candle.close + side * self.target_r * abs(candle.close - stop))
-                if side * (target - candle.close) > 0:
+                reference_fill = candle.close * (1 + side * (self.slippage_bps + self.spread_bps / 2) / 10_000)
+                diagnostics = entry_economics(side=side, intended=candle.close, fill=reference_fill,
+                    stop=stop, target=target, fee_rate=self.fee_bps / 10_000, slip_bps=self.slippage_bps,
+                    spread_bps=self.spread_bps, min_net_rr=self.min_reward_risk)
+                diagnostics["estimated_from_signal_close"] = True
+                if side * (target - candle.close) <= 0:
+                    pending.update(reason_code="VALID_TARGET_NOT_FOUND",
+                                   reason="Structural target does not offer reward from the confirmation close",
+                                   diagnostics=diagnostics)
+                else:
                     return dict(side=side, stop=stop, target=target, family=family, boundary=boundary)
         if candle.end % (15 * MINUTE) or len(recent) < 15:
             return None
@@ -286,5 +305,5 @@ class UnifiedGoldConfig(GoldConfig):
         boundary = vah if (side == 1) == (family == "breakout") else val
         extreme = boundary if family == "breakout" else primary.low if side == 1 else primary.high
         session["pending"] = dict(side=side, family=family, boundary=boundary, extreme=extreme,
-                                  close=primary.close, expires=candle.end + 5 * MINUTE)
+                                  close=primary.close, expires=candle.end + self.confirmation_minutes * MINUTE)
         return None

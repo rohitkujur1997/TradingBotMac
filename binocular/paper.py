@@ -593,13 +593,14 @@ class GoldPaper:
                     if key in signal}
 
         def signal_diagnostics(signal, intended):
-            side = signal["side"]
-            gross_risk = side * (intended - signal["stop"])
-            gross_reward = side * (signal["target"] - intended)
-            return dict(signal_price=intended, intended_entry=intended, side=side,
-                        stop=signal["stop"], target=signal["target"], min_net_rr=config.min_reward_risk,
-                        gross_risk=gross_risk, gross_reward=gross_reward,
-                        gross_rr=gross_reward / gross_risk if gross_risk > 0 else None)
+            costs = config.model_dump(mode="json")
+            estimate = entry_economics(side=signal["side"], intended=intended,
+                fill=cls.fill(intended, signal["side"], costs), stop=signal["stop"], target=signal["target"],
+                fee_rate=config.fee_bps / 10_000, slip_bps=config.slippage_bps, spread_bps=config.spread_bps,
+                min_net_rr=config.min_reward_risk)
+            estimate["estimated_from_signal_close"] = True
+            estimate["reference_entry_estimate"] = estimate.pop("evaluated_entry")
+            return estimate
 
         def update_confirmation(signal, diagnostics):
             if unified and signal.get("signal_id"):
@@ -650,12 +651,12 @@ class GoldPaper:
                 skip("Session risk limit")
             elif rejection:
                 code, reason = rejection
-                if unified or code == "NET_RR_BELOW_MINIMUM":
-                    skip(reason, code=code)
-                else:
-                    skip("Invalid stop or nonpositive net reward", reason)
+                skip(reason, code=code)
             else:
-                margin_quantity = equity * config.leverage * getattr(config, "margin_fraction", 1) / fill
+                margin_budget = equity * getattr(config, "margin_fraction", 1)
+                if unified and config.max_margin_usdt is not None:
+                    margin_budget = min(margin_budget, config.max_margin_usdt)
+                margin_quantity = margin_budget * config.leverage / fill
                 quantity = min(equity * config.risk_fraction / risk, remaining_loss / risk, margin_quantity)
                 if execution:
                     quantity = min(quantity, execution.max_quantity)
@@ -733,6 +734,8 @@ class GoldPaper:
                         exit_adverse=adverse_fraction(config.slippage_bps, config.spread_bps),
                         min_net_rr=config.min_reward_risk, price_precision=(contract or {}).get("price_precision", 2))
                     if limit is None:
+                        diagnostics["market_rejection_code"] = code
+                        diagnostics["market_rejection_reason"] = message
                         record("Entry skipped", price=pending["intended"],
                                reason="No cost-viable limit inside the original setup", reason_code="NO_FEASIBLE_LIMIT",
                                diagnostics=diagnostics, execution_policy=policy, **entry_link(signal))

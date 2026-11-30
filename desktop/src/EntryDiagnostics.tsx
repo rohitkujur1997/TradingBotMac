@@ -1,4 +1,7 @@
 type Values = {
+  market_rejection_code?:string; market_rejection_reason?:string;
+  estimated_from_signal_close?:boolean; reference_entry_estimate?:number; confirmation_close?:number; confirmation_minutes?:number;
+  followed_through?:boolean; valid_profile_location?:boolean;
   signal_price?:number; intended_entry?:number; evaluated_entry?:number; bid?:number|null; ask?:number|null;
   stop?:number; target?:number; gross_risk?:number; gross_reward?:number; entry_fee?:number; estimated_exit_fee?:number;
   spread_cost?:number; slippage_cost?:number; funding_estimate?:number|null; total_execution_cost?:number;
@@ -9,8 +12,9 @@ export type EntryAudit = {
   diagnostics?:Values; reason_code?:string; reason?:string; detail?:string; session_name?:string;
   family?:string; side?:number; net_risk_per_unit?:number; net_reward_per_unit?:number
 }
-const metrics:[keyof Values,string][]=[
-  ['signal_price','Signal price'],['intended_entry','Intended entry'],['evaluated_entry','Evaluated entry'],
+type NumericMetric = Exclude<keyof Values, 'estimated_from_signal_close'|'followed_through'|'valid_profile_location'|'market_rejection_code'|'market_rejection_reason'>
+const metrics:[NumericMetric,string][]=[
+  ['signal_price','Signal price'],['confirmation_close','Follow-through close'],['confirmation_minutes','Follow-through minutes'],['intended_entry','Intended entry'],['evaluated_entry','Evaluated entry'],['reference_entry_estimate','Estimated entry from signal close'],
   ['protective_limit_price','Protective limit'],['bid','Bid'],['ask','Ask'],['adverse_entry_deviation','Adverse entry deviation'],
   ['price_deviation_cap','Price deviation limit'],['atr_deviation_cap','ATR deviation limit'],['stop','Stop loss'],['target','Take profit'],
   ['gross_risk','Gross risk'],['gross_reward','Gross reward'],['entry_fee','Entry fee'],
@@ -29,6 +33,9 @@ export function EntryDiagnostics({event}:{event:EntryAudit}) {
     <strong>Entry decision</strong>
     <p>{[event.session_name,event.family,event.side===1?'Long':event.side===-1?'Short':undefined].filter(Boolean).join(' · ')}</p>
     {(event.reason||event.reason_code)&&<p>{event.reason}{event.reason_code&&<> · <code>{event.reason_code}</code></>}{event.detail&&<> · {event.detail}</>}</p>}
+    {costs?.market_rejection_reason&&<p>Market evaluation · {costs.market_rejection_reason} · <code>{costs.market_rejection_code}</code></p>}
+    {costs?.estimated_from_signal_close&&<p>Cost estimate based on the signal close. No executable quote was evaluated.</p>}
+    {costs?.followed_through!=null&&<p>Directional follow-through {costs.followed_through?'passed':'failed'} · Profile location {costs.valid_profile_location?'passed':'failed'}</p>}
     <p>Prices and costs in USDT per Gold unit. Reward-to-risk values are ratios.</p>
     <dl className="levels">{(costs?metrics.filter(([key])=>key in costs):metrics.filter(([key])=>key==='net_risk'||key==='net_reward')).map(([key,label])=>
       <div key={key}><dt>{label}</dt><dd>{value(costs?.[key]??(key==='net_risk'?event.net_risk_per_unit:key==='net_reward'?event.net_reward_per_unit:undefined))}</dd></div>)}</dl>

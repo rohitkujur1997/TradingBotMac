@@ -143,8 +143,7 @@ def test_reported_gold_distances_are_valid_before_costs(side):
     for level, name in (("stop", "STOP"), ("target", "TARGET")):
         invalid = entry_economics(**{**values, level: intended}, fill=intended,
                                   fee_rate=0, slip_bps=0, spread_bps=0)
-        direction = "LONG" if side == 1 else "SHORT"
-        assert economics_rejection(invalid)[0] == f"INVALID_{direction}_{name}"
+        assert economics_rejection(invalid)[0] == f"INVALID_{name}_DIRECTION"
 
 
 def test_reported_short_rejection_matches_persisted_values():

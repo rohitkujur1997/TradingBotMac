@@ -1011,8 +1011,13 @@ async def unified_gold_replay(start: int, end: int, holdout: bool = False,
                               capital: float | None = Query(None, ge=1, le=1e9),
                               session: Literal["all", "Sydney", "Tokyo", "London", "New York"] = "all",
                               family: Literal["both", "breakout", "reversal"] = "both",
-                              entry_policy: Policy | None = None):
+                              entry_policy: Policy | None = None,
+                              confirmation_minutes: int | None = None):
+    if confirmation_minutes not in (None, 1, 5, 15):
+        raise HTTPException(422, "Choose 1, 5, or 15 confirmation minutes")
     updates = dict(session_filter=session, signal_family=family)
+    if confirmation_minutes is not None:
+        updates["confirmation_minutes"] = confirmation_minutes
     if capital is not None:
         updates["starting_balance"] = capital
     if entry_policy is not None:

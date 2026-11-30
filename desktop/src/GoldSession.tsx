@@ -9,7 +9,7 @@ import {useEffect, useRef, useState} from 'react'
 import {CandlestickSeries, LineSeries, LineStyle, createChart, createSeriesMarkers, type IChartApi, type ISeriesApi, type ISeriesMarkersPluginApi, type Time, type UTCTimestamp} from 'lightweight-charts'
 
 type Request = <T>(path:string, method?:string, body?:unknown, signal?:AbortSignal)=>Promise<T>
-type Settings = Record<string, string|number|boolean>
+type Settings = Record<string, string|number|boolean|null>
 type Candle = HistoricalCandle
 type Audit = EntryAudit & {id:string; session_id?:string; levels?:Profile; profile_available_at?:number;
   execution_policy?:string; entry_id?:string; trade_execution_cost?:number; vah?:number; val?:number; poc?:number; window?:{end:number}; signal_id?:string; time:number; kind:string; side?:number; pnl?:number; price?:number; fill?:number; fee?:number; slippage?:number; spread?:number; reason?:string; stop?:number; target?:number; quantity?:number; trade_pnl?:number}
@@ -20,7 +20,7 @@ type GoldState = {execution_mode:string; calendar:{sessions?:SessionWindow[];nex
   enabled:boolean; market_symbol:string|null; morning_side:number|null; config:Settings; effective_config:Settings; phase:string; local_time:string;
   levels:{side:number; val:number; vah:number; poc:number}|null; confirmation:string|null;
   account:{balance:number; position:{side:number; fill:number; quantity:number; stop:number; target:number; partial:boolean;session_id?:string}|null;
-    estimated_margin?:number; daily_locked?:boolean; daily:number; realized:number; unrealized:number; fees:number; spread:number; slippage:number; funding_pnl:number};
+    estimated_margin?:number; entry_notional?:number; return_on_margin?:number; remaining_loss_at_stop?:number; unallocated_wallet_balance?:number; daily_locked?:boolean; daily:number; realized:number; unrealized:number; fees:number; spread:number; slippage:number; funding_pnl:number};
   pending_order?:{signal:{session_name:string;family:string;side:number};intended:number}|null;
   session_activity?:{session:string;family:string;candidates:number;confirmations:number;rejections:number;entries:number;
     targets:number;stops:number;early_exits:number;pnl:number}[];
@@ -353,6 +353,7 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
   const [session,setSession]=useState('all')
   const [family,setFamily]=useState('both')
   const [entryPolicy,setEntryPolicy]=useState('SMART_HYBRID')
+  const [confirmationMinutes,setConfirmationMinutes]=useState('')
   const [range,setRange]=useState({start:istInput(currentMinute-7*86_400_000),end:istInput(currentMinute),candidateStart:isNY?'09:30':'05:15',candidateEnd:isNY?'11:00':'05:30',compare:true,holdout:false,variants:isNY})
   const [replay,setReplay]=useState<ReplayResult|null>(null)
   useEffect(()=>{
@@ -382,7 +383,7 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
     const query=new URLSearchParams({
       start:String(istStamp(range.start)),end:String(istStamp(range.end)),holdout:String(range.holdout),
     })
-    if(unified){query.set('capital',String(capital));query.set('session',session);query.set('family',family);if(entryPolicy)query.set('entry_policy',entryPolicy)}
+    if(unified){query.set('capital',String(capital));query.set('session',session);query.set('family',family);if(entryPolicy)query.set('entry_policy',entryPolicy);if(confirmationMinutes)query.set('confirmation_minutes',confirmationMinutes)}
     if(isNY && range.variants)query.set('compare_variants','true')
     else if(!unified && range.compare){
       query.set('candidate_profile_start',range.candidateStart)
@@ -405,6 +406,10 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
     'Unrealized P&L':number(data.account.unrealized),'Cumulative fees':number(data.account.fees),
     'Cumulative slippage':number(data.account.slippage),'Cumulative spread cost':number(data.account.spread),
     'Funding P&L':number(data.account.funding_pnl),'Virtual position':position?(position.side===1?'Long':'Short')+' · '+number(position.quantity):'—',
+    ...(unified?{'Unallocated wallet balance':number(data.account.unallocated_wallet_balance),
+      'Entry notional':number(data.account.entry_notional),
+      'Estimated remaining loss at stop':number(data.account.remaining_loss_at_stop),
+      'Unrealized return on margin':data.account.return_on_margin==null?'—':number(data.account.return_on_margin*100)+'%'}:{}),
     'Estimated margin':number(data.account.estimated_margin),'Entry fill':number(position?.fill),'Stop-loss':number(position?.stop),'Take-profit':position?.partial?'Partial filled':number(position?.target),
     'Last market-data update':timestamp(data.last_market_update,zone),'Worker heartbeat':timestamp(data.heartbeat,zone),
     'BingX contract':data.market_symbol ?? '—','Background service':data.service==='launchd'?'LaunchAgent':'Manual backend','Funding':data.funding_status,'Unverified funding minutes':data.funding_unverified_minutes,
@@ -471,7 +476,11 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
     {advanced && (view==='Strategy'||(view==='Workspace' && workspaceSettings)) && <>
       <p>Try Smart Hybrid in paper replay to compare protected market fills and cost-viable limits. Saved Gold policies take effect at the next UTC trading day after any open position closes.</p>
       <div className="fields">{Object.entries(settings).filter(([key])=>!unified || !['sessions','news_blackouts','symbol','timezone','observation_start','profile_start','profile_end','signal_end','trend_bps','allow_same_candle','confirmation_closes'].includes(key)).filter(([key])=>!isNY || !['trend_bps','allow_same_candle','confirmation_closes','atr_buffer'].includes(key)).map(([key,value])=><label key={key}>{labels[key] ?? key.replaceAll('_',' ')}
-        {key.endsWith('_execution')?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:e.target.value})}>
+        {key==='max_margin_usdt'?<input type="number" min="0.01" step="any" value={value===null?'':String(value)}
+          onChange={e=>setDraft({...settings,[key]:e.target.value===''?null:e.target.valueAsNumber})}/>
+        :key==='confirmation_minutes'?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:Number(e.target.value)})}>
+          {[1,5,15].map(minutes=><option key={minutes} value={minutes}>{minutes} min</option>)}
+        </select>:key.endsWith('_execution')?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:e.target.value})}>
           {['LEGACY','LIMIT','MARKET','SMART_HYBRID'].map(policy=><option key={policy}>{policy}</option>)}
         </select>:key==='profile_variant'?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:e.target.value})}>
           <option value="opening_range">Completed opening range</option><option value="previous_session">Previous completed session</option>
@@ -479,7 +488,7 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
           <option value="ohlcv_estimated">OHLCV estimated</option><option value="trade_level">Require complete trades</option>
         </select>:typeof value==='boolean'?<input type="checkbox" checked={value} onChange={e=>setDraft({...settings,[key]:e.target.checked})}/>
           :<input type={typeof value==='number'?'number':['observation_start','profile_start','profile_end','signal_end'].includes(key)?'time':'text'}
-            step={typeof value==='number'?'any':undefined} value={value} onChange={e=>setDraft({...settings,[key]:typeof value==='number'?e.target.valueAsNumber:e.target.value})}/>}
+            step={typeof value==='number'?'any':undefined} value={value??''} onChange={e=>setDraft({...settings,[key]:typeof value==='number'?e.target.valueAsNumber:e.target.value})}/>}
       </label>)}</div>
       <button disabled={busy || !draft} onClick={()=>void save(settings,data.enabled)}>Save Gold settings</button>
     </>}
@@ -512,6 +521,10 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
         <option value="">Saved strategy policies</option>{['LEGACY','LIMIT','MARKET','SMART_HYBRID'].map(policy=><option key={policy}>{policy}</option>)}
       </select></label>}
       <details><summary>Advanced validation</summary>
+        {unified&&<label>Follow-through confirmation <select value={confirmationMinutes} onChange={event=>setConfirmationMinutes(event.target.value)}>
+          <option value="">Saved strategy setting</option>
+          {[1,5,15].map(minutes=><option key={minutes} value={minutes}>{minutes} min</option>)}
+        </select></label>}
         <label><input type="checkbox" checked={range.holdout} onChange={e=>setRange({...range,holdout:e.target.checked})}/>
           Evaluate from the final third of complete {unified?'UTC days':'strategy windows'}</label>
         <p>Runs saved parameters on the tail of the range. Earlier data is excluded from the evaluated run, and no parameters are fitted.</p>
