@@ -599,6 +599,8 @@ class NotificationService:
 
 
 def paper_notice(table, row):
+    if table == "unified_gold_event" and row.get("execution_eligible") is False:
+        return None
     gold = table in ("gold_event", "ny_gold_event", "unified_gold_event")
     if not gold and (len(row.get("targets", ())) == 4 or row.get("portfolio_id") == "gg_shot"):
         return None

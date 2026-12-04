@@ -106,7 +106,7 @@ class GoldRuntime:
     def effective_config(self, stamp):
         if self.checkpoint.get("config"):
             prior = self.config_class(**self.checkpoint["config"])
-            if (self.checkpoint.get("position")
+            if (self.portfolio == GOLD_UNIFIED or self.checkpoint.get("position")
                     or self.checkpoint["session"] == prior.local(stamp - 1).date().isoformat()):
                 return prior
         return self.config
@@ -135,8 +135,7 @@ class GoldRuntime:
         same_day = self.checkpoint.get("session") == day.isoformat()
         start = cursor if position else max(bounds[0], cursor, self.seek)
         if self.portfolio == GOLD_UNIFIED and not position:
-            active = [w["start"] for w in config.windows(stamp) if w["enabled"] and not w["closed"]
-                      and w["start"] <= stamp and bounds[0] < w["end"]]
+            active = [w["start"] for w in config.active_market_sessions(stamp) if bounds[0] < w["end"]]
             start = max(cursor, self.seek, min([bounds[0], *active]))
         width = config.candle_interval
         last_closed = stamp // width * width
@@ -186,6 +185,8 @@ class GoldRuntime:
             # its state and events together before any next reconciliation.
             state = json.loads(json.dumps(self.checkpoint))
             state["generation"] = self.generation
+            if self.portfolio == GOLD_UNIFIED:
+                config = self.effective_config(candle.end) if state.get("position") else self.config
             try:
                 candle_bounds = config.bounds(config.local(candle.start).date())
             except ValueError:
@@ -206,6 +207,7 @@ class GoldRuntime:
             quote_now = int(stamp + (monotonic() - fetched_at) * 1000)
             confirmation_due = any(
                 (session.get("pending") or {}).get("expires") == candle.end
+                and config.session_execution_enabled((session.get("window") or {}).get("name"))
                 for session in state.get("gold_sessions", {}).values()
             )
             if eligible and self.portfolio == GOLD_UNIFIED and confirmation_due:
@@ -237,11 +239,14 @@ class GoldRuntime:
                 ):
                     event["active_sessions"], _ = self.notification_profiles(config, state, event["time"] + 1)
                     event["signal_family"] = config.signal_family
+                    event["session_execution_enabled"] = (
+                        config.session_execution_enabled(event.get("session_name"))
+                        and not getattr(config, "observation_only", False))
                 event["symbol"] = config.symbol
                 event["portfolio_id"] = self.portfolio
                 if terms := state.get("notification_contract"):
                     event["price_precision"] = terms["price_precision"]
-                if (self.portfolio == GOLD_UNIFIED and event["kind"] in ("Stop", "Target", "Partial", "Early exit")
+                if (self.portfolio == GOLD_UNIFIED and event["kind"] in ("Stop", "Target", "Partial", "Early exit", "Liquidation")
                         and stamp - candle.end > 30_000):
                     event["modeled_recovery"] = True
             self.paper.commit(state, events, candle=candle)
@@ -288,8 +293,7 @@ class GoldRuntime:
 
     @staticmethod
     def notification_profiles(config, state, stamp):
-        active = [w for w in config.windows(stamp - 1) if w["enabled"] and not w["closed"]
-                  and w["start"] <= stamp - 1 < w["end"]]
+        active = config.active_market_sessions(stamp - 1)
         sessions = state.get("gold_sessions", {})
         profiles, unavailable = [], False
         for window in active:
@@ -300,7 +304,8 @@ class GoldRuntime:
             unavailable |= missing
             profiles.append(dict(name=window["name"], local_date=window["local_date"], levels=profile,
                                  status="Unavailable" if missing else "Finalized" if profile else "Developing",
-                                 reference=progress.get("previous_chronological")))
+                                 reference=progress.get("previous_chronological"),
+                                 execution_enabled=config.session_execution_enabled(window["name"]) and not getattr(config, "observation_only", False)))
         return profiles, unavailable
 
     async def previous_profile(self, config, day, now):
@@ -343,7 +348,7 @@ class GoldRuntime:
         if self.portfolio == GOLD_UNIFIED:
             event.update(entry_fill=position["fill"], stop=position["stop"], target=position["target"],
                          diagnostics=position.get("entry_diagnostics"))
-            event.update({key:position[key] for key in ("session_id", "session_name", "family")
+            event.update({key:position[key] for key in ("session_id", "session_name", "session_local_date", "family", "configuration_revision", "preset_id", "preset_revision")
                           if key in position})
         self.paper.commit(state, [event])
         self.checkpoint = state
@@ -426,13 +431,13 @@ class GoldRuntime:
         local = config.local(now)
         calendar = SessionCalendar(config).schedule(now)
         if self.portfolio == GOLD_UNIFIED:
-            windows = config.windows(now)
+            windows = config.all_session_windows(now)
             tracked = self.checkpoint.get("gold_sessions", {})
             profiles = self.checkpoint.get("gold_references", [])
             visible = []
             signals, by_family = {}, {}
             for event in events:
-                if event["kind"] == "Confirmed" and event.get("session_id"):
+                if event["kind"] in ("Confirmed", "Monitoring only") and event.get("session_id"):
                     key = event["session_id"]
                     signals.setdefault(key, event)
                     by_family.setdefault(key, {}).setdefault(event.get("family"), event)
@@ -455,17 +460,34 @@ class GoldRuntime:
                          "Signal monitoring" if progress.get("levels") else "Profile building")
                 completed = [ref for ref in profiles if ref["end"] <= window["start"]]
                 same = next((ref for ref in reversed(completed) if ref["name"] == window["name"]), None)
-                visible.append(dict(window, active=window["start"] <= now < window["end"] and window["enabled"] and not window["closed"], phase=phase, levels=progress.get("levels") if progress.get("valid") else None, previous_same=same,
+                execution_enabled = (self.enabled and not self.scanner.stop and not getattr(config, "observation_only", False)
+                                     and window["enabled"] and not window["closed"]
+                                     and config.session_execution_enabled(window["name"]))
+                visible.append(dict(window, execution_enabled=execution_enabled, active=window["start"] <= now < window["end"] and window["enabled"] and not window["closed"], phase=phase, levels=progress.get("levels") if progress.get("valid") else None, previous_same=same,
                                     latest_signal=signals.get(window["id"]), latest_by_family=by_family.get(window["id"], {}),
                                     developing=progress.get("developing") if progress.get("valid") else None, developing_at=progress.get("developing_at"), previous_chronological=max(
                                         completed, key=lambda ref: ref["end"], default=None)))
             future = [w for w in windows if w["enabled"] and not w["closed"]]
-            active = [w for w in future if w["start"] <= now < w["end"]]
-            next_evaluation = min((max(w["freeze"] + 5*MINUTE, (now//(5*MINUTE)+1)*5*MINUTE)
-                                   for w in active if max(w["freeze"]+5*MINUTE, (now//(5*MINUTE)+1)*5*MINUTE)<w["end"]), default=None)
+            active = config.active_market_sessions(now)
+            execution = config.execution_windows(now) if self.enabled and not self.scanner.stop and not getattr(config, "observation_only", False) else []
+            def next_evaluation(windows):
+                times = []
+                for window in windows:
+                    instance = tracked.get(window["id"], {})
+                    if instance.get("valid") is False:
+                        continue
+                    pending = (instance.get("pending") or {}).get("expires")
+                    strategy = config.session_configurations.get(window["name"], config)
+                    first = max(window["freeze"] + MINUTE, now + 1)
+                    scan = ((first + 15*MINUTE - 1)//(15*MINUTE))*(15*MINUTE)
+                    for stamp in (pending, scan + strategy.confirmation_minutes*MINUTE):
+                        if stamp is not None and now < stamp < window["end"]:
+                            times.append(stamp)
+                return min(times, default=None)
             calendar.update(current_session=", ".join(w["name"] for w in active) or "No active session",
                             active_sessions=active, next_close=min((w["end"] for w in active), default=None),
-                            next_evaluation=next_evaluation, skipped=None, sessions=visible,
+                            next_evaluation=next_evaluation(future), next_trade_evaluation=next_evaluation(execution),
+                            active_execution_sessions=[w for w in active if w in execution], skipped=None, sessions=visible,
                             next_observation=min((w["start"] for w in future if w["start"] >= now), default=None),
                             next_profile=min((w["freeze"] for w in future if w["freeze"] >= now), default=None),
                             next_signal=min((w["freeze"] for w in future if w["freeze"] >= now), default=None))
@@ -557,7 +579,10 @@ class GoldRuntime:
                 if key:
                     bucket[key] += 1
                 bucket["pnl"] += event.get("pnl", 0.)
-            diagnostics = dict(session_activity=list(counts.values()))
+            diagnostics = dict(session_activity=list(counts.values()),
+                configuration_revision=config.configuration_revision,
+                pending_configuration_revision=(self.config.configuration_revision if self.config != config else None),
+                pending_activation_waiting_for_position=bool(self.config != config and state.get("position")))
         return dict(**diagnostics, identifier=self.portfolio, timeframe=config.native_interval,
                     interpretation=("Four session calendars · breakout and reversal" if self.portfolio == GOLD_UNIFIED else
                                     "Morning sweep and reversal" if config.morning_reversal else

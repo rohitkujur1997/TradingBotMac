@@ -1,4 +1,5 @@
 """Closed-minute Asian session signals. No market transport or execution dependencies."""
+from contextvars import ContextVar
 from datetime import date, datetime, time, timezone
 from typing import ClassVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -99,7 +100,18 @@ class GoldConfig(BaseModel):
         return update_signal(state, candle, self)
 
 
+profile_cache = ContextVar("gold_research_profile_cache", default=None)
+
+
 def volume_profile(candles, start, end, config):
+    cache = profile_cache.get()
+    if cache is None:
+        return _volume_profile(candles, start, end, config)
+    return dict(cache(tuple(candles), start, end, config.candle_interval, config.profile_mode,
+                      config.bins, config.value_area))
+
+
+def _volume_profile(candles, start, end, config):
     """Spread each candle's volume uniformly over its high–low range."""
     if config.profile_mode == "trade_level":
         raise ValueError("Verified complete trade-level history is unavailable")

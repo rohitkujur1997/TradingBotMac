@@ -22,7 +22,7 @@ UTC = int(datetime(2026, 11, 30, 12, tzinfo=timezone.utc).timestamp()*1000)
 def test_session_direction_confirmation_and_exit_matrix(name, family, side, confirmation, monkeypatch):
     config = UnifiedGoldConfig(fee_bps=0, slippage_bps=0, spread_bps=0,
                                confirmation_minutes=confirmation, starting_balance=400, max_margin_usdt=10)
-    window = next(w for w in config.windows(UTC) if w["name"] == name and w["local_date"] == "2026-11-30")
+    window = next(w for w in config.all_session_windows(UTC) if w["name"] == name and w["local_date"] == "2026-11-30")
     trigger = window["freeze"] + 15 * MINUTE
     initial = 100 + side * (12 if family == "breakout" else -9)
     subsequent = initial + side
@@ -95,7 +95,7 @@ def test_flat_restart_backfills_session_opening_across_utc_midnight(monkeypatch,
 
     now = int(datetime(2026, 12, 1, 0, 10, 1, tzinfo=timezone.utc).timestamp()*1000)
     config = UnifiedGoldConfig(sessions=(SessionWindow(name="New York", opens=time(18), closes=time(3)),))
-    window = next(w for w in config.windows(now) if w["start"] < now < w["end"])
+    window = next(w for w in config.all_session_windows(now) if w["start"] < now < w["end"])
     old_cursor = window["start"] - 15*MINUTE
     calls, notices = [], []
     class Exchange:
@@ -131,6 +131,17 @@ def test_flat_restart_backfills_session_opening_across_utc_midnight(monkeypatch,
         assert [event["kind"] for event in worker.paper.events()].count("Profile frozen") == 1
         assert len(notices) == 1 and notices[0]["active_sessions"][0]["status"] == "Finalized"
 
+        # A saved edit activates on the next completed candle in the same UTC day.
+        worker.apply(config.model_copy(update={"leverage": 15}), True)
+        assert worker.effective_config(now).leverage == 1
+        asyncio.run(worker.reconcile())
+        assert worker.effective_config(now).leverage == 1
+        now += MINUTE
+        asyncio.run(worker.reconcile())
+        assert worker.effective_config(now).leverage == 15
+        assert [event["kind"] for event in worker.paper.events()].count("Profile frozen") == 1
+
+
 
 @pytest.mark.parametrize("side", (1, -1))
 def test_recovery_candle_stop_precedes_target_and_prefill_funding_is_ignored(side):
@@ -160,7 +171,7 @@ def test_overlap_and_history_keep_independent_point_in_time_profiles(monkeypatch
     with TestClient(app, base_url="http://localhost") as client:
         worker = app.state.unified
         config = worker.config
-        windows = {w["name"]:w for w in config.windows(now) if w["start"]<=now<w["end"]}
+        windows = {w["name"]:w for w in config.all_session_windows(now) if w["start"]<=now<w["end"]}
         assert set(windows) == {"London", "New York"}
         worker.checkpoint["gold_sessions"] = {
             w["id"]:dict(valid=True, levels=dict(vah=110+index, val=90+index, poc=100+index))
@@ -187,3 +198,88 @@ def test_overlap_and_history_keep_independent_point_in_time_profiles(monkeypatch
     with TestClient(app, base_url="http://localhost") as client:
         result = client.get("/api/gold/unified/history/detail", params={"id":"signal-0-0"})
         assert result.status_code == 200 and result.json()[0]["kind"] == "Confirmed"
+
+
+@pytest.mark.parametrize("session_filter", ["all", "New York"])
+def test_session_filter_keeps_four_cards_and_independent_profiles(monkeypatch, tmp_path, session_filter):
+    from fastapi.testclient import TestClient
+    from binocular import gold_runtime
+    from binocular.api import app
+
+    now = int(datetime(2026, 12, 1, 2, tzinfo=timezone.utc).timestamp()*1000)
+    monkeypatch.setenv("BINOCULAR_DB", str(tmp_path/"four-sessions.sqlite"))
+    monkeypatch.setattr(gold_runtime, "time", lambda: now/1000)
+    with TestClient(app, base_url="http://localhost") as client:
+        worker = app.state.unified
+        worker.config = UnifiedGoldConfig(session_filter=session_filter)
+        worker.enabled = True
+        active = worker.config.active_market_sessions(now)
+        assert {window["name"] for window in active} == {"Sydney","Tokyo"}
+        worker.checkpoint["gold_sessions"] = {
+            window["id"]:dict(valid=True,levels=dict(vah=110+i,val=90+i,poc=100+i))
+            for i,window in enumerate(active)
+        }
+        state = client.get("/api/gold/unified").json()
+        cards = {card["name"]:card for card in state["calendar"]["sessions"]}
+        assert set(cards) == {"Sydney","Tokyo","London","New York"}
+        assert cards["Sydney"]["levels"] != cards["Tokyo"]["levels"]
+        expected = {"Sydney","Tokyo","London","New York"} if session_filter=="all" else {"New York"}
+        assert {name for name,card in cards.items() if card["execution_enabled"]} == expected
+        profiles, unavailable = worker.notification_profiles(worker.config,worker.checkpoint,now)
+        assert not unavailable and len(profiles)==2
+        assert all(item["execution_enabled"] == (session_filter=="all") for item in profiles)
+        if session_filter=="New York":
+            assert not state["calendar"]["active_execution_sessions"]
+            assert state["calendar"]["next_evaluation"] < state["calendar"]["next_trade_evaluation"]
+
+
+def test_monitoring_only_confirmation_cannot_block_eligible_trade(monkeypatch):
+    now = int(datetime(2026, 11, 30, 16, 52, tzinfo=timezone.utc).timestamp()*1000)
+    config = UnifiedGoldConfig(session_filter="New York")
+    active = config.active_market_sessions(now)
+    def confirm(_config, session, recent, candle, ranges):
+        side = 1 if session["window"]["name"]=="New York" else -1
+        return dict(side=side, family="breakout", stop=100-side, target=100+2*side, boundary=100)
+    monkeypatch.setattr(UnifiedGoldConfig,"confirm",confirm)
+    checkpoint = {"ranges":[1.0]*14, "gold_sessions":{
+        window["id"]:dict(window=window,valid=True,bars=[],levels=dict(vah=110,val=90,poc=100))
+        for window in active
+    }}
+    events, signal = config.evaluate(checkpoint,Candle(now,MINUTE,100,101,99,100,1),True)
+    assert signal["session_name"]=="New York"
+    monitoring, = [event for event in events if event["kind"]=="Monitoring only"]
+    assert monitoring["session_name"]=="London" and monitoring["reason_code"]=="SESSION_EXECUTION_DISABLED"
+    assert paper_notice("unified_gold_event",monitoring) is None
+    assert not any(event["kind"]=="Entry skipped" for event in events)
+
+
+def test_historical_execution_rechecks_excluded_session_without_reserving_risk(monkeypatch):
+    now = int(datetime(2026, 11, 30, 16, 52, tzinfo=timezone.utc).timestamp()*1000)
+    config = UnifiedGoldConfig(session_filter="New York")
+    london = next(window for window in config.active_market_sessions(now) if window["name"]=="London")
+    monkeypatch.setattr(UnifiedGoldConfig,"evaluate",lambda *args:([],None))
+    signal=dict(side=1, family="breakout", stop=99, target=102, session_id=london["id"],session_name="London")
+    state=dict(cursor=now,replay_market_entry=(signal,100,now))
+    events=GoldPaper.step(state,Candle(now,MINUTE,100,101,99,100,1),
+                          config.bounds(config.local(now).date()),config,contract=TERMS,historical=True)
+    assert [event.get("reason_code") for event in events] == ["SESSION_EXECUTION_DISABLED"]
+    assert state["trades"]==0 and state["realized"]==0 and not state.get("position")
+    assert not state.get("replay_market_entry")
+
+
+def test_profiles_build_from_candles_for_sessions_excluded_from_trading():
+    now = int(datetime(2026, 12, 1, 2, tzinfo=timezone.utc).timestamp()*1000)
+    config = UnifiedGoldConfig(session_filter="New York")
+    sessions = {window["name"]:window for window in config.active_market_sessions(now)}
+    state = {"ranges":[1.0]*config.atr_period}
+    events = []
+    for stamp in range(sessions["Sydney"]["start"],now,MINUTE):
+        price = 100 if stamp < sessions["Tokyo"]["start"] else 200
+        output, selected = config.evaluate(state,Candle(stamp,MINUTE,price,price+1,price-1,price,10),True)
+        events.extend(output)
+        assert selected is None
+    frozen = {event["session_name"]:event for event in events if event["kind"]=="Profile frozen"}
+    assert set(frozen)=={"Sydney","Tokyo"}
+    assert frozen["Sydney"]["vah"] < frozen["Tokyo"]["val"]
+    assert state["gold_sessions"][sessions["Sydney"]["id"]]["levels"]["poc"]==frozen["Sydney"]["poc"]
+    assert state["gold_sessions"][sessions["Tokyo"]["id"]]["levels"]["poc"]==frozen["Tokyo"]["poc"]

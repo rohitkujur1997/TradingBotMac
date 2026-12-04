@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import asdict
 from hashlib import sha256
 from datetime import datetime, timezone
+from pathlib import Path
 import json
 import ssl
 
@@ -14,10 +15,11 @@ from binocular.domain import aggregate
 from binocular.gold import GoldConfig, MINUTE
 from binocular.gold_ny import NewYorkConfig
 from binocular.gold_runtime import minutes
+from binocular.gold_presets import PresetPayload
 from binocular.gold_unified import DAY, UnifiedGoldConfig, instrument_terms
 from binocular.replay import replay_gold
 
-async def run(start, end):
+async def run(start, end, preset=None):
     async with httpx.AsyncClient(timeout=12, verify=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)) as client:
         exchange = PublicBingX(client)
         now = await exchange.time()
@@ -36,12 +38,15 @@ async def run(start, end):
             print("funding unavailable", str(error), flush=True)
             funding = ()
         print("funding records", len(funding), flush=True)
-    config = UnifiedGoldConfig()
+    config = preset.config if preset else UnifiedGoldConfig()
     cases = [("Asian baseline", GoldConfig(symbol=GOLD_CONTRACT), bars),
              ("NY baseline", NewYorkConfig(symbol=GOLD_CONTRACT), aggregate(bars, 15*MINUTE, end)),
              ("Unified", config, bars), ("Final two UTC days", config, bars)]
-    cases.extend((f"{window.name} {family}", config.model_copy(update={"session_filter":window.name,"signal_family":family}), bars)
-                 for window in config.sessions for family in ("breakout","reversal"))
+    if preset:
+        cases = [("Exported Gold strategy (shared wallet)", config, bars)]
+    else:
+        cases.extend((f"{window.name} {family}", config.model_copy(update={"session_filter":window.name,"signal_family":family}), bars)
+                     for window in config.sessions for family in ("breakout","reversal"))
     for label, cfg, rows in cases:
         result = replay_gold(rows, cfg, start=max(start, end - 2 * DAY) if label.startswith("Final") else start,
                              end=end, funding=funding, contract=terms)
@@ -53,11 +58,19 @@ def main():
                         default="2026-11-23", help="Inclusive UTC date")
     parser.add_argument("--end", type=lambda value: datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc),
                         default="2026-11-30", help="Exclusive UTC date")
+    parser.add_argument("--preset", type=Path, help="Replay a Gold Strategy Library JSON export")
     args = parser.parse_args()
     start, end = (int(value.timestamp() * 1000) for value in (args.start, args.end))
     if not 0 < end - start <= 7 * DAY:
         parser.error("Choose one to seven UTC days")
-    asyncio.run(run(start, end))
+    preset = None
+    if args.preset:
+        try:
+            data = json.loads(args.preset.read_text())
+            preset = PresetPayload.model_validate(data.get("payload", data))
+        except (OSError, ValueError, AttributeError) as error:
+            parser.error(f"Invalid preset export: {error}")
+    asyncio.run(run(start, end, preset))
 
 
 if __name__ == "__main__":

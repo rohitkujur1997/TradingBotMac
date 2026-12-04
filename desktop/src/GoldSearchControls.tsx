@@ -52,7 +52,7 @@ export function GoldSearchControls({search,onChange,size,error}:{search:GoldSear
       value={search.minimum_trades} onChange={e=>onChange({...search,minimum_trades:+e.target.value})}/></label>
     <label><input type="checkbox" checked={search.walk_forward} onChange={e=>onChange({...search,walk_forward:e.target.checked})}/> Audit fixed training selection in two forward windows</label>
     </details>
-    {size&&size.total>GOLD_SEARCH_LIMIT&&<p role="status">Full grid limit is {GOLD_SEARCH_LIMIT} configurations. Reduce the selected axes or use Advanced.</p>}
+    {search.mode==='grid'&&<p>Full Grid evaluates every effective configuration. Large jobs can be paused by cancelling and resumed later.</p>}
     {search.axes.session_filter&&<p>Single-session choices run independently. The all-session choice shares one wallet across sessions.</p>}
     {error&&!invalidBudget&&<p role="alert">{error}</p>}
   </section>

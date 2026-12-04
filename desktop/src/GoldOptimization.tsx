@@ -1,4 +1,6 @@
-import {GOLD_SEARCH_LIMIT,leaderboardPage,resultParameters,trainingRanks,validGoldSearchBudget} from './goldResearchResults'
+import {GoldConsensus} from './GoldConsensus'
+import {SaveGoldPreset,type GoldPreset} from './GoldPresets'
+import {leaderboardPage,resultParameters,trainingRanks,validGoldSearchBudget} from './goldResearchResults'
 import {TerminalDialog} from './TerminalDialog'
 import {GoldPerformance,type GoldPerformanceGroup} from './GoldPerformance'
 import {GoldSearchControls,defaultGoldSearch,type SearchSize} from './GoldSearchControls'
@@ -20,9 +22,9 @@ type Metrics = {
   direction:{side:number;trades:number;net:number}[];warnings:Record<string,number>;rejection_reasons:Record<string,number>;
   paired_vs_all_off:{matched:number;profitable:number;losing:number;net:number}
 }
-type Result = {id:number;filters:Filters;parameters?:Record<string,Parameter>;train:Metrics;validation:Metrics;test:Metrics}
+type Result = {id:number;training_rank?:number;filters:Filters;parameters?:Record<string,Parameter>;train:Metrics;validation:Metrics;test:Metrics}
 type SavedRun = {id:string;created:number;status:string;start:number;end:number}
-type Run = SavedRun & {split:number;config?:Record<string,unknown>;total?:number;selected?:number;search?:{minimum_trades:number};test_start?:number;walk_forward?:{configuration:number;folds:{start:number;end:number;net:number;drawdown:number;closed:number;blocked:string|null}[]};error?:string;coverage?:Record<Period,{available:number;expected:number}>;results:Result[]}
+type Run = SavedRun & {split:number;completed?:number;config?:Record<string,unknown>;total?:number;selected?:number;search?:{minimum_trades:number;mode?:string};test_start?:number;walk_forward?:{configuration:number;folds:{start:number;end:number;net:number;drawdown:number;closed:number;blocked:string|null}[]};error?:string;coverage?:Record<Period,{available:number;expected:number}>;results:Result[]}
 type Detail = {rows:HistoricalCandle[];run:VisualRun;market:string;start:number;initial:number}
 type Options = {start:number;end:number;capital:number;session:string;family:string;confirmation_minutes?:number}
 type Sizing = {sizing_mode:string;fixed_margin_usdt:number;equity_sizing_fraction:number;leverage:number;margin_mode:string;risk_fraction:number;max_margin_usdt:number|null}
@@ -100,7 +102,8 @@ function ComparisonCharts({rows,period,legend}:{rows:Result[];period:Period;lege
   </>
 }
 
-export function GoldOptimization({request,options,config,onApplied,savedMode,historical,sessions,balance,setup,advancedFields,customDates}:{
+export function GoldOptimization({request,options,config,onApplied,savedMode,historical,sessions,balance,setup,advancedFields,customDates,preset,onSaved,onLoadResult}:{
+  preset?:GoldPreset;onSaved:(item:GoldPreset)=>void;onLoadResult:(run:string,id:number)=>void;
   request:Request;options:Options;config:Record<string,unknown>;onApplied:(filters:Record<string,Parameter>)=>void;savedMode:boolean;
   historical:ReactNode;sessions:ReactNode;balance:ReactNode;setup:ReactNode;advancedFields:ReactNode;customDates:boolean;
 }) {
@@ -109,6 +112,9 @@ export function GoldOptimization({request,options,config,onApplied,savedMode,his
   const [searchError,setSearchError]=useState('')
   const [confirmLarge,setConfirmLarge]=useState(false)
   const [approval,setApproval]=useState<{row:Result;current:Record<string,Parameter>;selected:string[]}>()
+  const [saveResult,setSaveResult]=useState<Result>()
+  const [consensus,setConsensus]=useState(false)
+  const [gridPage,setGridPage]=useState<{total:number;results:Result[]}>()
   const [run,setRun]=useState<Run>()
   const [saved,setSaved]=useState<SavedRun[]>([])
   const [error,setError]=useState('')
@@ -147,22 +153,34 @@ export function GoldOptimization({request,options,config,onApplied,savedMode,his
       .catch(error=>{if(!controller.signal.aborted){setError(String(error));setRun({...run})}}),1000)
     return ()=>{controller.abort();window.clearTimeout(timer)}
   },[request,run,running])
+  const remote=run?.search?.mode==='grid'
+  const presetInput=preset?{preset_id:preset.id,preset_revision:preset.revision}:{}
+  useEffect(()=>{
+    if(!remote||!run||consensus)return
+    const controller=new AbortController()
+    setGridPage(undefined)
+    void request<{total:number;results:Result[]}>(`${endpoint}/${run.id}/leaderboard?page=${page}&size=${pageSize}&positive_only=${positiveOnly}`,'POST',
+      {period,metric:sort.key,descending:sort.descending},controller.signal)
+      .then(value=>{if(!controller.signal.aborted)setGridPage(value)})
+      .catch(error=>{if(!controller.signal.aborted)setError(String(error))})
+    return ()=>controller.abort()
+  },[request,remote,run,period,page,pageSize,positiveOnly,sort,consensus])
   const invalidBudget=search.mode==='advanced'&&!validGoldSearchBudget(search.budget)
   const requestBudget=search.mode==='advanced'?search.budget:defaultGoldSearch.budget
   useEffect(()=>{
     if(search.mode==='quick'||savedMode||invalidBudget)return
     const controller=new AbortController()
-    const timer=window.setTimeout(()=>void request<SearchSize>(endpoint+'/preview','POST',{...options,...sizing,search:{...search,budget:requestBudget}},controller.signal)
+    const timer=window.setTimeout(()=>void request<SearchSize>(endpoint+'/preview','POST',{...options,...sizing,...presetInput,search:{...search,budget:requestBudget}},controller.signal)
       .then(value=>{if(!controller.signal.aborted){setSize(value);setSearchError('')}})
       .catch(error=>{if(!controller.signal.aborted){setSize(undefined);setSearchError(String(error))}}),250)
     return ()=>{controller.abort();window.clearTimeout(timer)}
-  },[request,search,savedMode,invalidBudget,requestBudget,options.start,options.end,options.capital,options.session,options.family,options.confirmation_minutes,sizing])
+  },[request,search,savedMode,invalidBudget,requestBudget,preset,options.start,options.end,options.capital,options.session,options.family,options.confirmation_minutes,sizing])
   async function start(confirmed=false){
     if(invalidBudget)return
     if(search.mode!=='quick'&&(size?.total??0)>=200&&!confirmed){setConfirmLarge(true);return}
     setConfirmLarge(false);setPeriod('train');setPage(1)
     setBusy(true);setError('');setDetail(undefined)
-    try {setRun(await request<Run>(endpoint,'POST',{...options,...sizing,search:{...search,budget:requestBudget,confirmed_large_job:confirmed}}))}
+    try {setRun(await request<Run>(endpoint,'POST',{...options,...sizing,...presetInput,search:{...search,budget:requestBudget,confirmed_large_job:confirmed}}))}
     catch(error){setError(String(error))}finally{setBusy(false)}
   }
   async function inspect(row:Result){
@@ -202,7 +220,10 @@ export function GoldOptimization({request,options,config,onApplied,savedMode,his
     const x=a[period][sort.key],y=b[period][sort.key]
     return x==null?(y==null?a.id-b.id:1):y==null?-1:(sort.descending?y-x:x-y)||a.id-b.id
   })
-  const pagination=leaderboardPage(ordered,page,pageSize)
+  const pageTotal=remote?gridPage?.total??0:ordered.length
+  const pagination=remote?{rows:gridPage?.results??[],page,count:Math.max(1,Math.ceil(pageTotal/pageSize)),
+    first:pageTotal?(page-1)*pageSize+1:0,last:Math.min(page*pageSize,pageTotal)}:leaderboardPage(ordered,page,pageSize)
+  const completed=run?.completed??allRows.length
   const parameterDetails=parameterRow&&resultParameters(run?.config,parameterRow.filters,parameterRow.parameters)
   const ranking=trainingRanks(allRows)
   const picks=(key:SortKey,which:Period,predicate:(m:Metrics)=>boolean,ascending=false)=>[...rows]
@@ -230,8 +251,12 @@ export function GoldOptimization({request,options,config,onApplied,savedMode,his
     const item=comparisons.get(key)??{count:0,net:0}
     comparisons.set(key,{count:item.count+1,net:item.net+row[period].net})
   }
-  const selectedResult=rows.find(row=>String(row.id)===analytics)??rows[0]
+  const analyzedRows=remote?pagination.rows:rows
+  const selectedResult=analyzedRows.find(row=>String(row.id)===analytics)??analyzedRows[0]
   return <section className="gold-optimization">
+    {saveResult&&run&&<SaveGoldPreset request={request} source={{run_id:run.id,result_id:saveResult.id}}
+      initialName={`Gold #${saveResult.id}`} subtitle={`#${saveResult.id} · Training ${amount(saveResult.train.net)} USDT · Validation ${amount(saveResult.validation.net)} USDT`}
+      onClose={()=>setSaveResult(undefined)} onSaved={onSaved}/>}
     {parameterRow&&parameterDetails&&<TerminalDialog title={`Parameters for configuration #${parameterRow.id}`}
       subtitle="Historical optimization result" onClose={()=>setParameterRow(undefined)}>
       <dl className="levels">{(['train','validation','test'] as const).map((phase,index)=>{
@@ -272,7 +297,7 @@ export function GoldOptimization({request,options,config,onApplied,savedMode,his
       <h2>Optimization configuration</h2>
       <GoldSearchControls search={search} onChange={value=>{setSize(undefined);setSearchError('');setSearch(value)}} size={size} error={searchError}/>
       <div className="research-fields">
-        {historical}{sessions}{balance}
+        {historical}{preset?<p>Using {preset.name} · revision {preset.revision}. The optimizer varies only the selected search parameters.</p>:<>{sessions}{balance}
         <label>Maximum margin per trade (USDT)<input type="number" min=".01" placeholder="Use fractional cap" value={sizing.max_margin_usdt??''}
           onChange={e=>setSizing({...sizing,max_margin_usdt:e.target.value===''?null:Number(e.target.value)})}/></label>
         <label>Position sizing<select value={sizing.sizing_mode} onChange={e=>setSizing({...sizing,sizing_mode:e.target.value})}>
@@ -284,93 +309,101 @@ export function GoldOptimization({request,options,config,onApplied,savedMode,his
           value={sizing.equity_sizing_fraction*100} onChange={e=>setSizing({...sizing,equity_sizing_fraction:+e.target.value/100})}/></label>}
         {setup}
         <label>Margin mode<select value={sizing.margin_mode} onChange={e=>setSizing({...sizing,margin_mode:e.target.value})}>
-          <option value="cross">Cross</option><option value="isolated">Isolated</option></select></label>
+          <option value="cross">Cross</option><option value="isolated">Isolated</option></select></label></>}
       </div>
-      <div className="research-leverage"><span>Leverage</span><div role="group" aria-label="Paper leverage">
-        {[...new Set([1,2,3,sizing.leverage])].sort((a,b)=>a-b).map(value=>
-          <button key={value} aria-pressed={sizing.leverage===value} onClick={()=>setSizing({...sizing,leverage:value})}>{value}×</button>)}
-      </div></div>
+      {!preset&&<label className="research-leverage">Paper leverage (×)
+        <input type="number" min="1" max="75" step="any" value={sizing.leverage}
+          onChange={e=>setSizing({...sizing,leverage:Number(e.target.value)})}/></label>}
       <details open={customDates||undefined} className="research-advanced"><summary>Dates and advanced settings</summary>
         <div className="research-fields">{advancedFields}
-          <label>Risk per entry (%)<input type="number" min=".01" max="1" step=".01" value={sizing.risk_fraction*100}
-            onChange={e=>setSizing({...sizing,risk_fraction:Number(e.target.value)/100})}/></label>
+          {!preset&&<label>Risk per entry (%)<input type="number" min=".01" max="1" step=".01" value={sizing.risk_fraction*100}
+            onChange={e=>setSizing({...sizing,risk_fraction:Number(e.target.value)/100})}/></label>}
         </div>
       </details>
       <div className="research-config-summary">
         <Metric label="Combinations" value={planned?.toLocaleString()??'—'}/>
-        <Metric label="Position notional cap" value={(Math.min(options.capital*Number(config.margin_fraction??.25),sizing.max_margin_usdt??Infinity,
+        {!preset&&<Metric label="Position notional cap" value={(Math.min(options.capital*Number(config.margin_fraction??.25),sizing.max_margin_usdt??Infinity,
           sizing.sizing_mode==='fixed_margin'?sizing.fixed_margin_usdt:
-          sizing.sizing_mode==='equity_fraction'?options.capital*sizing.equity_sizing_fraction:Infinity)*sizing.leverage).toLocaleString('en-IN')+' USDT'}/>
+          sizing.sizing_mode==='equity_fraction'?options.capital*sizing.equity_sizing_fraction:Infinity)*sizing.leverage).toLocaleString('en-IN')+' USDT'}/>}
       </div>
-      <button className="research-primary" disabled={busy||running||!validRange||planned==null||planned>GOLD_SEARCH_LIMIT||invalidBudget} onClick={()=>void start()}>{running?'Optimization in progress':search.mode==='quick'?'Run all 8 combinations':'Run optimization'}</button>
+      <button className="research-primary" disabled={busy||running||!validRange||planned==null||invalidBudget} onClick={()=>void start()}>{running?'Optimization in progress':search.mode==='quick'?'Run all 8 combinations':'Run optimization'}</button>
     </section>}
-    {running&&<div className="research-progress"><progress max={total} value={run?.status==='loading'?undefined:allRows.length} aria-label="Optimization progress"/>
+    {remote&&run&&['cancelled','interrupted','failed'].includes(run.status)&&
+      <button onClick={()=>void request<Run>(endpoint+'/'+run.id+'/resume','POST').then(setRun).catch(error=>setError(String(error)))}>Resume exhaustive run</button>}
+    {run&&<div className="terminal-tabs" role="group" aria-label="Research results">
+      <button aria-pressed={!consensus} onClick={()=>setConsensus(false)}>Leaderboard</button>
+      <button aria-pressed={consensus} onClick={()=>setConsensus(true)}>Consensus Analysis</button>
+    </div>}
+    {consensus&&run&&<GoldConsensus key={run.id} request={request} run={run.id} onSaved={onSaved}/>}
+    {running&&<div className="research-progress"><progress max={total} value={run?.status==='loading'?undefined:completed} aria-label="Optimization progress"/>
       <button onClick={()=>run&&void request<Run>(endpoint+'/'+run.id+'/cancel','POST',{}).then(setRun).catch(error=>setError(String(error)))}>Cancel</button></div>}
     {(error||run?.error)&&<p role="alert">{error||run?.error}</p>}
-    {run&&<p role="status">{run.status==='loading'?'Loading one shared history. ':''}Completed {allRows.length} of {total} configurations · {run.status}.
+    {run&&<p role="status">{run.status==='loading'?'Loading one shared history. ':''}Completed {completed} of {total} configurations · {run.status}.
       {' '}Train through {date(run.split)} IST, then validation with a fresh paper wallet. {running&&`Elapsed ${elapsed}s${eta==null?'':` · Estimated remaining ${eta}s`}`}</p>}
     {run?.coverage&&<p>Data coverage: {Object.entries(run.coverage).map(([name,c])=>`${name} ${c.available}/${c.expected}${c.available<c.expected?' (missing minutes)':''}`).join(' · ')}.</p>}
-    {!!rows.length&&<>
+    {!consensus&&(!!rows.length||!!completed)&&<>
       <div className="research-section-header"><h2>Optimization results</h2>
         <label>Period <select value={period} onChange={e=>{setPeriod(e.target.value as Period);setDetail(undefined);setPage(1)}}>
           <option value="train">Training</option><option value="validation">Validation</option>{run?.selected&&<option value="test">Untouched test</option>}</select></label>
       </div>
       <div className="research-metrics">
-        <Metric label="Highest net P&L" value={highest?amount(highest[period].net)+' USDT':'—'}
-          tone={highest?pnlClass(highest[period].net):undefined} detail={highest?'Combination #'+highest.id:undefined}/>
-        <Metric label="Lowest profitable drawdown" value={lowest?amount(lowest[period].drawdown)+' USDT':'—'}
-          detail={lowest?'Combination #'+lowest.id:'No profitable combination'}/>
-        <Metric label="Completed tests" value={allRows.length+' / '+total}/>
+        {!remote&&<Metric label="Highest net P&L" value={highest?amount(highest[period].net)+' USDT':'—'}
+          tone={highest?pnlClass(highest[period].net):undefined} detail={highest?'Combination #'+highest.id:undefined}/>}
+        {!remote&&<Metric label="Lowest profitable drawdown" value={lowest?amount(lowest[period].drawdown)+' USDT':'—'}
+          detail={lowest?'Combination #'+lowest.id:'No profitable combination'}/>}
+        <Metric label="Completed tests" value={completed+' / '+total}/>
       </div>
-      <ComparisonCharts rows={rows.filter(row=>selected.includes(row.id))} period={period} legend={<>
+      {!remote&&<ComparisonCharts rows={rows.filter(row=>selected.includes(row.id))} period={period} legend={<>
         <label>Compare configuration <select value="" onChange={e=>setSelected(old=>[...new Set([...old,Number(e.target.value)])].slice(-16))}>
           <option value="" disabled>Add equity series</option>{rows.filter(row=>!selected.includes(row.id)).map(row=><option key={row.id} value={row.id}>#{row.id}</option>)}
         </select></label>
         <div className="research-legend">{rows.filter(row=>selected.includes(row.id)).map(row=><label key={row.id} style={{color:palette[(row.id-1)%palette.length]}}>
           <input type="checkbox" checked={true}
             onChange={()=>setSelected(old=>old.includes(row.id)?old.filter(id=>id!==row.id):[...old,row.id])}/> #{row.id}</label>)}</div></>
-      }/>
+      }/>}
       <section className="research-card">
       <div className="research-section-header"><h2>Optimization leaderboard</h2>
         <div className="research-table-actions">
         <label><input type="checkbox" checked={positiveOnly} onChange={e=>{setPositiveOnly(e.target.checked);setPage(1)}}/> Profitable only</label>
         <label><input type="checkbox" checked={showMetrics} onChange={e=>setShowMetrics(e.target.checked)}/> All metrics</label>
-        <button onClick={()=>exportCsv('gold-filter-comparison.csv',allRows.flatMap(row=>(['train','validation','test'] as const).filter(phase=>row[phase]).map(phase=>({
+        {!remote&&<button onClick={()=>exportCsv('gold-filter-comparison.csv',allRows.flatMap(row=>(['train','validation','test'] as const).filter(phase=>row[phase]).map(phase=>({
           combination:row.id,period:phase,...(row.parameters??row.filters),...Object.fromEntries(columns.map(([key])=>[key,row[phase][key]])),
-        }))))}>Export CSV</button></div>
+        }))))}>Export CSV</button>}</div>
       </div>
       <div className="table-wrap gold-optimization-table"><table>
         <thead><tr><th>Training rank</th><th>ID</th>{labels.map(label=><th key={label}>{label}</th>)}
           {visibleColumns.map(([key,label])=><th key={key} aria-sort={sort.key===key?(sort.descending?'descending':'ascending'):'none'}>
             <button onClick={()=>{setSort({key,descending:sort.key!==key||!sort.descending});setPage(1)}}>{label}</button></th>)}
           <th>Validation net</th>{run?.test_start&&<th>Test net</th>}<th>Paper settings</th></tr></thead>
-        <tbody>{pagination.rows.map(row=><tr key={row.id}><td>{ranking.get(row.id)}</td>
-          <td><button disabled={busy} onClick={()=>void inspect(row)}>#{row.id}</button>
+        <tbody>{pagination.rows.map(row=><tr key={row.id}><td>{remote?row.training_rank:ranking.get(row.id)}</td>
+          <td><button disabled={busy} onClick={()=>void inspect(row)}>Replay #{row.id}</button>
             <button aria-label={`View parameters for configuration #${row.id}`} onClick={()=>setParameterRow(row)}>View parameters</button></td>
           {fields.map(key=><td key={key}><FilterState enabled={row.filters[key]}/></td>)}
           {visibleColumns.map(([key])=><td key={key} className={key==='net'?pnlClass(row[period].net):undefined}>{key==='net'?amount(row[period].net):display(key==='win_rate'&&row[period][key]!=null?row[period][key]*100:row[period][key])}{key==='win_rate'&&row[period][key]!=null?'%':''}</td>)}
           <td className={pnlClass(row.validation.net)}>{amount(row.validation.net)}</td>{run?.test_start&&<td>{row.test?amount(row.test.net):'—'}</td>}
-          <td><button disabled={run?.status!=='completed'||busy} onClick={()=>void apply(row)} title="Apply to Gold Paper Trading">Apply</button></td></tr>)}</tbody>
+          <td><button disabled={run?.status!=='completed'||busy} onClick={()=>void apply(row)} title="Apply to Gold Paper Trading">Apply</button>
+            <button onClick={()=>setSaveResult(row)}>Save as strategy</button>
+            <button onClick={()=>run&&onLoadResult(run.id,row.id)}>Load in backtest</button></td></tr>)}</tbody>
       </table></div>
-      {ordered.length===0&&<p>No configurations match the selected filters.</p>}
+      {pageTotal===0&&<p>No configurations match the selected filters.</p>}
       <div className="research-table-actions research-pagination" role="group" aria-label="Leaderboard pagination">
         <label>Rows per page <select value={pageSize} onChange={event=>{setPageSize(Number(event.target.value));setPage(1)}}>
           {[10,25,50].map(size=><option key={size}>{size}</option>)}
         </select></label>
         <button disabled={pagination.page===1} onClick={()=>setPage(pagination.page-1)}>Previous</button>
-        <span role="status">{pagination.first}–{pagination.last} of {ordered.length} · Page {pagination.page} of {pagination.count}</span>
+        <span role="status">{pagination.first}–{pagination.last} of {pageTotal} · Page {pagination.page} of {pagination.count}</span>
         <button disabled={pagination.page===pagination.count} onClick={()=>setPage(pagination.page+1)}>Next</button>
       </div>
-      <details className="research-advanced"><summary>Selection criteria</summary>
+      {!remote&&<details className="research-advanced"><summary>Selection criteria</summary>
         <p>Selections require at least {minimumTrades} closed trades and an unblocked period. Ranking uses training net P&L. Validation results never change training rank.</p>
         <dl className="levels">{choices.map(([label,id])=><div key={label}><dt>{label}</dt><dd>{id==null?'Insufficient qualifying results':'#'+id}</dd></div>)}</dl>
-      </details>
+      </details>}
       </section>
       {run?.selected&&<p role="status">Configuration #{run.selected} was selected on validation from the five training leaders. Only this configuration was evaluated on the untouched test.</p>}
       {run?.walk_forward&&<details className="research-card"><summary>Forward-window audit · #{run.walk_forward.configuration}</summary>
         {run.walk_forward.folds.map(fold=><p key={fold.start}>{date(fold.start)} to {date(fold.end)} IST · {fold.closed} closed · {amount(fold.net)} USDT net · {amount(fold.drawdown)} USDT drawdown {fold.blocked??''}</p>)}
       </details>}
-      {axis&&<details className="research-card"><summary>Parameter sensitivity</summary>
+      {!remote&&axis&&<details className="research-card"><summary>Parameter sensitivity</summary>
         <label>Parameter <select value={axis} onChange={e=>setSensitivity(e.target.value)}>{sensitivityKeys.map(key=>
           <option key={key} value={key}>{key.replaceAll('_',' ')}</option>)}</select></label>
         <p>Mean net P&amp;L across evaluated configurations. Other parameters vary within each group.</p>
@@ -379,7 +412,7 @@ export function GoldOptimization({request,options,config,onApplied,savedMode,his
       </details>}
       {selectedResult?.[period].breakdown?.length?<section className="gold-optimization">
         <label>Session analytics configuration <select value={selectedResult.id} onChange={e=>setAnalytics(e.target.value)}>
-          {rows.map(row=><option key={row.id} value={row.id}>#{row.id}</option>)}</select></label>
+          {analyzedRows.map(row=><option key={row.id} value={row.id}>#{row.id}</option>)}</select></label>
         <GoldPerformance groups={selectedResult[period].breakdown!} net={selectedResult[period].net}/>
       </section>:null}
     </>}

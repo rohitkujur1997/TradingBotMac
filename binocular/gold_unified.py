@@ -2,6 +2,9 @@
 from dataclasses import asdict
 from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
+from functools import cached_property
+from hashlib import sha256
+import json
 from typing import ClassVar, Literal
 from zoneinfo import ZoneInfo
 
@@ -14,6 +17,9 @@ from .gold import MINUTE, GoldConfig, volume_profile
 from .portfolio import GOLD_UNIFIED
 
 DAY = 1440 * MINUTE
+GOLD_MAX_PAPER_LEVERAGE = 75
+GOLD_LV1_NOTIONAL = 500_000
+GOLD_LV1_MAINTENANCE_RATE = 0.0005
 
 
 async def instrument_terms(exchange):
@@ -91,6 +97,20 @@ class SessionWindow(BaseModel):
                        enabled=self.enabled)
 
 
+SessionName = Literal["Sydney", "Tokyo", "London", "New York"]
+SESSION_STRATEGY_FIELDS = ("signal_family", "confirmation_minutes", "atr_period", "atr_buffer",
+                           "target_r", "bins", "value_area", "profile_mode", "partial_fraction",
+                           "trailing_atr", "break_even_r", "enforce_min_net_rr", "min_reward_risk",
+                           "require_positive_net_reward", "enforce_session_risk_limit", "max_trades")
+
+
+class SessionStrategy(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    preset_id: str
+    revision: int = Field(ge=1)
+    parameters: dict
+
+
 class UnifiedGoldConfig(GoldConfig):
     strategy_id: ClassVar[str] = GOLD_UNIFIED
     morning_reversal: ClassVar[bool] = False
@@ -107,7 +127,7 @@ class UnifiedGoldConfig(GoldConfig):
     # UTC millisecond intervals from a user-supplied economic calendar.
     news_blackouts: tuple[tuple[int, int], ...] = ()
     margin_mode: Literal["cross", "isolated"] = "cross"
-    leverage: float = Field(1, ge=1, le=3)
+    leverage: float = Field(1, ge=1, le=GOLD_MAX_PAPER_LEVERAGE)
     enforce_min_net_rr: bool = False
     enforce_session_risk_limit: bool = False
     require_positive_net_reward: bool = False
@@ -123,6 +143,7 @@ class UnifiedGoldConfig(GoldConfig):
     quote_age_ms: int = Field(5_000, ge=1, le=30_000)
     signal_family: Literal["both", "breakout", "reversal"] = "both"
     session_filter: Literal["all", "Sydney", "Tokyo", "London", "New York"] = "all"
+    session_strategies: dict[SessionName, SessionStrategy] = Field(default_factory=dict)
     sessions: tuple[SessionWindow, ...] = (
         SessionWindow(name="Sydney", opens=time(8), closes=time(17)),
         SessionWindow(name="Tokyo", opens=time(9), closes=time(18)),
@@ -145,15 +166,50 @@ class UnifiedGoldConfig(GoldConfig):
             raise ValueError("Session names must be unique")
         if any(start < 0 or start >= end for start, end in self.news_blackouts):
             raise ValueError("News blackout intervals must be ordered UTC milliseconds")
+        for selection in self.session_strategies.values():
+            if not selection.parameters.keys() <= set(SESSION_STRATEGY_FIELDS):
+                raise ValueError("Session presets can override strategy parameters only")
+            type(self).model_validate(self.model_dump() | selection.parameters | {"session_strategies": {}})
         return self
+
+    @cached_property
+    def configuration_revision(self):
+        data = self.model_dump(mode="json")
+        for session in data["sessions"]:
+            session["closed_dates"].sort()
+        return sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:16]
+
+    @cached_property
+    def session_configurations(self):
+        base = self.model_dump() | {"session_strategies": {}}
+        return {name:type(self).model_validate(base | selection.parameters)
+                for name,selection in self.session_strategies.items()}
+
+    @cached_property
+    def strategy_atr_history(self):
+        return max([self.atr_period, *(item.atr_period for item in self.session_configurations.values())])
 
     def bounds(self, day):
         midnight = int(datetime.combine(day, time(), timezone.utc).timestamp() * 1000)
         return midnight, midnight, midnight, midnight + DAY
 
-    def windows(self, stamp):
-        return [item for session in self.sessions for item in session.occurrences(stamp)
-                if self.session_filter in ("all", item["name"])]
+    def all_session_windows(self, stamp):
+        return [window for session in self.sessions for window in session.occurrences(stamp)]
+
+    def session_execution_enabled(self, name):
+        return name is not None and self.session_filter in ("all", name)
+
+    def execution_windows(self, stamp):
+        return [window for window in self.all_session_windows(stamp)
+                if self.session_execution_enabled(window["name"]) and window["enabled"] and not window["closed"]]
+
+    def active_market_sessions(self, stamp):
+        return [window for window in self.all_session_windows(stamp)
+                if window["enabled"] and not window["closed"] and window["start"] <= stamp < window["end"]]
+
+    def active_execution_sessions(self, stamp):
+        return [window for window in self.active_market_sessions(stamp)
+                if self.session_execution_enabled(window["name"])]
 
     def evaluate(self, state, candle, contiguous):
         """Update every overlapping session before selecting at most one candidate."""
@@ -170,14 +226,16 @@ class UnifiedGoldConfig(GoldConfig):
                 item.update(valid=False, pending=None)
         recent.append(asdict(candle))
         del recent[:-60]
-        active = {w["id"]: w for w in self.windows(candle.start) if w["enabled"] and not w["closed"]
-                  and w["start"] <= candle.start < w["end"]}
+        active = {window["id"]: window for window in self.active_market_sessions(candle.start)}
         for key in list(book.keys() - active.keys()):
             session = book.pop(key)
             if not session.get("complete") and session.get("window"):
                 events.append(dict(kind="Session ended", session_id=key, window=session["window"],
                                    reason="Complete session profile unavailable"))
         for key, window in active.items():
+            name = window["name"]
+            strategy = self.session_configurations.get(name, self)
+            binding = self.session_strategies.get(name)
             if key not in book:
                 completed = [ref for ref in references if ref["end"] <= window["start"]]
                 book[key] = dict(valid=candle.start == window["start"], bars=[], levels=None,
@@ -198,6 +256,22 @@ class UnifiedGoldConfig(GoldConfig):
                     events.append(dict(kind="Previous profile", session_id=key, reference_session_id=prior["id"], reference_window=prior, window=window, at=candle.start,
                                        **prior["levels"]))
             session = book[key]
+            parameters = {field:getattr(strategy,field) for field in SESSION_STRATEGY_FIELDS}
+            previous = session.get("strategy_parameters")
+            if previous is not None and previous != parameters:
+                pending = session.pop("pending",None)
+                if pending:
+                    events.append(dict(kind="Expired",session_id=key,window=window,
+                                       signal_id=pending.get("signal_id"),side=pending["side"],family=pending["family"],
+                                       configuration_revision=pending.get("configuration_revision"),
+                                       reason="Strategy revision changed before confirmation"))
+                if any(previous[field] != parameters[field] for field in ("bins","value_area","profile_mode")
+                       if field in previous):
+                    session.update(valid=False,levels=None)
+                    events.append(dict(kind="Profile invalidated",session_id=key,window=window,
+                                       reason="Profile settings changed during the session"))
+                session["accepted"] = 0
+            session["strategy_parameters"] = parameters
             if not session["valid"]:
                 continue
             session["bars"].append(asdict(candle))
@@ -206,7 +280,7 @@ class UnifiedGoldConfig(GoldConfig):
             if is_boundary or will_update:
                 try:
                     levels = volume_profile([Candle(**bar) for bar in session["bars"]],
-                                            window["start"], candle.end, self)
+                                            window["start"], candle.end, strategy)
                 except ValueError as error:
                     if is_boundary:
                         events.append(dict(kind="Profile unavailable", reason=str(error), session_id=key))
@@ -218,7 +292,7 @@ class UnifiedGoldConfig(GoldConfig):
                     session["levels"] = levels
                     opening_range = dict(range_high=max(bar["high"] for bar in session["bars"]),
                                          range_low=min(bar["low"] for bar in session["bars"]))
-                    events.append(dict(kind="Profile frozen", session_id=key, window=window, signal_family=self.signal_family, **levels, **opening_range))
+                    events.append(dict(kind="Profile frozen", session_id=key, window=window, signal_family=strategy.signal_family, **levels, **opening_range))
                     events.append(dict(kind="Profile activated", session_id=key, window=window))
                 if candle.end == window["end"]:
                     references.append(dict(window, levels=levels))
@@ -229,15 +303,19 @@ class UnifiedGoldConfig(GoldConfig):
                     events.append(dict(kind="Session completed", session_id=key, window=window, **levels))
             if candle.start >= window["freeze"] and session["levels"] and candle.end < window["end"]:
                 pending = session.get("pending")
-                signal = self.confirm(session, recent, candle, state["ranges"])
+                signal = strategy.confirm(session, recent, candle, state["ranges"][-strategy.atr_period:])
                 next_pending = session.get("pending")
-                trace = dict(session_id=key, session_name=window["name"])
+                trace = dict(session_id=key, session_name=name, configuration_revision=strategy.configuration_revision,
+                             execution_eligible=self.session_execution_enabled(name))
+                if binding:
+                    trace.update(preset_id=binding.preset_id, preset_revision=binding.revision)
                 trace["session_local_date"] = window["local_date"]
                 trace.update(levels=session["levels"], profile_available_at=window["freeze"],
                              context=state.get("gold_context"), signal_interval="15m")
                 if next_pending and next_pending is not pending:
                     signal_id = f"{key}:{candle.end}:{next_pending['family']}"
                     next_pending["signal_id"] = signal_id
+                    next_pending["configuration_revision"] = strategy.configuration_revision
                     events.append(dict(kind="Candidate", **trace, signal_id=signal_id,
                                        price=candle.close, side=next_pending["side"], family=next_pending["family"]))
                 if pending and next_pending is not pending and not signal:
@@ -261,6 +339,10 @@ class UnifiedGoldConfig(GoldConfig):
             state["gold_context"] = dict(as_of=bar.end, direction="Bullish" if change > 0 else
                                          "Bearish" if change < 0 else "Balanced", range=bar.high - bar.low)
         state["levels"] = next((book[key]["levels"] for key in active if book[key]["valid"] and book[key]["levels"]), None)
+        events.extend(dict(kind="Monitoring only", price=candle.close, reason_code="SESSION_EXECUTION_DISABLED",
+                           reason="Session excluded by the effective execution filter", **candidate)
+                      for candidate in candidates if not candidate["execution_eligible"])
+        candidates = [candidate for candidate in candidates if candidate["execution_eligible"]]
         if len({candidate["side"] for candidate in candidates}) > 1:
             events.extend(dict(kind="Confirmed", price=candle.close, **candidate) for candidate in candidates)
             events.extend(dict(kind="Entry skipped", reason="Opposing session signals",

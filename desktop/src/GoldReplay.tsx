@@ -7,7 +7,7 @@ import {istStamp} from './backtestTime'
 
 type Levels = {val:number;vah:number;poc:number}
 export type HistoricalEvent = EntryAudit & {id:string;time:number;observed_at?:number;kind:string;session_id?:string;session_name?:string;signal_id?:string;entry_id?:string;
-  family?:string;side?:number;reason?:string;price?:number;fill?:number;quantity?:number;stop?:number;target?:number;
+  configuration_revision?:string;preset_revision?:number;family?:string;side?:number;reason?:string;price?:number;fill?:number;quantity?:number;stop?:number;target?:number;
   pnl?:number;trade_pnl?:number;gross_pnl?:number;fee?:number;spread?:number;slippage?:number;initial_risk?:number;range_high?:number;range_low?:number;
   confirmation_time?:number;execution_type?:string;execution_source?:string;intended_entry?:number;delay_ms?:number;entry_deviation_bps?:number;entry_slippage_bps?:number;
   vah?:number;val?:number;poc?:number;levels?:Levels;context?:{direction:string};signal_interval?:string;window?:Window;reference_window?:Window}
@@ -28,9 +28,9 @@ const pnlClass=(value:number)=>value>0?'green':value<0?'red':undefined
 const profileColor={vah:'#69b8ff',poc:'#ffcb72',val:'#54dfad',range_high:'#8295b4',range_low:'#8295b4'}
 const utc=(value:number)=>(value/1000) as UTCTimestamp
 const side=(value?:number)=>value===1?'Long':value===-1?'Short':'—'
-const signalKinds=new Set(['Candidate','Confirmed','Expired','Entry skipped','Entry pending','Entry expired'])
-const executionKinds=new Set(['Entry','Partial','Stop','Target','Early exit','Manual close'])
-const finalKinds=new Set(['Stop','Target','Early exit','Manual close'])
+const signalKinds=new Set(['Candidate','Confirmed','Monitoring only','Expired','Entry skipped','Entry pending','Entry expired'])
+const executionKinds=new Set(['Entry','Partial','Stop','Target','Early exit','Manual close','Liquidation'])
+const finalKinds=new Set(['Stop','Target','Early exit','Manual close','Liquidation'])
 const profileKinds=['Profile frozen','Previous profile','Developing profile']
 type OverlayKey = 'opening'|'previous'|'developing'|'execution'
 
@@ -396,7 +396,7 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
     {mode==='chronological'&&Number.isFinite(limit)&&<small>Revealed through {date.format(limit)} IST</small>}
     {!bars.length&&<p>No complete candle at this display timeframe yet.</p>}
     {selectedEvent&&<div className="replay-inspection"><strong>{selectedEvent.kind} · {market} · {selectedEvent.session_name??'—'} · {selectedEvent.family??'—'} · {side(selectedEvent.side)}</strong>
-      <p>{date.format(selectedEvent.time)} IST · {run.configuration_id&&'Configuration '+run.configuration_id+' · '} {selectedEvent.reason??'Recorded by the strategy'}</p>
+      <p>{date.format(selectedEvent.time)} IST · {(selectedEvent.configuration_revision??run.configuration_id)&&'Configuration '+(selectedEvent.configuration_revision??run.configuration_id)+' · '}{selectedEvent.preset_revision&&'Preset revision '+selectedEvent.preset_revision+' · '} {selectedEvent.reason??'Recorded by the strategy'}</p>
       <p>{detail.map(item=>`${item.kind} ${date.format(item.time)}`).join(' · ')}</p>
       {selectedEntry?.execution_type&&<p>{selectedEntry.execution_type} · {selectedEntry.execution_source} · Intended {price(selectedEntry.intended_entry)}
         {' · '}Confirmed {selectedEntry.confirmation_time!=null?date.format(selectedEntry.confirmation_time):'—'} IST

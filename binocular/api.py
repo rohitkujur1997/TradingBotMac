@@ -26,11 +26,14 @@ from .bingx import GOLD_CONTRACT, PublicBingX, INTERVALS, MarketSocket, gold_con
 from .domain import Candle, aggregate
 from .entry import Policy
 from .gold_optimization import GoldOptimization, FIELDS as GOLD_FILTER_FIELDS
+from .gold_consensus import ConsensusQuery, LeaderboardQuery, analyze
+from .gold_presets import GoldPresets, PresetPayload, PresetRecord, PresetWrite, effective_config, json_snapshot
+from .gold_optimization import period_bounds
 from .gold_search import PARAMETERS, SearchOptions, search_plan
 from .gold import GoldConfig, MINUTE
 from .gold_runtime import GoldRuntime, minutes
 from .gold_ny import NewYorkConfig
-from .gold_unified import UnifiedGoldConfig, instrument_terms
+from .gold_unified import GOLD_MAX_PAPER_LEVERAGE, SESSION_STRATEGY_FIELDS, SessionName, UnifiedGoldConfig, instrument_terms
 from .liquidity import LiquidityService, structure
 from .notifications import NotificationEvent, Notice, NotificationPreferences, NotificationService, paper_guard
 from .paper import Paper, Risk
@@ -1068,11 +1071,14 @@ async def unified_gold_history_candles(end: int = Query(ge=60_000), minutes: int
 @app.get("/api/gold/unified/replay")
 async def unified_gold_replay(start: int, end: int, holdout: bool = False,
                               capital: float | None = Query(None, ge=1, le=1e9),
+                              leverage: float | None = Query(None, ge=1, le=GOLD_MAX_PAPER_LEVERAGE),
                               session: Literal["all", "Sydney", "Tokyo", "London", "New York"] = "all",
                               family: Literal["both", "breakout", "reversal"] = "both",
                               entry_policy: Policy | None = None,
                               confirmation_minutes: int | None = None,
-                              entry_filters: Literal["saved", "on", "off"] = "saved"):
+                              entry_filters: Literal["saved", "on", "off"] = "saved",
+                              preset_id: str | None = None, preset_revision: int | None = None,
+                              source_run: str | None = None, source_result: int | None = None):
     if confirmation_minutes not in (None, 1, 5, 15):
         raise HTTPException(422, "Choose 1, 5, or 15 confirmation minutes")
     updates = dict(session_filter=session, signal_family=family)
@@ -1084,6 +1090,18 @@ async def unified_gold_replay(start: int, end: int, holdout: bool = False,
         updates["confirmation_minutes"] = confirmation_minutes
     if capital is not None:
         updates["starting_balance"] = capital
+    if leverage is not None:
+        updates["leverage"] = leverage
+    if preset_id:
+        preset = find_preset(preset_id, preset_revision)
+        updates = preset["payload"]["config"]
+    elif source_run and source_result is not None:
+        optimizer = app.state.gold_optimizer
+        run = optimizer.read(source_run, 0)
+        row = optimizer.result(source_run, source_result)
+        if not run or not row:
+            raise HTTPException(404, "Source optimization result not found")
+        updates = effective_config(run,row).model_dump()
     # Old replay links may supply a policy. Unified Gold always uses market entry.
     return await replay_gold_api(app.state.unified, start, end, None, None, holdout, updates=updates)
 
@@ -1094,7 +1112,7 @@ class GoldOptimizationRequest(BaseModel):
     capital: float = Field(gt=0, le=1e9)
     session: Literal["all", "Sydney", "Tokyo", "London", "New York"] = "all"
     family: Literal["both", "breakout", "reversal"] = "both"
-    leverage: float | None = Field(None, ge=1, le=3)
+    leverage: float | None = Field(None, ge=1, le=GOLD_MAX_PAPER_LEVERAGE)
     margin_mode: Literal["cross", "isolated"] | None = None
     risk_fraction: float | None = Field(None, gt=0, le=.01)
     max_margin_usdt: float | None = Field(None, gt=0)
@@ -1104,13 +1122,17 @@ class GoldOptimizationRequest(BaseModel):
     sizing_mode: Literal["risk", "fixed_margin", "equity_fraction"] | None = None
     fixed_margin_usdt: float | None = Field(None, gt=0, le=1e9)
     equity_sizing_fraction: float | None = Field(None, gt=0, le=.25)
+    preset_id: str | None = None
+    preset_revision: int | None = Field(None, ge=1)
     search: SearchOptions = Field(default_factory=SearchOptions)
 
 
 def optimization_config(options, saved):
-    overrides = options.model_dump(exclude_none=True, exclude={"start", "end", "capital", "session", "family", "search"})
+    overrides = options.model_dump(exclude_none=True, exclude={"start", "end", "capital", "session", "family", "search", "preset_id", "preset_revision"})
     if "max_margin_usdt" in options.model_fields_set:
         overrides["max_margin_usdt"] = options.max_margin_usdt
+    if options.preset_id:
+        return type(saved).model_validate(find_preset(options.preset_id, options.preset_revision)["payload"]["config"])
     return type(saved).model_validate(saved.model_dump() | dict(starting_balance=options.capital,
                                       session_filter=options.session, signal_family=options.family, **overrides))
 
@@ -1140,9 +1162,11 @@ async def list_gold_optimizations():
 
 @app.get("/api/gold/unified/optimizations/{identifier}")
 async def get_gold_optimization(identifier: str):
-    result = app.state.gold_optimizer.read(identifier)
+    result = app.state.gold_optimizer.read(identifier, 50)
     if result is None:
         raise HTTPException(404, "Gold optimization run not found")
+    if (result.get("search") or {}).get("mode") != "grid":
+        return app.state.gold_optimizer.read(identifier)
     return result
 
 
@@ -1150,6 +1174,194 @@ async def get_gold_optimization(identifier: str):
 async def cancel_gold_optimization(identifier: str):
     app.state.gold_optimizer.cancel(identifier)
     return await get_gold_optimization(identifier)
+
+
+@app.post("/api/gold/unified/optimizations/{identifier}/resume", status_code=202)
+async def resume_gold_optimization(identifier: str):
+    try:
+        return app.state.gold_optimizer.resume(identifier)
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
+
+
+@app.post("/api/gold/unified/optimizations/{identifier}/leaderboard")
+async def gold_leaderboard(identifier: str, filters: LeaderboardQuery,
+                           page: int = Query(1, ge=1, le=2**53), size: int = Query(10, ge=1, le=100),
+                           positive_only: bool = False):
+    optimizer = app.state.gold_optimizer
+    if optimizer.read(identifier, 0) is None:
+        raise HTTPException(404, "Gold optimization run not found")
+    return await optimizer.ranked_page(identifier, filters, offset=(page-1)*size, limit=size,
+                                       positive_only=positive_only)
+
+
+@app.post("/api/gold/unified/optimizations/{identifier}/consensus")
+async def gold_consensus(identifier: str, filters: ConsensusQuery):
+    optimizer = app.state.gold_optimizer
+    run = optimizer.read(identifier, 0)
+    if run is None:
+        raise HTTPException(404, "Gold optimization run not found")
+    return await optimizer.ranked_query(identifier, filters, lambda _, rows: analyze(run, rows, filters))
+
+
+class ConsensusReplayRequest(BaseModel):
+    parameters: dict[str, bool | float | str]
+    original_result: int = Field(ge=1)
+    start: int | None = None
+    end: int | None = None
+
+
+@app.post("/api/gold/unified/optimizations/{identifier}/consensus/replay")
+async def replay_gold_consensus(identifier: str, proposal: ConsensusReplayRequest):
+    if not proposal.parameters.keys() <= set(PARAMETERS) | set(GOLD_FILTER_FIELDS):
+        raise HTTPException(422, "Unsupported consensus parameters")
+    try:
+        return await app.state.gold_optimizer.replay_consensus(identifier, proposal)
+    except (ValueError, httpx.HTTPError) as error:
+        raise HTTPException(422, str(error)) from error
+
+
+def preset_repository():
+    return GoldPresets(scanner().database)
+
+
+def find_preset(identifier, revision=None):
+    preset = preset_repository().get(identifier, revision)
+    if preset is None:
+        raise HTTPException(404, "Gold preset not found")
+    return preset
+
+
+def preset_payload(write):
+    if write.payload is not None and not write.run_id:
+        # Imported performance is not trusted as a local research result.
+        return PresetPayload(config=write.payload.config, methodology="Imported configuration")
+    if write.run_id and write.holdout_start is not None and write.holdout_end is not None:
+        row = scanner().database.execute("""SELECT report FROM gold_consensus_holdout
+            WHERE run_id=? AND start=? AND end=?""", (write.run_id,write.holdout_start,write.holdout_end)).fetchone()
+        if not row or not row[0]:
+            raise ValueError("Evaluate this consensus proposal before saving its research")
+        data = json.loads(row[0])
+        data["metrics"] = {phase:{key:value for key,value in values.items() if key not in ("equity","breakdown")}
+                           for phase,values in data["metrics"].items()}
+        return PresetPayload(**data, source_run=write.run_id, methodology="Consensus replay with fresh holdout",
+                             status="historically_evaluated")
+    optimizer = app.state.gold_optimizer
+    run = optimizer.read(write.run_id, 0) if write.run_id else None
+    row = optimizer.result(write.run_id, write.result_id) if run and write.result_id else None
+    if not row:
+        raise ValueError("Choose a completed configuration or provide a preset payload")
+    phases = [phase for phase in ("train","validation","test") if phase in row]
+    return PresetPayload(config=effective_config(run,row), engine_version=run["version"],
+                         source_run=write.run_id, source_result=write.result_id,
+                         periods={phase:period_bounds(run,phase) for phase in phases},
+                         metrics={phase:{key:value for key,value in row[phase].items() if key not in ("equity","breakdown")}
+                                  for phase in phases}, status="historically_evaluated")
+
+
+@app.get("/api/gold/unified/presets", response_model=list[PresetRecord])
+async def list_gold_presets(archived: bool = False):
+    return preset_repository().list(archived)
+
+
+class SessionPresetReference(BaseModel):
+    id: str
+    revision: int = Field(ge=1)
+
+
+class GoldSessionPlan(BaseModel):
+    bindings: dict[SessionName, SessionPresetReference]
+    current: UnifiedGoldConfig
+    confirmed: bool = False
+
+
+@app.post("/api/gold/unified/session-plan")
+async def configure_gold_session_plan(plan: GoldSessionPlan):
+    gold = app.state.unified
+    if plan.current != gold.config:
+        raise HTTPException(409, "Paper settings changed. Reload the session plan.")
+    bindings = {}
+    for name, reference in plan.bindings.items():
+        preset = find_preset(reference.id, reference.revision)
+        source = preset["payload"]["config"]
+        if preset["archived"] or source["session_filter"] not in ("all", name):
+            raise HTTPException(422, f"Preset is unavailable or not applicable to {name}")
+        bindings[name] = dict(preset_id=reference.id, revision=reference.revision,
+                              parameters={key:source[key] for key in SESSION_STRATEGY_FIELDS})
+    config = UnifiedGoldConfig.model_validate(gold.config.model_dump() |
+                 {"session_strategies": bindings, "session_filter": "all"})
+    if plan.confirmed:
+        require_paper_unlocked()
+        if scanner().stop:
+            raise HTTPException(409, "Clear emergency stop before changing Gold settings")
+        gold.apply(config,gold.enabled)
+    return dict(config=json_snapshot(config), effective_revision=gold.effective_config(int(time()*1000)).configuration_revision,
+                pending_revision=config.configuration_revision)
+
+
+@app.get("/api/gold/unified/presets/{identifier}", response_model=PresetRecord)
+async def read_gold_preset(identifier: str, revision: int | None = None):
+    return find_preset(identifier, revision)
+
+
+@app.post("/api/gold/unified/presets", status_code=201, response_model=PresetRecord)
+async def create_gold_preset(write: PresetWrite):
+    try:
+        return preset_repository().save(write, preset_payload(write))
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+
+
+@app.put("/api/gold/unified/presets/{identifier}", response_model=PresetRecord)
+async def revise_gold_preset(identifier: str, write: PresetWrite):
+    try:
+        prior = find_preset(identifier)
+        payload = (preset_payload(write) if write.run_id or write.payload else
+                   PresetPayload.model_validate(prior["payload"]))
+        return preset_repository().save(write, payload, identifier)
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
+
+
+@app.post("/api/gold/unified/presets/{identifier}/duplicate", status_code=201, response_model=PresetRecord)
+async def duplicate_gold_preset(identifier: str, write: PresetWrite):
+    try:
+        return preset_repository().save(write, PresetPayload.model_validate(find_preset(identifier)["payload"]))
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+
+
+@app.post("/api/gold/unified/presets/{identifier}/archive", response_model=PresetRecord)
+async def archive_gold_preset(identifier: str, revision: int = Query(ge=1)):
+    try:
+        return preset_repository().archive(identifier, revision)
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
+
+
+@app.get("/api/gold/unified/presets/{identifier}/export", response_model=PresetRecord)
+async def export_gold_preset(identifier: str):
+    return find_preset(identifier)
+
+
+class ApplyGoldPreset(BaseModel):
+    confirmed: Literal[True]
+    revision: int = Field(ge=1)
+    current: UnifiedGoldConfig
+
+
+@app.post("/api/gold/unified/presets/{identifier}/apply")
+async def apply_gold_preset(identifier: str, approval: ApplyGoldPreset):
+    gold = app.state.unified
+    preset = find_preset(identifier)
+    if preset["archived"] or preset["revision"] != approval.revision or approval.current != gold.config:
+        raise HTTPException(409, "Preset or paper settings changed. Review before applying.")
+    require_paper_unlocked()
+    if scanner().stop:
+        raise HTTPException(409, "Clear emergency stop before changing Gold settings")
+    gold.apply(UnifiedGoldConfig.model_validate(preset["payload"]["config"] |
+                 {"starting_balance":gold.config.starting_balance}), gold.enabled)
+    return gold.state()
 
 
 @app.get("/api/gold/unified/optimizations/{identifier}/results/{combination}")
@@ -1170,7 +1382,7 @@ class ApplyGoldFilters(BaseModel):
 @app.post("/api/gold/unified/optimizations/{identifier}/results/{combination}/apply")
 async def apply_gold_optimization(identifier: str, combination: int, approval: ApplyGoldFilters):
     run = await get_gold_optimization(identifier)
-    result = next((row for row in run["results"] if row["id"] == combination), None)
+    result = app.state.gold_optimizer.result(identifier, combination)
     if run["status"] != "completed" or result is None:
         raise HTTPException(409, "Choose a result from a completed optimization")
     gold = app.state.unified
@@ -1257,7 +1469,7 @@ async def replay_gold_api(gold, start, end, candidate_profile_start, candidate_p
         now = await gold.exchange.time()
         if end > now:
             raise ValueError("Replay end must be in the past")
-        config = gold.config.model_copy(update=updates or {})
+        config = type(gold.config).model_validate(gold.config.model_dump() | (updates or {}))
         market = await gold_contract(gold.exchange, config.symbol)
         try:
             funding = await gold.exchange.funding(market, start, end - 1)

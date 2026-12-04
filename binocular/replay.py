@@ -227,7 +227,7 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
             gap_count += 1
         previous = candle
         if visual and (candle.start % (60 * MINUTE) == 0 or not windows):
-            for window in config.windows(candle.start):
+            for window in config.all_session_windows(candle.start):
                 if (start is None or window["end"] > start) and (end is None or window["start"] < end):
                     windows[window["id"]] = window
         day = config.local(candle.start).date()
@@ -272,7 +272,7 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
                 rejected[event["reason"]] += 1
             if event["kind"] == "Entry":
                 entry_times[event["id"]] = (event["time"], event.get("initial_risk"))
-            if event["kind"] in ("Target", "Stop", "Early exit"):
+            if event["kind"] in ("Target", "Stop", "Early exit", "Liquidation"):
                 opened, risk = entry_times.pop(event["entry_id"], (event["time"], None))
                 holding.append(event["time"] - opened)
                 pnl = event["trade_pnl"]

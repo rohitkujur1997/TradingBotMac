@@ -8,7 +8,7 @@ from .domain import Candle
 from .entry import (EntryProtection, POLICIES, Quote, decide_entry, economics_rejection,
                     entry_economics, execution_reason_code, may_wait)
 from .gold import morning_direction
-from .gold_unified import paper_margin_budget, paper_quantity
+from .gold_unified import GOLD_LV1_MAINTENANCE_RATE, GOLD_LV1_NOTIONAL, paper_margin_budget, paper_quantity
 from .portfolio import BINOCULAR, GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED, performance
 from .strategy import DAY
 
@@ -428,6 +428,21 @@ class Paper:
                     active_risk=sum(p["active_risk"] for p in positions))
 
 
+def estimated_gold_liquidation_price(position, balance):
+    if position.get("liquidation_model") != "gold_lv1":
+        return None
+    costs = position["costs"]
+    quantity = position["quantity"]
+    entry = position["fill"]
+    side = position["side"]
+    collateral = balance
+    if costs["margin_mode"] == "isolated":
+        collateral = entry * quantity / costs["leverage"] + position.get("isolated_funding_pnl", 0.)
+    maintenance_and_fee = GOLD_LV1_MAINTENANCE_RATE + costs["fee_bps"] / 10_000
+    threshold = (side * entry - collateral / quantity) / (side - maintenance_and_fee)
+    return threshold if threshold > 0 else None
+
+
 class GoldPaper:
     """Gold's isolated virtual account, shared by the scanner and chronological replay."""
 
@@ -572,6 +587,12 @@ class GoldPaper:
 
         def record(kind, *, at=None, **fields):
             generation = state.get("generation")
+            if unified:
+                origin = state.get("position")
+                if origin and fields.get("entry_id") == origin.get("entry_id"):
+                    for key in ("session_id","session_name","session_local_date","configuration_revision","preset_id","preset_revision"):
+                        if key in origin:
+                            fields.setdefault(key,origin[key])
             namespace = f"{config.strategy_id}:{generation}" if generation and generation != "legacy" else config.strategy_id
             event = dict(id=f"{namespace}:{day}:{candle.start}:{len(events)}",
                          session=day, time=candle.end if at is None else at, kind=kind, **fields)
@@ -600,31 +621,51 @@ class GoldPaper:
             record("Profile unavailable", reason="Previous configured session is missing completed candles")
 
         def entry_link(signal):
-            return {key: signal[key] for key in ("session_id", "session_name", "session_local_date", "family", "signal_id", "side")
+            return {key: signal[key] for key in ("session_id", "session_name", "session_local_date", "family", "signal_id", "side", "configuration_revision", "preset_id", "preset_revision")
                     if key in signal}
 
-        filters = dict(enforce_min_net_rr=config.enforce_min_net_rr if unified else True,
-                       require_positive_net_reward=config.require_positive_net_reward if unified else True)
-        enforce_session_limit = config.enforce_session_risk_limit if unified else True
+        def strategy_for(signal):
+            return config.session_configurations.get(signal.get("session_name"), config) if unified else config
 
-        def annotate_filter_warnings(cost):
+        def filters_for(strategy):
+            return dict(enforce_min_net_rr=strategy.enforce_min_net_rr if unified else True,
+                        require_positive_net_reward=strategy.require_positive_net_reward if unified else True)
+
+        def session_limit(strategy, signal):
+            if not unified:
+                return False
+            if config.enforce_session_risk_limit and state["trades"] >= config.max_trades:
+                return True
+            if strategy is not config and strategy.enforce_session_risk_limit:
+                book = state.get("gold_sessions", {}).get(signal.get("session_id"), {})
+                return book.get("entries",0) >= strategy.max_trades
+            return False
+
+        def annotate_filter_warnings(cost, strategy, signal):
+            filters = filters_for(strategy)
+            enforce_session_limit = config.enforce_session_risk_limit or strategy.enforce_session_risk_limit
+            book = state.get("gold_sessions", {}).get(signal.get("session_id"), {})
+            would_exceed = (state["trades"] >= config.max_trades if strategy is config else
+                            book.get("entries",0) >= strategy.max_trades or
+                            (config.enforce_session_risk_limit and state["trades"] >= config.max_trades))
             checks = (
-                ("Minimum net R:R", cost.get("net_rr") is not None and cost["net_rr"] < config.min_reward_risk,
+                ("Minimum net R:R", cost.get("net_rr") is not None and cost["net_rr"] < strategy.min_reward_risk,
                  filters["enforce_min_net_rr"]),
                 ("Positive net reward", cost.get("net_reward", 1) <= 0,
                  filters["require_positive_net_reward"]),
-                ("Session trade count limit", state["trades"] >= config.max_trades, enforce_session_limit),
+                ("Session trade count limit", would_exceed, enforce_session_limit),
             )
             cost["entry_filter_warnings"] = [label for label, fails, _ in checks if fails]
             cost["bypassed_entry_filters"] = [label for label, fails, enabled in checks if fails and not enabled]
 
         def signal_diagnostics(signal, intended):
+            strategy = strategy_for(signal)
             costs = config.model_dump(mode="json")
             estimate = entry_economics(side=signal["side"], intended=intended,
                 fill=cls.fill(intended, signal["side"], costs), stop=signal["stop"], target=signal["target"],
                 fee_rate=config.fee_bps / 10_000, slip_bps=config.slippage_bps, spread_bps=config.spread_bps,
-                min_net_rr=config.min_reward_risk)
-            estimate.update(filters)
+                min_net_rr=strategy.min_reward_risk)
+            estimate.update(filters_for(strategy))
             estimate["estimated_from_signal_close"] = True
             estimate["reference_entry_estimate"] = estimate.pop("evaluated_entry")
             return estimate
@@ -637,23 +678,28 @@ class GoldPaper:
                         break
 
         def execute(signal, eligible, execution=None, market_diagnostics=None):
+            strategy = strategy_for(signal)
+            filters = filters_for(strategy)
             entry_time = execution.quote.time if execution else candle.end
             equity = state["start_balance"] + state["realized"]
             remaining_loss = state.get("day_open_equity", state["start_balance"]) * config.daily_loss_fraction + state["daily"]
             side, stop, target = signal["side"], signal["stop"], signal["target"]
             costs = config.model_dump(mode="json")
+            if unified:
+                for key in ("atr_period","partial_fraction","trailing_atr","break_even_r"):
+                    costs[key] = getattr(strategy, key)
             fill = execution.price if execution else cls.fill(candle.close, side, costs)
             fee_rate = config.fee_bps / 10_000
             economics = entry_economics(
                 side=side, intended=execution.intended if execution else candle.close, fill=fill,
                 stop=stop, target=target, fee_rate=fee_rate, slip_bps=config.slippage_bps,
-                spread_bps=config.spread_bps, min_net_rr=config.min_reward_risk,
+                spread_bps=config.spread_bps, min_net_rr=strategy.min_reward_risk,
                 quote=execution.quote if execution else None, kind=execution.kind if execution else "LEGACY")
             if market_diagnostics is not None:
                 economics.update(market_diagnostics)
             economics.update(filters)
             if unified:
-                annotate_filter_warnings(economics)
+                annotate_filter_warnings(economics, strategy, signal)
             update_confirmation(signal, economics)
             risk, reward = economics["net_risk"], economics["net_reward"]
             signal_link = entry_link(signal) if unified or state.get("visual") else {}
@@ -683,8 +729,8 @@ class GoldPaper:
                 skip("Account daily loss budget exhausted")
             elif unified and equity <= 0:
                 skip("No paper equity available", code="INSUFFICIENT_MARGIN")
-            elif ((enforce_session_limit and state["trades"] >= config.max_trades)
-                  or (not unified and min(equity, remaining_loss) <= 0)):
+            elif (session_limit(strategy, signal) or (not unified and
+                  (state["trades"] >= config.max_trades or min(equity, remaining_loss) <= 0))):
                 skip("Session risk limit")
             elif rejection:
                 code, reason = rejection
@@ -701,6 +747,8 @@ class GoldPaper:
                 if execution:
                     quantity = min(quantity, execution.max_quantity)
                 if unified:
+                    if config.leverage > 3:
+                        quantity = min(quantity, GOLD_LV1_NOTIONAL / max(fill, stop, target))
                     quantity = paper_quantity(quantity, fill, contract)
                     if not quantity:
                         if contract and not paper_quantity(margin_quantity, fill, contract):
@@ -712,7 +760,7 @@ class GoldPaper:
                 record("Entry", at=entry_time, fill=fill, price=execution.intended if execution else candle.close,
                        side=side, quantity=quantity, **(execution.audit() if execution else {}),
                        **(dict(diagnostics=economics, execution_policy=signal_link["execution_policy"]) if unified else {}),
-                       **{key: signal[key] for key in ("session_id", "session_name", "session_local_date", "family", "signal_id", "levels") if key in signal},
+                       **{key: signal[key] for key in ("session_id", "session_name", "session_local_date", "family", "signal_id", "levels", "configuration_revision", "preset_id", "preset_revision") if key in signal},
                        **(dict(leverage=config.leverage, notional=quantity*fill,
                                margin=quantity*fill/config.leverage, margin_mode=config.margin_mode) if unified else {}),
                        stop=stop, target=target, initial_risk=quantity*risk, fee=fee, pnl=-fee,
@@ -729,17 +777,31 @@ class GoldPaper:
                     state["position"]["trade_execution_cost"] = sum(entry_event[key] for key in ("fee","spread","slippage"))
                     state["position"]["isolated_funding_pnl"] = 0.
                     state["position"]["entry_diagnostics"] = economics
+                    if config.leverage > 3:
+                        state["position"]["liquidation_model"] = "gold_lv1"
                 state["trades"] += 1
+                if unified:
+                    session = state.get("gold_sessions", {}).get(signal.get("session_id"))
+                    if session is not None:
+                        session["entries"] = session.get("entries",0)+1
 
         def attempt(signal, executable, now, intended, confirmed):
+            strategy = strategy_for(signal)
+            filters = filters_for(strategy)
             protection = EntryProtection(
                 max_deviation_bps=None, max_atr_deviation=0,
                 max_spread_bps=config.max_entry_spread_bps, max_slippage_bps=config.max_entry_slippage_bps,
-                min_net_rr=config.min_reward_risk, max_age_ms=30_000, quote_age_ms=config.quote_age_ms,
+                min_net_rr=strategy.min_reward_risk, max_age_ms=30_000, quote_age_ms=config.quote_age_ms,
                 **filters)
             diagnostics = signal_diagnostics(signal, intended)
-            window_open = any(window["id"] == signal.get("session_id") and now < window["end"]
-                              for window in config.windows(now))
+            market_session = next((window for window in config.active_market_sessions(now)
+                                   if window["id"] == signal.get("session_id")), None)
+            if market_session and not config.session_execution_enabled(market_session["name"]):
+                record("Monitoring only", reason_code="SESSION_EXECUTION_DISABLED", price=intended,
+                       reason="Session excluded by the effective execution filter",
+                       execution_eligible=False, diagnostics=diagnostics, **entry_link(signal))
+                return
+            window_open = market_session is not None
             if not window_open:
                 record("Entry expired", reason_code="STALE_SIGNAL", price=intended, reason="Session ended",
                        diagnostics=diagnostics, execution_policy="MARKET", **entry_link(signal))
@@ -754,7 +816,7 @@ class GoldPaper:
                 if side * (fill - original) > initial_risk:
                     diagnostics["target_adjustment_block"] = "The quote moved more than one original risk distance beyond the target."
                     return None
-                target = fill + side * config.target_r * side * (fill - stop)
+                target = fill + side * strategy.target_r * side * (fill - stop)
                 if signal.get("family") == "reversal":
                     levels = signal.get("levels") or {}
                     edge = levels.get("vah" if side == 1 else "val")
@@ -778,7 +840,7 @@ class GoldPaper:
                 diagnostics=diagnostics, diagnostic_cost_bps=(config.slippage_bps, config.spread_bps),
                 adjust_market_target=market_target)
             if "evaluated_entry" in diagnostics:
-                annotate_filter_warnings(diagnostics)
+                annotate_filter_warnings(diagnostics, strategy, signal)
             update_confirmation(signal, diagnostics)
             if result:
                 adjusted = diagnostics.get("adjusted_target")
@@ -817,7 +879,10 @@ class GoldPaper:
         true_range = candle.high - candle.low
         if previous is not None:
             true_range = max(true_range, abs(candle.high - previous), abs(candle.low - previous))
-        state["ranges"] = (state["ranges"] + [true_range])[-config.atr_period:]
+        atr_history = config.strategy_atr_history if unified else config.atr_period
+        if position:
+            atr_history = max(atr_history, position["costs"].get("atr_period", config.atr_period))
+        state["ranges"] = (state["ranges"] + [true_range])[-atr_history:]
         state["previous_close"] = candle.close
 
         if position:
@@ -838,7 +903,14 @@ class GoldPaper:
                                and candle.end % (5 * config.candle_interval) == 0
                                and side * (candle.close - position["boundary"]) <= 0)
             exit_order = None
-            if hit_stop:
+            liquidation = estimated_gold_liquidation_price(position, state["start_balance"] + state["realized"])
+            adverse = candle.low if side == 1 else candle.high
+            if liquidation is not None and side * (adverse - liquidation) <= 0 and (
+                not hit_stop or side * (stop - liquidation) <= 0 or side * (candle.open - liquidation) <= 0
+            ):
+                price = min(liquidation, candle.open) if side == 1 else max(liquidation, candle.open)
+                exit_order = "Liquidation", price, 0
+            elif hit_stop:
                 price = min(stop, candle.open) if side == 1 else max(stop, candle.open)
                 exit_order = "Stop", price, 0
             elif hit_target and not position["partial"] and position.get("opened_at", candle.start) <= candle.start:
@@ -859,7 +931,7 @@ class GoldPaper:
                 record(kind, fill=fill, price=price, side=side, quantity=quantity, pnl=pnl, fee=fee,
                        slippage=quantity * price * costs["slippage_bps"] / 10_000,
                        spread=quantity * price * costs["spread_bps"] / 20_000,
-                       **{key: position[key] for key in ("session_id", "session_name", "session_local_date", "family", "signal_id", "execution_policy") if key in position},
+                       **{key: position[key] for key in ("session_id", "session_name", "session_local_date", "family", "signal_id", "execution_policy", "configuration_revision", "preset_id", "preset_revision") if key in position},
                        **(dict(protection=position.get("protection"), stop=stop, target=target, entry_fill=position["fill"],
                                gross_pnl=side * quantity * (fill - position["fill"]),
                                trade_execution_cost=position.get("trade_execution_cost"),
@@ -889,8 +961,9 @@ class GoldPaper:
                         if unified:
                             position["protection"] = "Break-even"
                         record("Trail", stop=protective, entry_id=position["entry_id"], reason="Break-even")
-            if state.get("position") and position["partial"] and costs["trailing_atr"] > 0 and len(state["ranges"]) == config.atr_period:
-                atr = sum(state["ranges"]) / config.atr_period
+            if state.get("position") and position["partial"] and costs["trailing_atr"] > 0 and len(state["ranges"]) >= costs.get("atr_period", config.atr_period):
+                period = costs.get("atr_period", config.atr_period)
+                atr = sum(state["ranges"][-period:]) / period
                 candidate = candle.close - side * atr * costs["trailing_atr"]
                 if side * (candidate - position["stop"]) > 0:
                     position["stop"] = candidate
@@ -903,7 +976,7 @@ class GoldPaper:
                 record("Daily loss lockout")
             signals, signal = config.evaluate(state, candle, contiguous)
             for item in signals:
-                if item["kind"] == "Confirmed":
+                if item["kind"] in ("Confirmed", "Monitoring only"):
                     signal_id = item.get("signal_id") or f"{item['session_id']}:{candle.end}:{item['family']}"
                     item.update(signal_id=signal_id, diagnostics=signal_diagnostics(item, item["price"]),
                                 execution_policy="MARKET")
@@ -982,7 +1055,8 @@ class GoldPaper:
             isolated = (max(0., initial + position.get("isolated_funding_pnl", 0.))
                         if mode == "isolated" and position else 0.)
             reserved = isolated if mode == "isolated" else initial
-            margin = dict(margin_mode=mode, entry_notional=notional, estimated_margin=initial,
+            margin = dict(estimated_liquidation_price=estimated_gold_liquidation_price(position, balance) if position else None,
+                          margin_mode=mode, entry_notional=notional, estimated_margin=initial,
                           reserved_margin=reserved, isolated_collateral=isolated,
                           unallocated_wallet_balance=max(0., balance - reserved),
                           position_collateral_equity=(isolated if mode == "isolated" else balance) + unrealized if position else None)

@@ -38,6 +38,8 @@ def sync_lines(row, precision):
     lines = ["Active sessions: " + (", ".join(session["name"] for session in sessions) or "None")]
     for session in sessions:
         lines.extend(("", f"📊 {session['name']} · {session['local_date']}", f"Profile: {session['status']}"))
+        if "execution_enabled" in session:
+            lines.append("Execution eligible" if session["execution_enabled"] else "Monitoring only")
         levels = session.get("levels") or {}
         lines.extend(f"{key.upper()}: {levels[key]:.{precision}f}" for key in ("vah", "poc", "val") if key in levels)
         reference = session.get("reference")
@@ -74,9 +76,12 @@ def mac_gold_notification(row):
     if kind in ("Startup synchronized", "Connection restored", "Data unavailable") and "active_sessions" in row:
         sessions = row["active_sessions"]
         session = ", ".join(active["name"] for active in sessions)
-        lines = [((f"{active['name']} · " if len(sessions) > 1 else "")
-                  + (profile_values(active.get("levels") or {}) or active["status"]))
-                 for active in sessions]
+        for active in sessions:
+            prefix = f"{active['name']} · " if len(sessions) > 1 else ""
+            profile = profile_values(active.get("levels") or {}) or active["status"]
+            eligibility = (" · Execution eligible" if active["execution_enabled"] else " · Monitoring only"
+                           ) if "execution_enabled" in active else ""
+            lines.append(prefix + profile + eligibility)
         if not lines:
             lines = [row.get("reason", "No active Gold sessions")]
     elif kind == "Entry":
@@ -100,6 +105,11 @@ def mac_gold_notification(row):
             lines.append(f"Reference: {reference}")
     else:
         lines = [level("Signal", row.get("price")), row.get("reason", "")]
+    if kind in ("Session started", "Profile frozen", "Session completed"):
+        current = next((active for active in row.get("active_sessions", []) if active["name"] == session), {})
+        eligibility = current.get("execution_enabled", row.get("session_execution_enabled"))
+        if eligibility is not None:
+            lines.append("Execution eligible" if eligibility else "Monitoring only")
     if kind in ("Entry", "Target", "Stop", "Partial", "Early exit", "Manual close") and row.get("quantity") is not None:
         lines.append(f"Size {row['quantity']:.4f}")
     if kind == "Entry skipped":
@@ -171,6 +181,8 @@ def telegram_gold_text(row):
         if row.get("reason_code") == "NET_RR_BELOW_MINIMUM" and (costs.get("gross_rr") or 0) >= (costs.get("min_net_rr") or 1):
             reason = "Trading costs reduce reward below the required minimum."
         lines.append(f"Reason: {reason}")
+    if "session_execution_enabled" in row:
+        lines.append("Session execution: eligible" if row["session_execution_enabled"] else "Session execution: monitoring only")
     if "active_sessions" in row:
         lines.extend(sync_lines(row, precision))
     if kind == "Session started" and window:

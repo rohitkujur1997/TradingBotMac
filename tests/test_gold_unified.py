@@ -295,12 +295,12 @@ def test_gold_paper_collateral_funding_and_release(mode):
     assert closed["funding_pnl"] == -3
 
 
-@pytest.mark.parametrize("leverage", [1, 3])
+@pytest.mark.parametrize("leverage", [1, 3, 75])
 def test_gold_market_margin_and_trade_loss_budgets_are_independent(leverage, monkeypatch):
     config = UnifiedGoldConfig(starting_balance=400, max_margin_usdt=100, leverage=leverage,
                                fee_bps=0, slippage_bps=0, spread_bps=0)
     now = stamp("2026-01-12T14:01")
-    window = next(w for w in config.windows(now) if w["name"] == "London" and w["start"] <= now < w["end"])
+    window = next(w for w in config.all_session_windows(now) if w["name"] == "London" and w["start"] <= now < w["end"])
     signal = dict(session_id=window["id"], session_name="London", family="breakout",
                   side=1, stop=99, target=102)
     monkeypatch.setattr(UnifiedGoldConfig,"evaluate",lambda *_:(
@@ -327,7 +327,7 @@ def test_optional_gold_net_rr_only_changes_the_minimum_gate(monkeypatch, histori
     assert UnifiedGoldConfig.model_validate_json(config.model_dump_json()).enforce_min_net_rr is enforce
     assert UnifiedGoldConfig.model_validate_json('{"min_reward_risk":1.25}').enforce_min_net_rr is False
     now = stamp("2026-01-12T14:01")
-    window = next(w for w in config.windows(now) if w["name"] == "London" and w["start"] <= now < w["end"])
+    window = next(w for w in config.all_session_windows(now) if w["name"] == "London" and w["start"] <= now < w["end"])
     signal = dict(session_id=window["id"], session_name="London", family="breakout",
                   side=1, stop=stop, target=target)
     first = Candle(now, MINUTE, 100, 100, 100, 100, 1)
@@ -379,7 +379,7 @@ def test_gold_optional_session_and_positive_reward_filters_preserve_account_limi
         config = UnifiedGoldConfig.model_validate_json(config.model_copy(update={checked: True}).model_dump_json())
         assert getattr(config, checked)
     now = stamp("2026-01-12T14:01")
-    window = next(w for w in config.windows(now) if w["name"] == "London" and w["start"] <= now < w["end"])
+    window = next(w for w in config.all_session_windows(now) if w["name"] == "London" and w["start"] <= now < w["end"])
     signal = dict(session_id=window["id"], session_name="London", family="reversal",
                   side=1, stop=99, target=100.05)
     bar = Candle(now, MINUTE, 100, 100, 100, 100, 1)
@@ -414,7 +414,7 @@ def test_gold_optional_session_and_positive_reward_filters_preserve_account_limi
 def test_gold_crossed_target_is_repriced_only_inside_original_setup(monkeypatch, historical, side, family, distance):
     config = UnifiedGoldConfig(fee_bps=0, spread_bps=0, slippage_bps=0)
     now = stamp("2026-01-12T14:01")
-    window = next(w for w in config.windows(now) if w["name"] == "London" and w["start"] <= now < w["end"])
+    window = next(w for w in config.all_session_windows(now) if w["name"] == "London" and w["start"] <= now < w["end"])
     original_target = 100 + side
     stop = 100 - side
     signal = dict(session_id=window["id"], session_name="London", family=family, side=side,
@@ -445,3 +445,27 @@ def test_gold_crossed_target_is_repriced_only_inside_original_setup(monkeypatch,
     assert event["diagnostics"]["target_adjustment_reason"]
     if family == "reversal":
         assert signal["levels"]["val"] <= event["target"] <= signal["levels"]["vah"]
+
+
+@pytest.mark.parametrize("case, open_price, stop, expected", [
+    ("isolated", 100, 95, "Liquidation"),
+    ("isolated", 100, 99, "Stop"),
+    ("isolated", 97, 99, "Liquidation"),
+    ("cross", 100, 95, "Stop"),
+])
+def test_gold_high_leverage_liquidation_and_stop_order(case, open_price, stop, expected):
+    config = UnifiedGoldConfig(starting_balance=400, margin_mode=case, leverage=75,
+                               fee_bps=0, slippage_bps=0, spread_bps=0)
+    now = stamp("2026-01-12T14:01")
+    position = dict(side=1, fill=100, stop=stop, target=120, quantity=10, opened_at=now-MINUTE,
+                    costs=config.model_dump(), partial=False, trade_pnl=0., entry_id="gold",
+                    liquidation_model="gold_lv1")
+    state = dict(cursor=now, position=position, mark=100, start_balance=400)
+    threshold = GoldPaper.account(state, config)["estimated_liquidation_price"]
+    assert threshold == pytest.approx((100 - (100/75 if case == "isolated" else 40)) / .9995)
+    bar = Candle(now, MINUTE, open_price, 101, 94, 98, 1)
+    events = GoldPaper.step(state, bar, config.bounds(config.local(now).date()), config)
+    close, = [event for event in events if event["kind"] in ("Stop", "Liquidation")]
+    assert close["kind"] == expected
+    assert close["fill"] == pytest.approx(min(open_price, threshold if expected == "Liquidation" else stop))
+    assert state["position"] is None

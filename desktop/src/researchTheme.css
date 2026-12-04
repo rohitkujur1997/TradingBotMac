@@ -193,3 +193,24 @@
 .terminal-shell :is(th,td) { border-color: var(--line); }
 .research-pagination { justify-content: flex-end; margin-block: var(--space-3); }
 .research-pagination [role=status] { color: var(--muted); }
+.terminal-dialog-body pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.gold-performance progress { accent-color: var(--teal); }
+
+/* Navy workspace palette for the Gold desk. The research pages keep their charcoal palette. */
+.terminal-shell:has(.gold-desk) {
+  --surface-app: #0c1421;
+  --surface-card: #111b2a;
+  --surface-raised: #172538;
+  --line: #29394e;
+  --text: #e7eef8;
+  --muted: #a5b4c8;
+  --teal: #59d9ba;
+  --accent-surface: #153a36;
+  --research-chart-grid: #243247;
+}
+.terminal-shell:has(.gold-desk) :is(.terminal-sidebar,.terminal-status) {
+  background: var(--surface-card);
+}
+.gold-desk .gold-session-strip .session-active {
+  background: #112735;
+}
