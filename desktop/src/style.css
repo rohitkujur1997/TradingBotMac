@@ -266,3 +266,44 @@ tr.notification-highlight { background:#1b4043; outline:1px solid #50d9ba; outli
 .gold-optimization{display:grid;gap:10px;min-width:0}
 .gold-optimization-table{max-height:48vh;overflow:auto}
 .gold-optimization-table :is(th,td){white-space:nowrap}
+
+.terminal-content:has(> .gold-desk-viewport){
+  display:flex;
+  flex-direction:column;
+  overflow:hidden;
+}
+.terminal-content:has(> .gold-desk-viewport) > .terminal-heading{flex:none}
+.gold-desk-viewport{display:flex;flex:1;flex-direction:column;min-height:0}
+.gold-desk-viewport > :not(.gold-chart-panel){flex:none}
+.gold-desk-viewport > p{margin:0}
+.gold-desk-viewport .gold-session-strip > section{gap:2px;padding-block:4px}
+.gold-desk-viewport .gold-chart-panel{flex:1;min-height:0}
+.gold-chart-panel .gold-live-layout{
+  height:100%;min-height:0;
+  grid-template-columns:minmax(0,1fr) minmax(270px,32%);
+}
+.gold-chart-column{display:grid;gap:6px;min-width:0}
+.gold-live-layout .gold-chart-column{
+  display:flex;flex-direction:column;min-height:0;
+}
+.gold-live-layout .gold-chart-column > :not(.historical-chart){flex:none}
+.gold-live-layout .historical-chart{flex:1;height:auto;min-height:0}
+.gold-live-layout .replay-toolbar{margin:0;gap:4px 8px}
+.gold-live-layout :is(button,select){padding:3px 6px;font-size:.73rem}
+.gold-live-inspector{
+  display:flex;flex-direction:column;min-width:0;min-height:0;
+  border-left:1px solid var(--line);padding-left:7px;
+}
+.gold-live-tabs{flex:none}
+.gold-live-panel{min-height:0;overflow:auto;overscroll-behavior:contain}
+.gold-live-panel .gold-inspector{grid-template-columns:minmax(0,1fr)}
+.gold-live-panel .table-wrap{overflow-x:auto}
+.gold-live-panel .replay-inspection{margin-bottom:6px}
+@media(max-width:750px){
+  .gold-chart-panel .gold-live-layout{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,3fr) minmax(0,2fr)}
+  .gold-live-inspector{border-left:0;border-top:1px solid var(--line);padding-left:0}
+}
+@media(max-height:590px){
+  .terminal-content:has(> .gold-desk-viewport){overflow:auto}
+  .gold-desk-viewport .gold-chart-panel{min-height:250px}
+}

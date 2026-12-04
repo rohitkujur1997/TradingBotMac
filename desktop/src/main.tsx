@@ -1,6 +1,7 @@
+import {LiveMarketStatus,useLiveMarket} from './LiveMarket'
 import {TerminalDialog} from './TerminalDialog'
 import {IstDateTime} from './IstDateTime'
-import {lazy, Suspense, useEffect, useRef, useState} from 'react'
+import {lazy, Suspense, useEffect, useMemo, useRef, useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {CandlestickSeries, ColorType, CrosshairMode, LineSeries, LineType, TickMarkType, createChart, createSeriesMarkers, type IChartApi, type Logical, type ISeriesApi, type ISeriesMarkersPluginApi, type SeriesMarker, type UTCTimestamp} from 'lightweight-charts'
 import {Shell, Tabs, usePreference} from './Shell'
@@ -397,7 +398,7 @@ function Chart({data,emptyText,liquidity,interval,enabled,toggleLayer,openLiquid
     {ready && <div className="chart-tools chart-viewport"><button onClick={()=>{
       setFitLiquidations(false)
       resetZoom.current?.()
-    }}>Fit candles</button></div>}
+    }}>Fit candles</button><button onClick={()=>chartRef.current?.timeScale().scrollToRealTime()}>Return to live</button></div>}
     {signal && <div className="chart-origin">{signalIndex >= 0
       ? <button onClick={()=>jumpToSignal.current?.()}>Go to signal candle</button>
       : <span>The signal candle is outside the loaded chart history.</span>}</div>}
@@ -610,11 +611,13 @@ function App() {
     void load()
     return ()=>{controller.abort();window.clearTimeout(timer)}
   },[pane])
+  const liveMarket=useLiveMarket(pane==='Workspace'?symbol??undefined:undefined,interval)
+  const liveChart=useMemo(()=>chart&&liveMarket?{...chart,preview:liveMarket.preview
+    ? {...liveMarket.preview,ema_fast:NaN,ema_slow:NaN,ema_major:NaN,vwap:null}:chart.preview}:chart,[chart,liveMarket])
   useEffect(()=>setChart(null),[symbol,interval])
   useEffect(()=>{
     if(!symbol || !interval || row?.time === undefined || !['Workspace','Strategy','Order history'].includes(pane)) return
     const controller = new AbortController()
-    let timer:number
     const path = `chart/${symbol}/${interval}`
     async function load() {
       try {
@@ -622,21 +625,8 @@ function App() {
         if (!controller.signal.aborted) setChart(full)
       } catch(e) {if (!controller.signal.aborted) report(e)}
     }
-    async function tick() {
-      try {
-        const update = await api<Pick<ChartData,'preview'>>(`${path}/preview`,'GET',undefined,controller.signal)
-        if (!controller.signal.aborted) setChart(old=>{
-          if(!old) return old
-          const last=old.preview, next=update.preview
-          if(last?.start===next?.start && last?.open===next?.open && last?.close===next?.close
-            && last?.high===next?.high && last?.low===next?.low) return old
-          return {...old,preview:next}
-        })
-      } catch(e) {if (!controller.signal.aborted) report(e)}
-      if(!controller.signal.aborted)timer=window.setTimeout(tick,2500)
-    }
-    void load().then(()=>{if(!controller.signal.aborted && pane==='Workspace')timer=window.setTimeout(tick,2500)})
-    return ()=>{controller.abort();window.clearTimeout(timer)}
+    void load()
+    return ()=>controller.abort()
   },[symbol,interval,row?.time,state?.strategy.indicator,pane,goldSelected])
   async function change(path:string, method:string, value?:unknown) {
     setError('')
@@ -803,7 +793,7 @@ function App() {
         {state?.logs.length && ['Degraded','REST polling'].includes(state.status) ? <div className="notice" role="status">{state.logs.at(-1)} <button onClick={()=>navigate('System log')}>View system log</button></div> : null}
         <div className={wideChart ? "desk-grid desk-expanded" : "desk-grid"} style={{gridTemplateColumns:wideChart?'minmax(0,1fr)':`minmax(0,${chartWidth}fr) minmax(275px,${100-chartWidth}fr)`}}>
           <section className="panel chart-panel">
-            <div className="panel-title"><div><h2>{symbol ?? 'Price chart'} <span className="timeframe-label">{n((chart?.preview ?? chart?.series.at(-1))?.close,8)}</span></h2><p>{chart?.preview && chart.preview.start > (chart.series.at(-1)?.start ?? 0) ? 'Live candle · Strategy runs at close' : 'Strategy simulation · Completed candles'}</p></div><div className="chart-heading-actions">{row && <TradeState row={row}/>}<button aria-pressed={wideChart} onClick={()=>setWideChart(!wideChart)}>{wideChart?'Split view':'Expand chart'}</button></div></div>
+            <div className="panel-title"><div><h2>{symbol ?? 'Price chart'} <span className="timeframe-label">{n(liveMarket?.price ?? (liveChart?.preview ?? liveChart?.series.at(-1))?.close,8)}</span></h2><p><LiveMarketStatus market={liveMarket}/></p></div><div className="chart-heading-actions">{row && <TradeState row={row}/>}<button aria-pressed={wideChart} onClick={()=>setWideChart(!wideChart)}>{wideChart?'Split view':'Expand chart'}</button></div></div>
             <div className="desk-chart-controls"><label>Timeframe <select value={interval??''} onChange={e=>{if(symbol)setSelected({symbol,interval:e.target.value})}}>{state?.watchlist.intervals.map(item=><option key={item}>{item}</option>)}</select></label>
             <div className="chart-view-switch" role="group" aria-label="Chart view">
               {['Price','Liquidity'].map(view=><button key={view} aria-pressed={deskView===view} onClick={()=>setDeskView(view)}>{view}</button>)}
@@ -811,7 +801,7 @@ function App() {
             {!wideChart && <details className="desk-options"><summary>Layout</summary>
               <label>Chart width <input aria-label="Chart panel width" type="range" min="45" max="78" value={chartWidth} onChange={e=>setChartWidth(Number(e.target.value))}/></label>
             </details>}</div>
-            <Chart key={symbol+':'+interval} data={chart} liquidity={showLiquidity?deskLiquidity:undefined} interval={interval}
+            <Chart key={symbol+':'+interval} data={liveChart} liquidity={showLiquidity?deskLiquidity:undefined} interval={interval}
               openLiquidityMap={()=>navigate('Liquidity map')} enabled={showLiquidity?deskLayers:undefined} toggleLayer={toggleDeskLayer} emptyText={running?'Loading completed BingX candles…':'Start the scanner to load BingX candles.'}/>
           </section>
           <div className="desk-side">

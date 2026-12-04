@@ -1,3 +1,5 @@
+import type {ReactNode} from 'react'
+import {LiveMarketStatus,loadMarketHistory,useLiveMarket} from './LiveMarket'
 import {useEffect,useMemo,useRef,useState,useCallback} from 'react'
 import {CandlestickSeries,HistogramSeries,LineSeries,LineStyle,TickMarkType,createChart,createSeriesMarkers,type Time,type UTCTimestamp,type ISeriesApi} from 'lightweight-charts'
 import {exportCsv} from './exportCsv'
@@ -58,18 +60,31 @@ function chartAppearance(host:HTMLElement) {
   }
 }
 
-export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,loadOlder,highlighted}:{rows:HistoricalCandle[];run:VisualRun;market:string;cutoff:number;summary:Record<string,string>;initialEquity:number;loadOlder?:(before:number)=>Promise<void>;highlighted?:string}) {
+export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,loadOlder,highlighted,overview,performance}:{rows:HistoricalCandle[];run:VisualRun;market:string;cutoff:number;summary:Record<string,string>;initialEquity:number;loadOlder?:(before:number)=>Promise<void>;highlighted?:string;overview?:ReactNode;performance?:ReactNode}) {
   const host=useRef<HTMLDivElement>(null)
   const shades=useRef<HTMLDivElement>(null)
   const equityHost=useRef<HTMLDivElement>(null)
   const chart=useRef<ReturnType<typeof createChart>|null>(null)
-  const series=useRef<{render:(bars:HistoricalCandle[],events:HistoricalEvent[])=>void}|null>(null)
+  const series=useRef<{render:(bars:HistoricalCandle[],events:HistoricalEvent[])=>void; preview:(bar:HistoricalCandle)=>void}|null>(null)
   const live=!!loadOlder
   const [loadingBefore,setLoadingBefore]=useState(false)
   const [historyError,setHistoryError]=useState('')
   const requested=useRef<number | undefined>(undefined)
   const [analysis,setAnalysis]=useState(true)
   const [width,setWidth]=useState(rows.length>2000?15*minute:minute)
+  const liveInterval=({1:'1m',5:'5m',10:'10m',15:'15m',30:'30m',45:'45m',60:'1h',240:'4h',1440:'1d'} as Record<number,string>)[width/minute]
+  const liveMarket=useLiveMarket(live?market:undefined,liveInterval)
+  const [exchangeHistory,setExchangeHistory]=useState<{key:string; rows:HistoricalCandle[]}>()
+  const historyKey=`${market}/${liveInterval}`
+  const liveBucket=liveMarket?.preview?.start
+  useEffect(()=>{
+    if(!live||!liveInterval||width===minute)return
+    const controller=new AbortController()
+    void loadMarketHistory(market,liveInterval,controller.signal).then(rows=>{
+      if(!controller.signal.aborted)setExchangeHistory({key:historyKey,rows})
+    }).catch(()=>{})
+    return ()=>controller.abort()
+  },[live,market,liveInterval,width,historyKey,liveBucket])
   const [cursor,setCursor]=useState(rows.length)
   const [playing,setPlaying]=useState(false)
   const [speed,setSpeed]=useState(8)
@@ -78,6 +93,7 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
   const [jump,setJump]=useState('')
   const [only,setOnly]=useState('all')
   const [view,setView]=useState<'signals'|'trades'>('signals')
+  const [panel,setPanel]=useState('Overview')
   const [newest,setNewest]=useState(true)
   const [page,setPage]=useState(0)
   const [overlay,setOverlay]=useState<Record<OverlayKey,boolean>>({opening:true,previous:false,developing:false,execution:true})
@@ -99,8 +115,13 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
   },[loadOlder,rows])
   const complete=cursor===rows.length
   const allBars=useMemo(()=>displayBuckets(rows,width),[rows,width])
-  const bars=useMemo(()=>allBars.filter(bar=>bar.start+width<=limit),[allBars,width,limit])
-  const hover=bars.find(bar=>bar.start===hoveredTime)
+  const bars=useMemo(()=>{
+    const completed=allBars.filter(bar=>bar.start+width<=limit)
+    if(!live||exchangeHistory?.key!==historyKey)return completed
+    return [...new Map([...completed,...exchangeHistory.rows].map(bar=>[bar.start,bar])).values()]
+      .sort((a,b)=>a.start-b.start)
+  },[allBars,width,limit,live,exchangeHistory,historyKey])
+  const hover=liveMarket?.preview?.start===hoveredTime&&liveMarket?.preview?liveMarket.preview:bars.find(bar=>bar.start===hoveredTime)
   const visible=useMemo(()=>run.events.filter(event=>availableAt(event,limit)),[run,limit])
   const windows=useMemo(()=>new Map(run.session_instances.map(window=>[window.id,window])),[run])
   const sessionDate=(id?:string)=>id?windows.get(id)?.local_date??'—':'—'
@@ -192,10 +213,13 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
       const id=event.hoveredObjectId
       if(typeof id==='string') {
         const found=current.find(item=>item.id===id)
-        if(found)setSelected(found.id)
+        if(found){setSelected(found.id);if(live)setPanel('History')}
       }
     })
-    series.current={render:(data,events)=>{
+    series.current={preview:bar=>{
+      candleSeries.update({...bar,time:utc(bar.start)})
+      volume.update({time:utc(bar.start),value:bar.volume,color:bar.close>=bar.open?'#318c7a':'#a74e65'})
+    },render:(data,events)=>{
       current=events
       candleSeries.setData(data.map(bar=>({...bar,time:utc(bar.start)})))
       volume.setData(data.map(bar=>({time:utc(bar.start),value:bar.volume,color:bar.close>=bar.open?'#318c7a':'#a74e65'})))
@@ -219,6 +243,10 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
     series.current?.render(bars,visible.filter(event=>((event.kind==='Entry skipped'||event.kind==='Expired'||event.kind==='Entry expired')
       ?showRejected:showSignals&&signalKinds.has(event.kind))||(overlay.execution&&executionKinds.has(event.kind))))
   },[bars,visible,showSignals,showRejected,overlay.execution])
+  useEffect(()=>{
+    const preview=liveMarket?.preview
+    if(preview?.interval===width&&preview.start>(bars.at(-1)?.start??-1))series.current?.preview(preview)
+  },[liveMarket?.preview,bars,visible,showSignals,showRejected,overlay.execution,width])
   useEffect(()=>{chart.current?.timeScale().fitContent()},[width,mode,!!rows.length])
   useEffect(()=>{
     const scale=chart.current?.timeScale()
@@ -334,7 +362,8 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
     return ()=>instance.remove()
   },[run,limit])
   const pageRows=history.slice(page*25,(page+1)*25)
-  return <section className="gold-replay">
+  return <section className={live?"gold-replay gold-live-layout":"gold-replay"}>
+    <div className="gold-chart-column">
     <h3>{market} {live?'paper chart':'historical chart'}</h3>
     {!live&&mode==='completed'&&<p>Backtest fills <strong>{visible.filter(event=>event.kind==='Entry').length}</strong> ·
       {' '}Skipped entries <strong>{visible.filter(event=>event.kind==='Entry skipped').length}</strong>.
@@ -355,8 +384,10 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
       <label>Speed <select value={speed} onChange={event=>setSpeed(+event.target.value)}>{[1,4,8,24,60].map(value=><option key={value}>{value}</option>)}</select></label>
       </>}
       <label>Chart candles <select value={width} onChange={event=>setWidth(+event.target.value)}>
-        {[1,5,15,30,60].map(value=><option key={value} value={value*minute}>{value===60?'1 hour':value+' min'}</option>)}</select></label>
+        {[1,5,10,15,30,45,60,240,1440].map(value=><option key={value} value={value*minute}>{value>=1440?'1 day':value>=60?value/60+' hour':value+' min'}</option>)}</select></label>
       <button onClick={()=>chart.current?.timeScale().fitContent()}>Fit data</button>
+      {live&&<><button onClick={()=>chart.current?.timeScale().scrollToRealTime()}>Return to live</button>
+        <LiveMarketStatus market={liveMarket}/>{liveMarket?.price!=null&&<strong>{liveMarket.price.toFixed(2)}</strong>}</>}
       {live&&<button disabled={loadingBefore||!rows.length} onClick={()=>void older()}>{loadingBefore?'Loading history…':'Load older history'}</button>}
     </div>
     {!live&&<div className="actions replay-toolbar">
@@ -381,7 +412,16 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
     <small>{hover?`${date.format(hover.start)} IST · O ${price(hover.open)} · H ${price(hover.high)} · L ${price(hover.low)} · C ${price(hover.close)} · Vol ${price(hover.volume)}`:
       'Hover for OHLC and volume. Darker session bands indicate the profile-building period.'}</small>
     <div className="historical-chart"><div className="historical-chart-host" ref={host}/><div className="session-shading" ref={shades}/></div>
-    {overlay.opening&&<div className="replay-profile-readout">
+    </div>
+    <div className={live?'gold-live-inspector':undefined}>
+    {live&&<div className="terminal-tabs gold-live-tabs" role="group" aria-label="Chart details">
+      {['Overview','Profiles','History','Performance'].map(tab=><button key={tab} aria-pressed={panel===tab}
+        onClick={()=>setPanel(tab)}>{tab}</button>)}
+    </div>}
+    <div className={live?'gold-live-panel':undefined} key={live?panel:undefined} tabIndex={live?0:undefined}>
+    {live&&panel==='Overview'&&overview}
+    {live&&panel==='Performance'&&performance}
+    {((live&&panel==='Profiles')||(!live&&overlay.opening))&&<div className="replay-profile-readout">
       <strong>{hover?'Frozen opening profiles at crosshair':'Latest frozen opening profile per session'}</strong>
       {highlightedProfiles.size?<div className="table-wrap"><table><thead><tr><th>Session</th><th>Frozen (IST)</th><th>Valid until (IST)</th>
         <th style={{color:profileColor.vah}}>VAH</th><th style={{color:profileColor.poc}}>POC</th><th style={{color:profileColor.val}}>VAL</th>
@@ -393,6 +433,7 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
       </tr>)}</tbody></table></div>:<p>No valid frozen opening profile at this point in the replay.</p>}
     </div>}
 
+    {(!live||panel==='History')&&<>
     {mode==='chronological'&&Number.isFinite(limit)&&<small>Revealed through {date.format(limit)} IST</small>}
     {!bars.length&&<p>No complete candle at this display timeframe yet.</p>}
     {selectedEvent&&<div className="replay-inspection"><strong>{selectedEvent.kind} · {market} · {selectedEvent.session_name??'—'} · {selectedEvent.family??'—'} · {side(selectedEvent.side)}</strong>
@@ -429,6 +470,9 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
         exit_price:exits.get(event.id)?.fill,net_pnl:exits.get(event.id)?.trade_pnl,
       })))}>Export CSV</button>
     </div>
+    {history.length>25&&<div className="actions replay-toolbar"><button disabled={page===0} onClick={()=>setPage(page-1)}>Previous page</button>
+      <span>Page {page+1} of {Math.ceil(history.length/25)}</span>
+      <button disabled={(page+1)*25>=history.length} onClick={()=>setPage(page+1)}>Next page</button></div>}
     <div className="table-wrap"><table><thead><tr>{['Time (IST)','Session / local date','Setup','Event','Price','Stop','Target','Exit','Net P&L','Reason'].map(name=><th key={name}>{name}</th>)}</tr></thead>
       <tbody>{pageRows.map(event=>{
         const exit=exits.get(event.id)
@@ -438,8 +482,6 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
           <td>{exit?`${exit.kind} · ${price(exit.fill)}`:'—'}</td><td className={exit?.trade_pnl==null?undefined:pnlClass(exit.trade_pnl)}>{exit?.trade_pnl==null?'—':pnlText(exit.trade_pnl)}</td><td>{event.reason??'—'}</td></tr>
       })}</tbody></table></div>
     {!history.length&&<p>No matching events in the displayed period.</p>}
-    {history.length>25&&<div className="actions"><button disabled={page===0} onClick={()=>setPage(page-1)}>Previous page</button>
-      <button disabled={(page+1)*25>=history.length} onClick={()=>setPage(page+1)}>Next page</button></div>}
     {mode==='completed'&&<details><summary>Session dates and coverage</summary><div className="table-wrap"><table>
       <thead><tr>{['Session','Local date','Open (IST)','Freeze (IST)','Close (IST)','Outcome'].map(label=><th key={label}>{label}</th>)}</tr></thead>
       <tbody>{run.session_instances.map(item=>{
@@ -452,10 +494,13 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
         return <tr key={item.id}><td>{item.name}</td><td>{item.local_date}</td><td>{date.format(item.start)}</td>
           <td>{date.format(item.freeze)}</td><td>{date.format(item.end)}</td><td>{status}</td></tr>
       })}</tbody></table></div></details>}
+    </>}
     {!live&&mode==='completed'&&<dl className="levels">{Object.entries(summary).map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>}
     {!live&&<details open={mode==='completed'}><summary>Portfolio equity</summary>
       <p>Mark-to-market equity (green) and realized wallet balance (blue) in USDT. Evaluation begins {date.format(cutoff)} IST.</p>
       <div className="replay-equity" ref={equityHost}/>
     </details>}
+    </div>
+    </div>
   </section>
 }

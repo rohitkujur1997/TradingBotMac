@@ -1,3 +1,4 @@
+import type {ReactNode} from 'react'
 import {GoldPresetSelector,GoldStrategyLibrary,goldPresetSelectionKey,type GoldPreset} from './GoldPresets'
 import {GoldPaperPerformance,GoldPerformance,type GoldPerformanceGroup} from './GoldPerformance'
 import {TerminalDialog} from './TerminalDialog'
@@ -80,7 +81,7 @@ function GoldSessionStrip({sessions,position,events}:{sessions:SessionWindow[];p
   })}</div>
 }
 
-function LiveGoldChart({data,request,highlighted}:{data:GoldState;request:Request;highlighted?:string}) {
+function LiveGoldChart({data,request,highlighted,overview}:{data:GoldState;request:Request;highlighted?:string;overview:ReactNode}) {
   const [past,setPast]=useState<{rows:Candle[];events:HistoricalEvent[]}>({rows:[],events:[]})
   const loadOlder=useCallback(async (before:number)=>{
     const {candles,before:start}=await request<{candles:Candle[];before:number}>(
@@ -112,7 +113,8 @@ function LiveGoldChart({data,request,highlighted}:{data:GoldState;request:Reques
     return {events,session_instances:[...windows.values()],equity_points:[],breakdown:[],configuration_id:''}
   },[data.calendar.sessions,data.events,currentHistory,past.events])
   return <GoldTradingChart rows={rows} run={run} market={data.market_symbol??String(data.effective_config.symbol)}
-    cutoff={0} summary={{}} initialEquity={data.account.balance} loadOlder={loadOlder} highlighted={highlighted}/>
+    cutoff={0} summary={{}} initialEquity={data.account.balance} loadOlder={loadOlder} highlighted={highlighted}
+    overview={overview} performance={<GoldPaperPerformance request={request}/>}/>
 }
 
 async function loadChartEvents(request:Request,start:number,end:number,signal?:AbortSignal){
@@ -202,7 +204,6 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
   const [error,setError]=useState('')
   const [pollError,setPollError]=useState('')
   const [busy,setBusy]=useState(false)
-  const [paperAnalytics,setPaperAnalytics]=useState(false)
   const [workspaceSettings,setWorkspaceSettings]=useState(false)
   const [settingsSection,setSettingsSection]=useState("General")
   const currentMinute=Math.floor(Date.now()/60_000)*60_000
@@ -281,7 +282,7 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
   const research=view==='Replay'&&unified
   const replayUsesSnapshot=!!loadedResult||savedPresets.some(item=>item.id===loadedPreset)
   const preset=[7,30,90,180].find(days=>istStamp(range.end)-istStamp(range.start)===days*86_400_000)
-  return <section className={view==='Workspace'?'gold-desk':research?'research-workspace':'panel settings gold-wide'}>
+  return <section className={view==='Workspace'?(showLibrary?'gold-desk':'gold-desk gold-desk-viewport'):research?'research-workspace':'panel settings gold-wide'}>
     {view!=='Workspace'&&!research&&<h2>{view==='Replay'?title+' backtest':title}</h2>}
     {error && <p role="alert">{error}</p>}
     {pollError && <p role="status">{pollError}</p>}
@@ -314,9 +315,8 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
       <GoldSessionStrip sessions={data.calendar.sessions??[]} position={position} events={data.events}/>
       {data.error&&<p role="status">{data.error}</p>}
       {data.account.daily_locked&&<p role="status">Daily loss lockout active until the next UTC trading day</p>}
-      <div className="gold-desk-grid">
-        <section className="gold-chart-panel"><LiveGoldChart data={data} request={request} highlighted={highlightedEvent}/></section>
-        <div className="gold-inspector" aria-label="Gold inspector">
+      <section className="gold-chart-panel"><LiveGoldChart data={data} request={request} highlighted={highlightedEvent}
+        overview={<div className="gold-inspector" aria-label="Gold inspector">
           <section><h3>Active position</h3>{position?<dl>
             <dt>Side</dt><dd className={position.side===1?'green':'red'}>{position.side===1?'Long':'Short'}</dd>
             <dt>Session</dt><dd>{position.session_id?.split(':')[0]??'—'}</dd>
@@ -340,12 +340,9 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
             .slice(0,4).map(event=><p key={event.id}>{timestamp(event.time,zone)} · {event.session_name??'Gold'} · {event.kind}</p>)}
             {!data.events.some(event=>['Confirmed','Monitoring only','Entry skipped','Entry','Stop','Target','Early exit','Liquidation'].includes(event.kind))&&<p>No recent execution activity.</p>}
           </section>
-        </div>
-      </div>
+        </div>}/>
+      </section>
     </>}
-    {view==='Workspace'&&!showLibrary&&<details onToggle={event=>setPaperAnalytics(event.currentTarget.open)}>
-      <summary>Paper session performance</summary>{paperAnalytics&&<GoldPaperPerformance request={request}/>}
-    </details>}
     {(view==='Strategy'||view==='Workspace')&&workspaceSettings && <TerminalDialog title="Gold strategy settings" subtitle="Unified Gold · Paper trading"
       dirty={!!draft&&JSON.stringify(draft)!==JSON.stringify(data.config)}
       onClose={()=>{setDraft(null);setWorkspaceSettings(false)}}

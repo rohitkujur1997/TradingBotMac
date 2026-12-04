@@ -1,11 +1,12 @@
 import asyncio
 from copy import deepcopy
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import asdict, replace
 from datetime import datetime, time as clock_time
 import json
 from time import time
 import os
+import re
 from pathlib import Path
 from time import monotonic
 from math import isfinite
@@ -16,7 +17,7 @@ from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, Response, StreamingResponse
 import httpx
 import truststore
 from pydantic import BaseModel, Field, field_validator
@@ -40,6 +41,7 @@ from .paper import Paper, Risk
 from .paper_reset import PaperReset
 from .sessions import IST
 from .portfolio import BINOCULAR, GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED
+from .market_data import MarketDataHub
 from .macos_notifications import NativePreferences
 from .telegram_keychain import TelegramKeychain, valid_token
 from .telegram_transport import TelegramTransport
@@ -471,6 +473,7 @@ async def lifespan(app):
             app.state.scanner = Scanner(PublicBingX(client), database.driver_connection, context)
             market_socket = MarketSocket(context)
             app.state.scanner.market_socket = market_socket
+            app.state.market_data = MarketDataHub(market_socket, app.state.scanner.exchange)
             app.state.liquidity = LiquidityService(context, market_socket, path.with_name(path.stem + "-depth.sqlite"),
                                                    app.state.scanner.load("liquidity_settings"))
             app.state.gold = GoldRuntime(app.state.scanner, market_socket)
@@ -1586,6 +1589,41 @@ async def liquidity_structure(symbol: str, interval: str):
     previous = service.daily_ranges.get(symbol, {}).get(anchor // DAY - 1)
     return dict(candles=[asdict(bar) for bar in candles], zones=structure(candles),
                 metadata=metadata[1], previous_day=previous)
+
+
+@app.get("/api/market-history/{symbol}/{interval}")
+async def market_history(symbol: str, interval: str, before: int | None = Query(None, gt=0)):
+    if interval not in INTERVALS or not re.fullmatch(r"[A-Z0-9]{1,32}-USDT", symbol):
+        raise HTTPException(422, "Invalid contract or interval")
+    exchange = scanner().exchange
+    try:
+        now = await exchange.time()
+        cutoff = min(now, before) if before else now
+        cutoff = cutoff // INTERVALS[interval] * INTERVALS[interval]
+        rows = await exchange.candles(symbol, native_interval(interval), limit=360, endTime=cutoff-1)
+    except (ValueError, httpx.HTTPError) as error:
+        raise HTTPException(502, "Market history unavailable") from error
+    return [asdict(row) for row in aggregate(rows, INTERVALS[interval], cutoff)]
+
+
+@app.get("/api/market-stream/{symbol}/{interval}")
+async def market_stream(symbol: str, interval: str):
+    if interval not in INTERVALS or not re.fullmatch(r"[A-Z0-9]{1,32}-USDT", symbol):
+        raise HTTPException(422, "Invalid contract or interval")
+    hub = app.state.market_data
+    if hub.clients >= 16:
+        raise HTTPException(429, "Too many market streams")
+    hub.clients += 1
+
+    async def events():
+        try:
+            async with aclosing(hub.stream(symbol, interval)) as stream:
+                async for event in stream:
+                    yield event
+        finally:
+            hub.clients -= 1
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/chart/{symbol}/{interval}")
