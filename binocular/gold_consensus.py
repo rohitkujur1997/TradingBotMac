@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from .gold_unified import GoldSignalFamily
 from .gold_search import FILTERS, PARAMETERS
 from .gold_presets import effective_config
 
@@ -17,7 +18,7 @@ class ConsensusQuery(BaseModel):
     metric: Literal["net", "profit_factor", "drawdown", "expectancy", "risk_adjusted"] = "net"
     top: int = Field(20, ge=1, le=1000)
     session: Literal["all", "Sydney", "Tokyo", "London", "New York"] | None = None
-    family: Literal["both", "breakout", "reversal"] | None = None
+    family: GoldSignalFamily | None = None
     minimum_closed: int = Field(0, ge=0)
     maximum_drawdown: float | None = Field(None, ge=0)
     positive_validation: bool = False

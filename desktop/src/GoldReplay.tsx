@@ -1,7 +1,9 @@
+import {DrawingTools} from './ChartDrawings'
+import {addCandles,addVolume,volumePoint} from './CandleChart'
 import type {ReactNode} from 'react'
 import {LiveMarketStatus,loadMarketHistory,useLiveMarket} from './LiveMarket'
 import {useEffect,useMemo,useRef,useState,useCallback} from 'react'
-import {CandlestickSeries,HistogramSeries,LineSeries,LineStyle,TickMarkType,createChart,createSeriesMarkers,type Time,type UTCTimestamp,type ISeriesApi} from 'lightweight-charts'
+import {LineSeries,LineStyle,TickMarkType,createChart,createSeriesMarkers,type Time,type UTCTimestamp,type ISeriesApi} from 'lightweight-charts'
 import {exportCsv} from './exportCsv'
 import {EntryDiagnostics,type EntryAudit} from './EntryDiagnostics'
 import {availableAt,eventBucket,profileBucketRange} from './goldChartTiming'
@@ -65,7 +67,8 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
   const shades=useRef<HTMLDivElement>(null)
   const equityHost=useRef<HTMLDivElement>(null)
   const chart=useRef<ReturnType<typeof createChart>|null>(null)
-  const series=useRef<{render:(bars:HistoricalCandle[],events:HistoricalEvent[])=>void; preview:(bar:HistoricalCandle)=>void}|null>(null)
+  const drawingSeries=useRef<ISeriesApi<'Candlestick'>|null>(null)
+  const series=useRef<{render:(bars:HistoricalCandle[],events:HistoricalEvent[])=>void; preview:(bar:HistoricalCandle|null)=>void}|null>(null)
   const live=!!loadOlder
   const [loadingBefore,setLoadingBefore]=useState(false)
   const [historyError,setHistoryError]=useState('')
@@ -77,6 +80,7 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
   const [exchangeHistory,setExchangeHistory]=useState<{key:string; rows:HistoricalCandle[]}>()
   const historyKey=`${market}/${liveInterval}`
   const liveBucket=liveMarket?.preview?.start
+  const liveConnected=liveMarket?.connected
   useEffect(()=>{
     if(!live||!liveInterval||width===minute)return
     const controller=new AbortController()
@@ -84,7 +88,7 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
       if(!controller.signal.aborted)setExchangeHistory({key:historyKey,rows})
     }).catch(()=>{})
     return ()=>controller.abort()
-  },[live,market,liveInterval,width,historyKey,liveBucket])
+  },[live,market,liveInterval,width,historyKey,liveBucket,liveConnected])
   const [cursor,setCursor]=useState(rows.length)
   const [playing,setPlaying]=useState(false)
   const [speed,setSpeed]=useState(8)
@@ -203,9 +207,9 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
       localization:{timeFormatter:(time:Time)=>date.format(Number(time)*1000)},
       timeScale:{timeVisible:true,minBarSpacing:.05,tickMarkFormatter:(time:Time,kind:TickMarkType)=>(kind===TickMarkType.Time?tickHour:tickDay).format(Number(time)*1000)}})
     chart.current=instance
-    const candleSeries=instance.addSeries(CandlestickSeries,{priceFormat:{type:'price',precision:2,minMove:.01}})
-    const volume=instance.addSeries(HistogramSeries,{priceScaleId:'',priceFormat:{type:'volume'}})
-    volume.priceScale().applyOptions({scaleMargins:{top:.8,bottom:0}})
+    const candleSeries=addCandles(instance,{precision:2})
+    drawingSeries.current=candleSeries
+    const volume=addVolume(instance)
     const markers=createSeriesMarkers(candleSeries,[])
     let current:HistoricalEvent[]=[]
     instance.subscribeCrosshairMove(event=>setHoveredTime(event.time?Number(event.time)*1000:undefined))
@@ -216,13 +220,20 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
         if(found){setSelected(found.id);if(live)setPanel('History')}
       }
     })
+    let previewShown=false
     series.current={preview:bar=>{
+      if(!bar){
+        if(previewShown){candleSeries.pop(1);volume.pop(1);previewShown=false}
+        return
+      }
+      previewShown=true
       candleSeries.update({...bar,time:utc(bar.start)})
-      volume.update({time:utc(bar.start),value:bar.volume,color:bar.close>=bar.open?'#318c7a':'#a74e65'})
+      volume.update(volumePoint(bar))
     },render:(data,events)=>{
+      previewShown=false
       current=events
       candleSeries.setData(data.map(bar=>({...bar,time:utc(bar.start)})))
-      volume.setData(data.map(bar=>({time:utc(bar.start),value:bar.volume,color:bar.close>=bar.open?'#318c7a':'#a74e65'})))
+      volume.setData(data.map(volumePoint))
       const starts=new Set(data.map(bar=>bar.start))
       const interval=data[0]?.interval??minute
       markers.setMarkers(events.filter(event=>starts.has(eventBucket(event,interval))).map(event=>({
@@ -237,16 +248,16 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
           event.kind==='Candidate'?`${event.family} ${side(event.side)}`:event.kind:undefined,
       })))
     }}
-    return ()=>{series.current=null;chart.current=null;instance.remove()}
+    return ()=>{series.current=null;chart.current=null;drawingSeries.current=null;instance.remove()}
   },[])
   useEffect(()=>{
     series.current?.render(bars,visible.filter(event=>((event.kind==='Entry skipped'||event.kind==='Expired'||event.kind==='Entry expired')
       ?showRejected:showSignals&&signalKinds.has(event.kind))||(overlay.execution&&executionKinds.has(event.kind))))
   },[bars,visible,showSignals,showRejected,overlay.execution])
   useEffect(()=>{
-    const preview=liveMarket?.preview
-    if(preview?.interval===width&&preview.start>(bars.at(-1)?.start??-1))series.current?.preview(preview)
-  },[liveMarket?.preview,bars,visible,showSignals,showRejected,overlay.execution,width])
+    const preview=liveConnected&&!liveMarket?.stale?liveMarket?.preview:null
+    series.current?.preview(preview?.interval===width&&preview.start>(bars.at(-1)?.start??-1)?preview:null)
+  },[liveConnected,liveMarket?.stale,liveMarket?.preview,bars,visible,showSignals,showRejected,overlay.execution,width])
   useEffect(()=>{chart.current?.timeScale().fitContent()},[width,mode,!!rows.length])
   useEffect(()=>{
     const scale=chart.current?.timeScale()
@@ -399,6 +410,7 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
       <button disabled={!jump} onClick={()=>{const time=istStamp(jump);setPlaying(false);if(mode==='chronological')seek(time);setFocus(time)}}>Jump (IST)</button>
       <span>{mode==='completed'?'Completed results':`Chronological replay · ${cursor} / ${rows.length} candles`} · Execution 1m</span>
     </div>}
+    {live&&<DrawingTools key={historyKey} chart={chart} series={drawingSeries} storageKey={historyKey} ready={!!bars.length}/>}
     {historyError&&<p role="alert">{historyError}</p>}
     <div className="actions replay-toolbar">
       <label><input type="checkbox" checked={analysis} onChange={event=>setAnalysis(event.target.checked)}/>Analysis periods</label>

@@ -18,3 +18,17 @@ export function csvText(rows:Record<string,unknown>[]) {
   }
   return [columns.map(cell).join(','),...rows.map(row=>columns.map(key=>cell(row[key])).join(','))].join('\r\n')
 }
+
+export function paperQuoteEstimate(
+  position:{symbol:string;side?:number;quantity:number;fill_price:number;fee_rate?:number},
+  market:{symbol:string;quote:{time:number;bid:number;ask:number}|null;maxAge:number},
+  now:number,
+) {
+  const {quote}=market
+  if(!quote||position.symbol!==market.symbol||now-quote.time < -1000||now-quote.time > market.maxAge)return
+  const {side,quantity,fill_price,fee_rate}=position
+  if(side!==1&&side!==-1)return
+  const price=side===1?quote.bid:quote.ask
+  const pnl=fee_rate===undefined?undefined:quantity*(side*(price-fill_price)-fee_rate*(price+fill_price))
+  return {price,pnl}
+}

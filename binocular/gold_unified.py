@@ -15,6 +15,7 @@ from .domain import Candle, aggregate
 from .entry import entry_economics
 from .gold import MINUTE, GoldConfig, volume_profile
 from .portfolio import GOLD_UNIFIED
+from .market_structure import update_structure
 
 DAY = 1440 * MINUTE
 GOLD_MAX_PAPER_LEVERAGE = 75
@@ -97,8 +98,11 @@ class SessionWindow(BaseModel):
                        enabled=self.enabled)
 
 
+GoldSignalFamily = Literal["both", "breakout", "reversal", "structure_breakout",
+                           "structure_reversal", "liquidity_sweep", "hybrid"]
+STRUCTURE_FAMILIES = ("structure_breakout", "structure_reversal", "liquidity_sweep", "hybrid")
 SessionName = Literal["Sydney", "Tokyo", "London", "New York"]
-SESSION_STRATEGY_FIELDS = ("signal_family", "confirmation_minutes", "atr_period", "atr_buffer",
+SESSION_STRATEGY_FIELDS = ("signal_family", "pivot_strength", "confirmation_minutes", "atr_period", "atr_buffer",
                            "target_r", "bins", "value_area", "profile_mode", "partial_fraction",
                            "trailing_atr", "break_even_r", "enforce_min_net_rr", "min_reward_risk",
                            "require_positive_net_reward", "enforce_session_risk_limit", "max_trades")
@@ -141,7 +145,8 @@ class UnifiedGoldConfig(GoldConfig):
     max_entry_slippage_bps: float = Field(5, ge=0, le=100)
     sync_alert_seconds: int = Field(30, ge=5, le=300)
     quote_age_ms: int = Field(5_000, ge=1, le=30_000)
-    signal_family: Literal["both", "breakout", "reversal"] = "both"
+    signal_family: GoldSignalFamily = "both"
+    pivot_strength: int = Field(3, ge=1, le=12)
     session_filter: Literal["all", "Sydney", "Tokyo", "London", "New York"] = "all"
     session_strategies: dict[SessionName, SessionStrategy] = Field(default_factory=dict)
     sessions: tuple[SessionWindow, ...] = (
@@ -156,7 +161,7 @@ class UnifiedGoldConfig(GoldConfig):
     def migrate_market_execution(cls, data):
         if isinstance(data, dict):
             obsolete = {"breakout_execution", "reversal_execution", "max_entry_deviation_bps",
-                        "max_entry_atr", "max_entry_age_ms"}
+                        "max_entry_atr", "max_entry_age_ms", "max_confirmation_age_ms"}
             return {key: value for key, value in data.items() if key not in obsolete}
         return data
 
@@ -175,6 +180,8 @@ class UnifiedGoldConfig(GoldConfig):
     @cached_property
     def configuration_revision(self):
         data = self.model_dump(mode="json")
+        if data["pivot_strength"] == 3:
+            data.pop("pivot_strength")
         for session in data["sessions"]:
             session["closed_dates"].sort()
         return sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:16]
@@ -219,6 +226,7 @@ class UnifiedGoldConfig(GoldConfig):
         events, candidates = [], []
         if not contiguous:
             recent.clear()
+            state.pop("market_structure", None)
             events.extend(dict(kind="Profile invalidated", session_id=key, window=session.get("window"),
                                reason="Missing candles")
                           for key, session in book.items() if session.get("valid"))
@@ -226,6 +234,26 @@ class UnifiedGoldConfig(GoldConfig):
                 item.update(valid=False, pending=None)
         recent.append(asdict(candle))
         del recent[:-60]
+        structure_modes = {strategy.pivot_strength for strategy in (self, *self.session_configurations.values())
+                           if strategy.signal_family in STRUCTURE_FAMILIES}
+        structure = {}
+        if not structure_modes:
+            state.pop("market_structure", None)
+        if structure_modes and candle.end % (15 * MINUTE) == 0 and len(recent) >= 15:
+            book_structure = state.setdefault("market_structure", {})
+            for key in list(book_structure):
+                if int(key) not in structure_modes:
+                    book_structure.pop(key)
+            primary = aggregate([Candle(**row) for row in recent[-15:]], 15 * MINUTE, candle.end)
+            hourly = aggregate([Candle(**row) for row in recent], 60 * MINUTE, candle.end)
+            if primary:
+                for strength in structure_modes:
+                    track = book_structure.setdefault(str(strength), {"primary": {}, "hourly": {}})
+                    events_at_close = update_structure(track["primary"], primary[-1], strength)
+                    if hourly:
+                        update_structure(track["hourly"], hourly[-1], strength)
+                    structure[strength] = (events_at_close, track["hourly"].get("trend", 0))
+
         active = {window["id"]: window for window in self.active_market_sessions(candle.start)}
         for key in list(book.keys() - active.keys()):
             session = book.pop(key)
@@ -258,7 +286,7 @@ class UnifiedGoldConfig(GoldConfig):
             session = book[key]
             parameters = {field:getattr(strategy,field) for field in SESSION_STRATEGY_FIELDS}
             previous = session.get("strategy_parameters")
-            if previous is not None and previous != parameters:
+            if previous is not None and {"pivot_strength": 3, **previous} != parameters:
                 pending = session.pop("pending",None)
                 if pending:
                     events.append(dict(kind="Expired",session_id=key,window=window,
@@ -303,7 +331,10 @@ class UnifiedGoldConfig(GoldConfig):
                     events.append(dict(kind="Session completed", session_id=key, window=window, **levels))
             if candle.start >= window["freeze"] and session["levels"] and candle.end < window["end"]:
                 pending = session.get("pending")
-                signal = strategy.confirm(session, recent, candle, state["ranges"][-strategy.atr_period:])
+                ranges = state["ranges"][-strategy.atr_period:]
+                signal = (strategy.confirm(session, recent, candle, ranges, structure.get(strategy.pivot_strength))
+                          if strategy.signal_family in STRUCTURE_FAMILIES else
+                          strategy.confirm(session, recent, candle, ranges))
                 next_pending = session.get("pending")
                 trace = dict(session_id=key, session_name=name, configuration_revision=strategy.configuration_revision,
                              execution_eligible=self.session_execution_enabled(name))
@@ -357,7 +388,7 @@ class UnifiedGoldConfig(GoldConfig):
                            price=candle.close, **candidate) for candidate in candidates if candidate is not chosen)
         return events, chosen
 
-    def confirm(self, session, recent, candle, ranges):
+    def confirm(self, session, recent, candle, ranges, structure=None):
         if len(ranges) < self.atr_period:
             return None
         atr = sum(ranges) / len(ranges)
@@ -377,8 +408,9 @@ class UnifiedGoldConfig(GoldConfig):
                                                 confirmation_minutes=self.confirmation_minutes))
             else:
                 stop = pending["extreme"] - side * atr * self.atr_buffer
-                target = (levels["poc"] if family == "reversal" else
-                          candle.close + side * self.target_r * abs(candle.close - stop))
+                target = (levels["poc"] if family == "reversal" else pending.get("target"))
+                if target is None:
+                    target = candle.close + side * self.target_r * abs(candle.close - stop)
                 reference_fill = candle.close * (1 + side * (self.slippage_bps + self.spread_bps / 2) / 10_000)
                 diagnostics = entry_economics(side=side, intended=candle.close, fill=reference_fill,
                     stop=stop, target=target, fee_rate=self.fee_bps / 10_000, slip_bps=self.slippage_bps,
@@ -400,14 +432,31 @@ class UnifiedGoldConfig(GoldConfig):
         prior = session["accepted"]
         session["accepted"] = outside
         swept_high, swept_low = primary.high > vah, primary.low < val
-        if outside and outside != prior and self.signal_family != "reversal":
+        if self.signal_family in STRUCTURE_FAMILIES:
+            events, regime = structure or ([], 0)
+            kind = {"structure_breakout": "BOS", "structure_reversal": "CHoCH",
+                    "liquidity_sweep": "Sweep", "hybrid": "BOS"}[self.signal_family]
+            matches = [event for event in events if event["kind"] == kind and (
+                self.signal_family != "hybrid" or event["side"] == outside == regime and outside != prior)]
+            if len(matches) != 1:
+                return None
+            event = matches[0]
+            side, family = event["side"], self.signal_family
+            boundary, extreme = event["boundary"], event["extreme"]
+            if family == "hybrid":
+                boundary = max(boundary, vah) if side == 1 else min(boundary, val)
+                extreme = boundary
+        elif outside and outside != prior and self.signal_family != "reversal":
             side, family = outside, "breakout"
         elif not outside and swept_high != swept_low and not prior and self.signal_family != "breakout":
             side, family = (-1 if swept_high else 1), "reversal"
         else:
             return None
-        boundary = vah if (side == 1) == (family == "breakout") else val
-        extreme = boundary if family == "breakout" else primary.low if side == 1 else primary.high
+        if family in ("breakout", "reversal"):
+            boundary = vah if (side == 1) == (family == "breakout") else val
+            extreme = boundary if family == "breakout" else primary.low if side == 1 else primary.high
         session["pending"] = dict(side=side, family=family, boundary=boundary, extreme=extreme,
                                   close=primary.close, expires=candle.end + self.confirmation_minutes * MINUTE)
+        if family == "liquidity_sweep" and event.get("target") is not None:
+            session["pending"]["target"] = event["target"]
         return None

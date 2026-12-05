@@ -161,17 +161,21 @@ def test_worker_reconciles_existing_paper_position_after_restart(monkeypatch, tm
         scanner = SimpleNamespace(exchange=Exchange(), database=db.driver_connection, stop=False,
                                   load=lambda key: raw if key == "gold_unified" else None)
         raw = json.dumps({**config.model_dump(mode="json"), "breakout_execution": policy,
-                          "reversal_execution": "LIMIT", "max_entry_age_ms": 120000})
+                          "reversal_execution": "LIMIT", "max_entry_age_ms": 120000,
+                          "max_confirmation_age_ms": 60000})
         with db.driver_connection:
             db.driver_connection.execute("INSERT INTO settings VALUES ('gold_unified',?)", (raw,))
         socket = SimpleNamespace(attach=lambda *_: None)
         worker = gold_runtime.GoldRuntime(scanner, socket, UnifiedGoldConfig)
         saved = json.loads(db.driver_connection.execute("SELECT value FROM settings WHERE key='gold_unified'").fetchone()[0])
-        assert not {"breakout_execution", "reversal_execution", "max_entry_age_ms"} & saved.keys()
+        assert not {"breakout_execution", "reversal_execution", "max_entry_age_ms",
+                    "max_confirmation_age_ms"} & saved.keys()
         assert saved["sessions"] == config.model_dump(mode="json")["sessions"]
         asyncio.run(worker.reconcile())
         asyncio.run(worker.reconcile())
         assert worker.checkpoint["position"]
+        legacy_config = {**worker.checkpoint["config"], "max_confirmation_age_ms": 60000}
+        worker.paper.commit({**worker.checkpoint, "config": legacy_config})
         restored = gold_runtime.GoldRuntime(scanner, socket, UnifiedGoldConfig)
         now = opened + 40 * MINUTE + 1000
         asyncio.run(restored.reconcile())

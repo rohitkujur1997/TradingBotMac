@@ -34,7 +34,7 @@ from .gold_search import PARAMETERS, SearchOptions, search_plan
 from .gold import GoldConfig, MINUTE
 from .gold_runtime import GoldRuntime, minutes
 from .gold_ny import NewYorkConfig
-from .gold_unified import GOLD_MAX_PAPER_LEVERAGE, SESSION_STRATEGY_FIELDS, SessionName, UnifiedGoldConfig, instrument_terms
+from .gold_unified import GoldSignalFamily, GOLD_MAX_PAPER_LEVERAGE, SESSION_STRATEGY_FIELDS, SessionName, UnifiedGoldConfig, instrument_terms
 from .liquidity import LiquidityService, structure
 from .notifications import NotificationEvent, Notice, NotificationPreferences, NotificationService, paper_guard
 from .paper import Paper, Risk
@@ -718,6 +718,7 @@ async def portfolios(include_activity: bool = False, include_ledger: bool = Fals
                 workers=app.state.automation.snapshot(),
                 resources=app.state.automation.resources(),
                 websocket_reconnects=max(0, getattr(s.market_socket, "connections", 0) - 1),
+                market_metrics=market_diagnostics(s.market_socket, getattr(app.state, "market_data", None)),
                 pending_deliveries={table: s.database.execute(
                     f"SELECT COUNT(*) FROM {table} WHERE status='pending'").fetchone()[0]
                     for table in ("notification_outbox", "mac_notification")},
@@ -1076,7 +1077,7 @@ async def unified_gold_replay(start: int, end: int, holdout: bool = False,
                               capital: float | None = Query(None, ge=1, le=1e9),
                               leverage: float | None = Query(None, ge=1, le=GOLD_MAX_PAPER_LEVERAGE),
                               session: Literal["all", "Sydney", "Tokyo", "London", "New York"] = "all",
-                              family: Literal["both", "breakout", "reversal"] = "both",
+                              family: GoldSignalFamily = "both",
                               entry_policy: Policy | None = None,
                               confirmation_minutes: int | None = None,
                               entry_filters: Literal["saved", "on", "off"] = "saved",
@@ -1114,7 +1115,7 @@ class GoldOptimizationRequest(BaseModel):
     end: int
     capital: float = Field(gt=0, le=1e9)
     session: Literal["all", "Sydney", "Tokyo", "London", "New York"] = "all"
-    family: Literal["both", "breakout", "reversal"] = "both"
+    family: GoldSignalFamily = "both"
     leverage: float | None = Field(None, ge=1, le=GOLD_MAX_PAPER_LEVERAGE)
     margin_mode: Literal["cross", "isolated"] | None = None
     risk_fraction: float | None = Field(None, gt=0, le=.01)
@@ -1723,11 +1724,22 @@ async def chart_preview(symbol: str, interval: str):
     return {"preview": s.previews.get((symbol, interval))}
 
 
+def market_diagnostics(socket, hub):
+    now = int(time() * 1000)
+    lags = [max(0, feed.received_at - feed.stamp) for feed in hub.feeds.values()
+            if feed.stamp and getattr(feed, "received_at", None) and now - feed.received_at < 15_000] if hub else []
+    return dict(streams=hub.clients if hub else 0, instruments=len(hub.symbols) if hub else 0,
+                packets=getattr(socket, "received", 0), malformed_dispatches=getattr(socket, "malformed", 0),
+                dispatch_ms=round(getattr(socket, "dispatch_ms", 0.), 3),
+                largest_recent_candle_lag_ms=max(lags, default=None))
+
+
 @app.get("/api/diagnostics")
 async def diagnostics():
     s = scanner()
     liquidity = app.state.liquidity
     return dict(scanner=s.status, candle_streams=len(s.watchlist.subscriptions()),
+                market_metrics=market_diagnostics(s.market_socket, getattr(app.state, "market_data", None)),
                 active_chart_windows=len(s.data), sockets=int(bool(s.market_socket and s.market_socket.connected)),
                 recorded_contracts=liquidity.settings["symbols"], retention_hours=liquidity.settings["retention_hours"])
 

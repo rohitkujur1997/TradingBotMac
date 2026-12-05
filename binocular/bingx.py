@@ -43,7 +43,7 @@ class PublicBingX:
 
     async def get(self, path, *, normalize_candles=False, **params):
         ttl = (1 if path.endswith("/server/time") else 300 if path.endswith("/contracts")
-               else 2 if path.endswith("/klines") else 0)
+               else 2 if path.endswith("/klines") else 45 if path.endswith("/premiumIndex") else 0)
         key = path, normalize_candles, tuple(sorted(params.items()))
         lock = self.locks.setdefault(path, asyncio.Lock())
         async with lock:
@@ -176,6 +176,8 @@ class MarketSocket:
         self.ssl_context = ssl_context
         self.clients = {}
         self.connections = 0
+        self.received = self.malformed = 0
+        self.dispatch_ms = 0.
         self.changed = asyncio.Event()
         self.connected = False
         self.task = None
@@ -245,12 +247,16 @@ class MarketSocket:
                             raise ValueError(f"BingX subscription declined ({packet['code']})")
                         if not channel or not packet.get("data"):
                             continue
+                        received_at = monotonic()
+                        self.received += 1
                         for channels, callback, _ in tuple(self.clients.values()):
                             if channel in channels:
                                 try:
                                     callback(packet)
                                 except (ValueError, TypeError, KeyError, IndexError):
+                                    self.malformed += 1
                                     log.warning("Ignoring malformed market update on %s", channel)
+                        self.dispatch_ms += .05 * ((monotonic() - received_at) * 1000 - self.dispatch_ms)
             except (OSError, ValueError, TimeoutError, WebSocketException):
                 self.status(False)
                 if self.clients:

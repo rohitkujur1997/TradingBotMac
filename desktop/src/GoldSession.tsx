@@ -1,3 +1,4 @@
+import {goldFamilies,goldFamilyLabel} from './goldFamilies'
 import type {ReactNode} from 'react'
 import {GoldPresetSelector,GoldStrategyLibrary,goldPresetSelectionKey,type GoldPreset} from './GoldPresets'
 import {GoldPaperPerformance,GoldPerformance,type GoldPerformanceGroup} from './GoldPerformance'
@@ -29,6 +30,8 @@ type GoldState = {execution_mode:string;pending_activation_waiting_for_position?
   session_activity?:{session:string;family:string;candidates:number;confirmations:number;rejections:number;entries:number;
     targets:number;stops:number;early_exits:number;pnl:number}[];
   events:Audit[]; candles:Candle[]; heartbeat:number|null; last_market_update:number|null;
+  market_structure?:Record<string,{end:number|null;trend:number|null;
+    high?:{price:number;label:string};low?:{price:number;label:string}}>;
   context?:{direction:string; range:number; as_of:number}; error:string|null; websocket:boolean; status:string; service:string; funding_status:string; funding_unverified_minutes:number
 }
 type ReplayRun = {equity_curve:number[];weekday_pnl:Record<string,number>;rejected_signals:Record<string,number>;realized_r:number[];profile_method:string;
@@ -72,9 +75,9 @@ function GoldSessionStrip({sessions,position,events}:{sessions:SessionWindow[];p
       {!current&&reference&&referenceTime!=null&&
         <div>Reference only · {timestamp(referenceTime,'Asia/Kolkata')} IST</div>}
       <div>{session.execution_enabled?'Execution enabled':'Execution disabled · monitoring only'}</div>
-      {(['breakout','reversal'] as const).map(family=>{
+      {[...new Set(['breakout','reversal',...Object.keys(session.latest_by_family??{})])].map(family=>{
         const signal=session.latest_by_family?.[family]
-        return <div key={family}>{family==='breakout'?'Breakout':'Reversal'} · {signal?(signal.side===1?'Long':'Short'):'—'}</div>
+        return <div key={family}>{goldFamilyLabel(family)} · {signal?(signal.side===1?'Long':'Short'):'—'}</div>
       })}
       {position?.session_id?.split(':')[0]===session.name&&<div>Open {position.side===1?'long':'short'} position</div>}
     </section>
@@ -187,7 +190,7 @@ const labels:Record<string,string> = {
 const goldSettingSections:Record<string,string[]> = {
   'General':['starting_balance','profile_mode','value_area','profile_variant','tick','bins'],
   'Execution':['sizing_mode','fixed_margin_usdt','equity_sizing_fraction','margin_fraction','max_margin_usdt','leverage','margin_mode','fee_bps','spread_bps','slippage_bps','max_entry_spread_bps','max_entry_slippage_bps','quote_age_ms'],
-  'Signals':['confirmation_minutes','signal_family','target_r','atr_period','atr_buffer','enforce_min_net_rr','min_reward_risk','require_positive_net_reward'],
+  'Signals':['confirmation_minutes','signal_family','pivot_strength','target_r','atr_period','atr_buffer','enforce_min_net_rr','min_reward_risk','require_positive_net_reward'],
   'Risk management':['risk_fraction','daily_loss_fraction','max_drawdown','loss_streak_limit','loss_cooldown_minutes','enforce_session_risk_limit','max_trades'],
   'Exits':['break_even_r','partial_fraction','trailing_atr'],
   'Sessions':['session_filter','observation_start','profile_start','profile_end','signal_end'],
@@ -317,6 +320,13 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
       {data.account.daily_locked&&<p role="status">Daily loss lockout active until the next UTC trading day</p>}
       <section className="gold-chart-panel"><LiveGoldChart data={data} request={request} highlighted={highlightedEvent}
         overview={<div className="gold-inspector" aria-label="Gold inspector">
+          {data.market_structure&&Object.entries(data.market_structure).map(([frame,structure])=>structure.end&&<section key={frame}>
+            <h3>{frame==='primary'?'15m structure':'1h structure'}</h3>
+            <dl><dt>Regime</dt><dd>{structure.trend===1?'Bullish':structure.trend===-1?'Bearish':'Undetermined'}</dd>
+              <dt>Confirmed high {structure.high?.label}</dt><dd>{number(structure.high?.price)}</dd>
+              <dt>Confirmed low {structure.low?.label}</dt><dd>{number(structure.low?.price)}</dd>
+              <dt>As of</dt><dd>{timestamp(structure.end,'Asia/Kolkata')}</dd></dl>
+          </section>)}
           <section><h3>Active position</h3>{position?<dl>
             <dt>Side</dt><dd className={position.side===1?'green':'red'}>{position.side===1?'Long':'Short'}</dd>
             <dt>Session</dt><dd>{position.session_id?.split(':')[0]??'—'}</dd>
@@ -363,6 +373,8 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
           onChange={e=>setDraft({...settings,[key]:e.target.value===''?null:e.target.valueAsNumber})}/>
         :key==='confirmation_minutes'?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:Number(e.target.value)})}>
           {[1,5,15].map(minutes=><option key={minutes} value={minutes}>{minutes} min</option>)}
+        </select>:key==='signal_family'?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:e.target.value})}>
+          {Object.entries(goldFamilies).map(([id,label])=><option key={id} value={id}>{label}</option>)}
         </select>:key==='sizing_mode'?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:e.target.value})}>
           <option value="risk">Risk-based</option><option value="fixed_margin">Fixed margin target</option><option value="equity_fraction">Percentage of equity</option>
         </select>:key==='margin_mode'?<select value={String(value)} onChange={e=>setDraft({...settings,[key]:e.target.value})}>
@@ -400,7 +412,7 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
               <option key={name} value={name}>{name==='all'?'All four sessions':name}</option>)}</select></label>}
             balance={<label>Starting balance (USDT)<input type="number" min="1" value={capital} onChange={event=>setCapital(+event.target.value)}/></label>}
             setup={<label>Signal family<select value={family} onChange={event=>setFamily(event.target.value)}>
-              <option value="both">Breakout + Reversal</option><option value="breakout">Breakout only</option><option value="reversal">Reversal only</option>
+              {Object.entries(goldFamilies).map(([id,label])=><option key={id} value={id}>{label}</option>)}
             </select></label>}
             advancedFields={<>
               {(['start','end'] as const).map(key=><label key={key}>{key==='start'?'Start (IST)':'End (IST)'}
@@ -426,7 +438,7 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
           <label>Session<select value={session} onChange={event=>setSession(event.target.value)}>{['all','Sydney','Tokyo','London','New York'].map(name=>
             <option key={name} value={name}>{name==='all'?'All sessions':name}</option>)}</select></label>
           <label>Setup<select value={family} onChange={event=>setFamily(event.target.value)}>
-            <option value="both">Both</option><option value="breakout">Breakout only</option><option value="reversal">Reversal only</option>
+            {Object.entries(goldFamilies).map(([id,label])=><option key={id} value={id}>{label}</option>)}
           </select></label></>}
         {(['start','end'] as const).map(key=>unified?<label key={key}>{key} (IST)
           <input type="datetime-local" value={range[key]} onChange={event=>setRange({...range,[key]:event.target.value})}/></label>:

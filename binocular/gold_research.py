@@ -16,7 +16,7 @@ from binocular.gold import GoldConfig, MINUTE
 from binocular.gold_ny import NewYorkConfig
 from binocular.gold_runtime import minutes
 from binocular.gold_presets import PresetPayload
-from binocular.gold_unified import DAY, UnifiedGoldConfig, instrument_terms
+from binocular.gold_unified import DAY, STRUCTURE_FAMILIES, UnifiedGoldConfig, instrument_terms
 from binocular.replay import replay_gold
 
 async def run(start, end, preset=None):
@@ -46,7 +46,7 @@ async def run(start, end, preset=None):
         cases = [("Exported Gold strategy (shared wallet)", config, bars)]
     else:
         cases.extend((f"{window.name} {family}", config.model_copy(update={"session_filter":window.name,"signal_family":family}), bars)
-                     for window in config.sessions for family in ("breakout","reversal"))
+                     for window in config.sessions for family in ("breakout", "reversal", *STRUCTURE_FAMILIES))
     for label, cfg, rows in cases:
         result = replay_gold(rows, cfg, start=max(start, end - 2 * DAY) if label.startswith("Final") else start,
                              end=end, funding=funding, contract=terms)

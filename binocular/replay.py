@@ -6,6 +6,7 @@ import json
 from math import sqrt
 from statistics import mean, stdev
 
+from .gold_unified import STRUCTURE_FAMILIES
 from .gold import MINUTE, volume_profile
 from .paper import GoldPaper, execution_price
 from .strategy import Strategy
@@ -321,12 +322,14 @@ def replay_gold(candles, config, *, funding=(), start=None, end=None, audit_prof
 
 
 def gold_breakdown(events, config):
+    active = {event.get("family") for event in events}
+    families = ("breakout", "reversal", *(family for family in STRUCTURE_FAMILIES if family in active))
     groups = {(session.name, family): dict(session=session.name, family=family, candidates=0,
               confirmed=0, rejected=0, entries=0, wins=0, losses=0, net=0., fees=0., gross=0.,
               profit_factor=None, expectancy=None, win_rate=None, realized_r=None, max_drawdown=None,
               expired=0, closed=0, longs=0, shorts=0, breakeven=0, tp=0, sl=0, early=0,
               funding=0., spread=0., slippage=0., long_net=0., short_net=0., realized_curve=[])
-              for session in config.sessions for family in ("breakout", "reversal")}
+              for session in config.sessions for family in families}
     entries = {event["id"]: event for event in events if event["kind"] == "Entry"}
     outcomes, multiples = defaultdict(list), defaultdict(list)
     for event in events:

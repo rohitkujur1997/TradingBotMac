@@ -1,3 +1,4 @@
+import {goldFamilies} from './goldFamilies'
 import {useState} from 'react'
 import {GoldPerformance,type GoldPerformanceGroup} from './GoldPerformance'
 import {SaveGoldPreset,type GoldPreset,type GoldRequest} from './GoldPresets'
@@ -55,7 +56,7 @@ export function GoldConsensus({request,run,onSaved}:{request:GoldRequest;run:str
       <label>Session<select value={form.session} onChange={e=>setForm({...form,session:e.target.value})}>
         <option value="">Any session selection</option>{['all','Sydney','Tokyo','London','New York'].map(value=><option key={value}>{value}</option>)}</select></label>
       <label>Signal family<select value={form.family} onChange={e=>setForm({...form,family:e.target.value})}>
-        <option value="">Any family selection</option>{['both','breakout','reversal'].map(value=><option key={value}>{value}</option>)}</select></label>
+        <option value="">Any family selection</option>{Object.entries(goldFamilies).map(([id,label])=><option key={id} value={id}>{label}</option>)}</select></label>
       <label>Maximum drawdown (USDT)<input type="number" min="0" value={form.maximum_drawdown} onChange={e=>setForm({...form,maximum_drawdown:e.target.value})}/></label>
       <label><input type="checkbox" checked={form.positive_validation} onChange={e=>setForm({...form,positive_validation:e.target.checked})}/> Positive validation only</label>
     </div>

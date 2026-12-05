@@ -1,9 +1,14 @@
-import {LiveMarketStatus,useLiveMarket} from './LiveMarket'
+import {paperQuoteEstimate} from './uiModel'
+import {DrawingTools} from './ChartDrawings'
+import {addCandles,addVolume,volumePoint} from './CandleChart'
+import {LiveMarketStatus,LiveOrderFlow,useLiveMarket,type MarketSnapshot} from './LiveMarket'
+import {useMarketHistory} from './MarketHistory'
+import {chartViewport} from './ChartViewport'
 import {TerminalDialog} from './TerminalDialog'
 import {IstDateTime} from './IstDateTime'
 import {lazy, Suspense, useEffect, useMemo, useRef, useState} from 'react'
 import {createRoot} from 'react-dom/client'
-import {CandlestickSeries, ColorType, CrosshairMode, LineSeries, LineType, TickMarkType, createChart, createSeriesMarkers, type IChartApi, type Logical, type ISeriesApi, type ISeriesMarkersPluginApi, type SeriesMarker, type UTCTimestamp} from 'lightweight-charts'
+import {ColorType, CrosshairMode, LineSeries, LineType, TickMarkType, createChart, createSeriesMarkers, type IChartApi, type Logical, type ISeriesApi, type ISeriesMarkersPluginApi, type SeriesMarker, type UTCTimestamp} from 'lightweight-charts'
 import {Shell, Tabs, usePreference} from './Shell'
 import {EquityCurve, RiskCalculator} from './AnalysisControls'
 import {ChartLiquidity, layerColors, liquidityLabels, nearbyLiquidations, type DepthSnapshot, type LiquidityLayer, type StructureZone} from './ChartLiquidity'
@@ -25,12 +30,12 @@ type Row = {price?:number; symbol:string; interval:string; time:number; trend:st
 type Ticker = {symbol:string;price:number;change:number;volume:number;close_time:number}
 type Watch = {symbols:string[]; intervals:string[]; subscription_limit:number}
 type Config = Record<string, string|number|boolean|number[]>
-type PaperOrder = {id:string; time:number; symbol:string; interval:string; state:string; signal_price:number; fill_price:number; exit_fill?:number; quantity:number; pnl:number}
+type PaperOrder = {id:string; time:number; side?:number; fee_rate?:number; stop?:number; symbol:string; interval:string; state:string; signal_price:number; fill_price:number; exit_fill?:number; quantity:number; pnl:number}
 type Account = {balance:number; realized:number; unrealized:number; exposure:number; active_risk:number; positions:PaperOrder[]; orders:PaperOrder[]}
 type State = {combined:{equity:number;positions:number;available_balance:number}; latest_candle:number|null; bingx_connected:boolean; subscriptions?:number; account:Account; mode:string; risk:Record<string,number|string>; status:string; emergency_stop:boolean; rows:Row[]; logs:string[]; watchlist:Watch; strategy:Config; intervals:string[]}
 type Bar = {event?:{state:string; signal:Signal; price:number}|null;
   rsi?:number|null; adx?:number|null; plus_di?:number|null; minus_di?:number|null; atr?:number|null;
-  interval?:number; previous_daily_close?:number|null; expected_move?:number|null; support?:number|null; resistance?:number|null; start:number; open:number; high:number; low:number; close:number; ema_fast:number; ema_slow:number; ema_major:number; vwap:number|null}
+  interval?:number; previous_daily_close?:number|null; expected_move?:number|null; support?:number|null; resistance?:number|null; start:number; open:number; high:number; low:number; close:number; volume?:number; ema_fast:number|null; ema_slow:number|null; ema_major:number|null; vwap:number|null}
 type ChartData = {series:Bar[]; active:Signal|null; preview:Bar|null; rejection?:{reason:string;time:number}}
 type BingXPosition = {symbol:string; positionSide?:string; positionAmt?:string; avgPrice?:string; unrealizedProfit?:string; positionId?:string}
 type BingXSnapshot = {positions:BingXPosition[]; balances:unknown; open_orders:unknown; position_mode:unknown}
@@ -166,7 +171,8 @@ function StrategyDetails({data,row,config,cashRisk,onReplay}:{
   </section>
 }
 
-function Chart({data,emptyText,liquidity,interval,enabled,toggleLayer,openLiquidityMap}:{
+function Chart({data,emptyText,liquidity,interval,enabled,toggleLayer,openLiquidityMap,viewportKey}:{
+  viewportKey?:string;
   data:ChartData|null;emptyText:string;liquidity?:{book:DepthSnapshot|null;zones:StructureZone[];error:string};
   interval?:string;enabled?:LiquidityLayer[];toggleLayer?:(layer:LiquidityLayer)=>void;openLiquidityMap?:()=>void
 }) {
@@ -176,9 +182,11 @@ function Chart({data,emptyText,liquidity,interval,enabled,toggleLayer,openLiquid
   const [coverage,setCoverage] = useState({book:0,estimates:0})
   const [barCoverage,setBarCoverage] = useState({book:0,estimates:0})
   const chartRef = useRef<IChartApi|null>(null)
+  const viewport = useRef<ReturnType<typeof chartViewport>|null>(null)
+  const volumeRef=useRef<ISeriesApi<'Histogram'>|null>(null)
   const candlesRef = useRef<ISeriesApi<'Candlestick'>|null>(null)
   const markersRef = useRef<ISeriesMarkersPluginApi<import("lightweight-charts").Time>|null>(null)
-  const lines = useRef<ISeriesApi<'Line'>[]>([])
+  const lines = useRef(new Map<string,ISeriesApi<'Line'>>())
   const previous = useRef<{series:Bar[]; preview:Bar|null; chartStyle:string; visible:string[]}|null>(null)
   const [visible,setVisible] = useState<string[]>([])
   const resetZoom = useRef<(() => void) | null>(null)
@@ -205,13 +213,15 @@ function Chart({data,emptyText,liquidity,interval,enabled,toggleLayer,openLiquid
           return type===TickMarkType.DayOfMonth ? axisDay.format(stamp*1000) : null
         }},
       rightPriceScale:{borderColor:'#26364c',scaleMargins:{top:.13,bottom:.13}}})
-    const candles = chart.addSeries(CandlestickSeries,{upColor:'#43d7a9',downColor:'#fa7187',borderVisible:false,wickUpColor:'#43d7a9',wickDownColor:'#fa7187'})
+    const candles = addCandles(chart)
+    volumeRef.current=addVolume(chart)
     chartRef.current=chart
     candlesRef.current=candles
     liquidityOverlay.current=new ChartLiquidity()
     candles.attachPrimitive(liquidityOverlay.current)
     markersRef.current=createSeriesMarkers(candles,[],{autoScale:false})
     const scale=chart.timeScale()
+    viewport.current=viewportKey?chartViewport(chart,viewportKey):null
     const crosshair:Parameters<IChartApi['subscribeCrosshairMove']>[0] = ({point})=>{
       const bars=previous.current?.series
       if(!point || !bars?.length){setCursorReadout(null);return}
@@ -231,16 +241,17 @@ function Chart({data,emptyText,liquidity,interval,enabled,toggleLayer,openLiquid
     chart.subscribeCrosshairMove(crosshair)
     return ()=>{
       chart.unsubscribeCrosshairMove(crosshair)
+      viewport.current?.close();viewport.current=null
       chart.remove()
       liquidityOverlay.current=null
-      chartRef.current=null; candlesRef.current=null; markersRef.current=null
-      previous.current=null; lines.current=[]; resetZoom.current=null; jumpToSignal.current=null
+      chartRef.current=null; candlesRef.current=null; volumeRef.current=null; markersRef.current=null
+      previous.current=null; lines.current.clear(); resetZoom.current=null; jumpToSignal.current=null
     }
-  },[ready,interval])
+  },[ready,interval,viewportKey])
   useEffect(()=>{
     const priceFormat = {type:'price' as const,precision,minMove:10**-precision}
     candlesRef.current?.applyOptions({priceFormat})
-    for(const line of lines.current) line.applyOptions({priceFormat})
+    for(const line of lines.current.values()) line.applyOptions({priceFormat})
   },[ready,precision])
   useEffect(() => {
     const chart=chartRef.current, candles=candlesRef.current
@@ -253,34 +264,53 @@ function Chart({data,emptyText,liquidity,interval,enabled,toggleLayer,openLiquid
     const prior=previous.current
     previous.current={series:settled,preview,visible,chartStyle}
     if (prior?.series===settled && prior.visible===visible && prior.chartStyle===chartStyle) {
-      if (preview) candles.update(point(preview))
-      else if (prior.preview) candles.setData(settled.map(point))
+      if (preview) {candles.update(point(preview));volumeRef.current?.update(volumePoint(preview))}
+      else if (prior.preview) {candles.pop(1);volumeRef.current?.pop(1)}
       return
     }
     const previousRange=chart.timeScale().getVisibleLogicalRange()
-    const shifted=Math.max(0,prior?.series.findIndex(bar=>bar.start===settled[0].start)??0)
+    const firstPrior=prior?.series[0].start
+    const prepended=firstPrior===undefined?-1:settled.findIndex(bar=>bar.start===firstPrior)
+    const shifted=(prepended>=0?-prepended:Math.max(0,prior?.series.findIndex(bar=>bar.start===settled[0].start)??0))
     const following=!!previousRange && !!prior && previousRange.to>=prior.series.length-1
     const rightShift=following && prior
       ? settled.length+(preview?1:0)-prior.series.length-(prior.preview?1:0)
       : -shifted
-    candles.setData(bars.map(point))
-    for(const line of lines.current) chart.removeSeries(line)
-    lines.current=[]
-    const addLine: typeof chart.addSeries<"Line"> = (definition,options,pane) => {
-      const line=chart.addSeries(definition,{...options,autoscaleInfoProvider:()=>null,priceFormat:{type:'price',precision,minMove:10**-precision}},pane)
-      lines.current.push(line)
+    const append = prior && prior.series.length <= settled.length && prior.series.every((old,index)=>{
+      const next=settled[index]
+      return old.start===next.start&&old.open===next.open&&old.high===next.high&&old.low===next.low&&
+        old.close===next.close&&old.volume===next.volume
+    })
+    if(append){
+      if(prior.preview){candles.pop(1);volumeRef.current?.pop(1)}
+      for(let index=prior.series.length;index<bars.length;index++){
+        candles.update(point(bars[index]));volumeRef.current?.update(volumePoint(bars[index]))
+      }
+    }else{
+      candles.setData(bars.map(point))
+      volumeRef.current?.setData(bars.map(volumePoint))
+    }
+    const currentLines=new Set<string>()
+    const addLine = (key:string,options:Parameters<typeof chart.addSeries<'Line'>>[1]) => {
+      currentLines.add(key)
+      const formatted={...options,autoscaleInfoProvider:()=>null,
+        priceFormat:{type:'price' as const,precision,minMove:10**-precision}}
+      const existing=lines.current.get(key)
+      if(existing){existing.applyOptions(formatted);return existing}
+      const line=chart.addSeries(LineSeries,formatted)
+      lines.current.set(key,line)
       return line
     }
     for (const {key,color} of overlays) {
       if (!visible.includes(key)) continue
       const stepped = ['previous_daily_close','support','resistance'].includes(key)
-      const line = addLine(LineSeries,{color,lineWidth:1,priceLineVisible:false,lastValueVisible:false,
+      const line = addLine(key,{color,lineWidth:1,priceLineVisible:false,lastValueVisible:false,
         lineType:stepped ? LineType.WithSteps : LineType.Simple,crosshairMarkerVisible:false})
       line.setData(settled.flatMap(b=>b[key] == null ? [] : [{time:time(b.start),value:b[key]}]))
     }
     if (visible.includes('expected_range')) {
       for (const [factor,color] of [[1,'#58deb7'],[-1,'#fa7187']] as const) {
-        const line = addLine(LineSeries,{color,lineWidth:1,lineType:LineType.WithSteps,
+        const line = addLine('range:'+factor,{color,lineWidth:1,lineType:LineType.WithSteps,
           priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false})
         line.setData(settled.flatMap(bar=>bar.previous_daily_close == null || bar.expected_move == null ? []
           : [{time:time(bar.start),value:bar.previous_daily_close + factor*bar.expected_move}]))
@@ -316,6 +346,7 @@ function Chart({data,emptyText,liquidity,interval,enabled,toggleLayer,openLiquid
     markersRef.current?.setMarkers(markerMode==='Compact'
       ? markers.map(({text:_,...marker})=>({...marker,size:.7})) : markers)
 
+    jumpToSignal.current=null
     if (signal && signalIndex >= 0) {
       jumpToSignal.current = () => chart.timeScale().setVisibleLogicalRange({
         from: Math.max(-1, signalIndex - 15),
@@ -328,17 +359,20 @@ function Chart({data,emptyText,liquidity,interval,enabled,toggleLayer,openLiquid
       const levels: [number, string, string][] = [[signal.price, 'Entry', '#ffffff'], [signal.stop, 'Stop', '#fa7187']]
       signal.targets.forEach((price, index) => levels.push([price, `T${index + 1}`, '#43d7a9']))
       levels.forEach(([value, title, color]) => {
-        const line = addLine(LineSeries, {color, title, lineWidth: 1,
+        const line = addLine('trade:'+title, {color, title, lineWidth: 1,
           lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: false,
           pointMarkersVisible: span.length === 1})
         line.setData(span.map(bar => ({time: time(bar.start), value})))
       })
     }
+    for(const [key,line] of lines.current){
+      if(!currentLines.has(key)){chart.removeSeries(line);lines.current.delete(key)}
+    }
     resetZoom.current = () => {
       chart.priceScale('right').applyOptions({autoScale:true})
       chart.timeScale().setVisibleLogicalRange({from:Math.max(0,bars.length-64),to:bars.length+4})
     }
-    if (!prior) resetZoom.current()
+    if (!prior) {if (!viewport.current?.restore()) resetZoom.current()}
     else if (previousRange) chart.timeScale().setVisibleLogicalRange({
       from:previousRange.from+rightShift,to:previousRange.to+rightShift,
     })
@@ -355,6 +389,7 @@ function Chart({data,emptyText,liquidity,interval,enabled,toggleLayer,openLiquid
     }
   },[liquidity?.book,liquidity?.zones,data?.series,data?.preview?.start,interval,enabled,fitLiquidations])
   return <>
+    {viewportKey&&<DrawingTools chart={chartRef} series={candlesRef} ready={ready} storageKey={viewportKey}/>}
     <details className="chart-overlay-menu"><summary>Indicators and overlays</summary>
     <div className="chart-tools" role="group" aria-label="Chart overlays">
       {overlays.map(({key,label,color})=><button key={key} aria-pressed={visible.includes(key)}
@@ -405,11 +440,18 @@ function Chart({data,emptyText,liquidity,interval,enabled,toggleLayer,openLiquid
   </>
 }
 
-function PaperRows({items}:{items:PaperOrder[]}) {
+function PaperRows({items,market}:{items:PaperOrder[];market?:{symbol:string;quote:MarketSnapshot['quote'];maxAge:number}}) {
   if (!items.length) return <p className="metric-scope">No paper records.</p>
-  return <table><thead><tr><th>Time</th><th>Contract</th><th>State</th><th>Quantity</th><th>Entry</th><th>Exit</th><th>P&L</th></tr></thead>
-    <tbody>{items.map(item=><tr key={item.id}><td>{stamp(item.time)}</td><td>{item.symbol}</td><td>{item.state}</td>
-    <td>{n(item.quantity,8)}</td><td>{n(item.fill_price,8)}</td><td>{n(item.exit_fill,8)}</td><td>{n(item.pnl)}</td></tr>)}</tbody></table>
+  const now=Date.now()
+  return <table><thead><tr><th>Time</th><th>Contract</th><th>State</th><th>Quantity</th><th>Entry</th>
+    {market?<><th>Stop</th><th>Bid/ask mark</th><th>Est. P&amp;L at quote</th></>:<><th>Exit</th><th>P&amp;L</th></>}</tr></thead>
+    <tbody>{items.map(item=>{
+      const estimate=market?paperQuoteEstimate(item,market,now):undefined
+      return <tr key={item.id}><td>{stamp(item.time)}</td><td>{item.symbol}</td><td>{item.state}</td>
+        <td>{n(item.quantity,8)}</td><td>{n(item.fill_price,8)}</td>
+        {market?<><td>{n(item.stop,8)}</td><td>{n(estimate?.price,8)}</td><td title="Top-of-book estimate with entry and exit fees">{n(estimate?.pnl)}</td></>
+          :<><td>{n(item.exit_fill,8)}</td><td>{n(item.pnl)}</td></>}</tr>
+    })}</tbody></table>
 }
 function ExchangeOrders({orders}:{orders:unknown}) {
   const payload = orders && typeof orders==='object' && 'orders' in orders ? orders.orders : orders
@@ -507,7 +549,7 @@ function LiquidityPreferences({symbols}:{symbols:string[]}) {
     </div>
     <button disabled={busy || settings.retention_hours<1 || settings.retention_hours>168} onClick={()=>void save()}>Save recording preferences</button></>}
     <button onClick={()=>void api<Record<string,unknown>>('diagnostics').then(setDiagnostics).catch(error=>setNotice(error.message))}>Read diagnostics</button>
-    {diagnostics && <dl className="levels">{Object.entries(diagnostics).map(([key,value])=><div key={key}><dt>{key.replaceAll('_',' ')}</dt><dd>{Array.isArray(value)?value.join(', ')||'—':String(value)}</dd></div>)}</dl>}
+    {diagnostics && <dl className="levels">{Object.entries(diagnostics).map(([key,value])=><div key={key}><dt>{key.replaceAll('_',' ')}</dt><dd>{Array.isArray(value)?value.join(', ')||'—':typeof value==='object'&&value!==null?JSON.stringify(value):String(value)}</dd></div>)}</dl>}
     {notice && <p role="status">{notice}</p>}</section>
 }
 
@@ -521,7 +563,7 @@ function App() {
   const [chartWidth,setChartWidth] = usePreference('binocular.chart.width',69)
   const [wideChart,setWideChart] = useState(false)
   const [advanced,setAdvanced] = usePreference('binocular.ui.advanced',false)
-  const [pane,setPane] = useState('Overview')
+  const [pane,setPane] = useState('Workspace')
   const [binocularSettings,setBinocularSettings]=useState(false)
   const [replaySelection,setReplaySelection]=useState(0)
   const [alertResource,setAlertResource]=useState<string>()
@@ -533,7 +575,7 @@ function App() {
   const [error,setError] = useState('')
   const [serviceUnavailable,setServiceUnavailable] = useState(false)
   const [selected,setSelected] = usePreference<Pick<Row,'symbol'|'interval'>|null>('binocular.market',null)
-  const [chart,setChart] = useState<ChartData|null>(null)
+  const [chartState,setChart] = useState<{symbol:string;interval:string;data:ChartData}>()
   const [watch,setWatch] = useState<Watch|null>(null)
   const [config,setConfig] = useState<Config|null>(null)
   const [tickers,setTickers] = useState<Record<string,Ticker>>({})
@@ -567,7 +609,8 @@ function App() {
     && state.watchlist.intervals.includes(selected.interval) ? selected : state?.rows[0] ?? null
   const symbol = active?.symbol ?? state?.watchlist.symbols[0]
   const interval = active?.interval ?? state?.watchlist.intervals[0]
-  const liquiditySide=sideTab==='Order book'||sideTab==='Liquidity insights'
+  const chart=chartState&&chartState.symbol===symbol&&chartState.interval===interval?chartState.data:null
+  const liquiditySide=sideTab==='Liquidity insights'
   const showLiquidity=deskView==='Liquidity'
   const deskLiquidity=useDeskLiquidity(['Workspace','Strategy'].includes(pane) && (liquiditySide || showLiquidity) ? symbol : undefined,interval,
     showLiquidity && (deskLayers.includes('book') || deskLayers.includes('liquidations')),
@@ -611,18 +654,30 @@ function App() {
     void load()
     return ()=>{controller.abort();window.clearTimeout(timer)}
   },[pane])
-  const liveMarket=useLiveMarket(pane==='Workspace'?symbol??undefined:undefined,interval)
-  const liveChart=useMemo(()=>chart&&liveMarket?{...chart,preview:liveMarket.preview
-    ? {...liveMarket.preview,ema_fast:NaN,ema_slow:NaN,ema_major:NaN,vwap:null}:chart.preview}:chart,[chart,liveMarket])
-  useEffect(()=>setChart(null),[symbol,interval])
+  const desk=pane==='Workspace'
+  const liveMarket=useLiveMarket(desk?symbol:undefined,interval)
+  const history=useMarketHistory(desk?symbol:undefined,interval,liveMarket?.preview?.start,liveMarket?.connected)
+  const completedChart=useMemo(()=>{
+    if(!desk||!history.rows?.length)return chart
+    const analytics=new Map(chart?.series.map(bar=>[bar.start,bar]))
+    return {...chart,active:chart?.active??null,preview:null,series:history.rows.map(bar=>{
+      const indicator=analytics.get(bar.start)
+      return {ema_fast:null,ema_slow:null,ema_major:null,vwap:null,...indicator,...bar}
+    })}
+  },[desk,history.rows,chart])
+  const livePreview=liveMarket?.connected&&!liveMarket.stale?liveMarket.preview:null
+  const liveChart=useMemo(()=>desk&&completedChart?{...completedChart,preview:livePreview
+    ? {...livePreview,ema_fast:null,ema_slow:null,ema_major:null,vwap:null}:null}:completedChart,
+    [desk,completedChart,livePreview])
   useEffect(()=>{
     if(!symbol || !interval || row?.time === undefined || !['Workspace','Strategy','Order history'].includes(pane)) return
     const controller = new AbortController()
+    const market={symbol,interval}
     const path = `chart/${symbol}/${interval}`
     async function load() {
       try {
         const full = await api<ChartData>(path, 'GET', undefined, controller.signal)
-        if (!controller.signal.aborted) setChart(full)
+        if (!controller.signal.aborted) setChart({...market,data:full})
       } catch(e) {if (!controller.signal.aborted) report(e)}
     }
     void load()
@@ -794,21 +849,26 @@ function App() {
         <div className={wideChart ? "desk-grid desk-expanded" : "desk-grid"} style={{gridTemplateColumns:wideChart?'minmax(0,1fr)':`minmax(0,${chartWidth}fr) minmax(275px,${100-chartWidth}fr)`}}>
           <section className="panel chart-panel">
             <div className="panel-title"><div><h2>{symbol ?? 'Price chart'} <span className="timeframe-label">{n(liveMarket?.price ?? (liveChart?.preview ?? liveChart?.series.at(-1))?.close,8)}</span></h2><p><LiveMarketStatus market={liveMarket}/></p></div><div className="chart-heading-actions">{row && <TradeState row={row}/>}<button aria-pressed={wideChart} onClick={()=>setWideChart(!wideChart)}>{wideChart?'Split view':'Expand chart'}</button></div></div>
-            <div className="desk-chart-controls"><label>Timeframe <select value={interval??''} onChange={e=>{if(symbol)setSelected({symbol,interval:e.target.value})}}>{state?.watchlist.intervals.map(item=><option key={item}>{item}</option>)}</select></label>
+            <div className="desk-chart-controls"><label>Instrument <select value={symbol??''} onChange={e=>{if(interval)setSelected({symbol:e.target.value,interval})}}>
+              {state?.watchlist.symbols.map(item=><option key={item}>{item}</option>)}</select></label><label>Timeframe <select value={interval??''} onChange={e=>{if(symbol)setSelected({symbol,interval:e.target.value})}}>{state?.watchlist.intervals.map(item=><option key={item}>{item}</option>)}</select></label>
             <div className="chart-view-switch" role="group" aria-label="Chart view">
               {['Price','Liquidity'].map(view=><button key={view} aria-pressed={deskView===view} onClick={()=>setDeskView(view)}>{view}</button>)}
             </div>
             {!wideChart && <details className="desk-options"><summary>Layout</summary>
               <label>Chart width <input aria-label="Chart panel width" type="range" min="45" max="78" value={chartWidth} onChange={e=>setChartWidth(Number(e.target.value))}/></label>
-            </details>}</div>
-            <Chart key={symbol+':'+interval} data={liveChart} liquidity={showLiquidity?deskLiquidity:undefined} interval={interval}
-              openLiquidityMap={()=>navigate('Liquidity map')} enabled={showLiquidity?deskLayers:undefined} toggleLayer={toggleDeskLayer} emptyText={running?'Loading completed BingX candles…':'Start the scanner to load BingX candles.'}/>
+            </details>}
+            {desk&&<button disabled={!history.loadOlder} onClick={history.loadOlder}>Older candles</button>}
+            </div>
+            {desk&&history.message&&<p role="status">{history.message}</p>}
+            <Chart key={symbol+':'+interval} data={liveChart} viewportKey={desk&&symbol&&interval?'binocular.viewport.desk.'+symbol+'.'+interval:undefined} liquidity={showLiquidity?deskLiquidity:undefined} interval={interval}
+              openLiquidityMap={()=>navigate('Liquidity map')} enabled={showLiquidity?deskLayers:undefined} toggleLayer={toggleDeskLayer} emptyText={desk||running?'Loading completed BingX candles…':'Start the scanner to load BingX candles.'}/>
           </section>
           <div className="desk-side">
-          <Tabs items={['Scanner','Strategy insights','Order book','Liquidity insights']} selected={sideTab} onChange={setSideTab} label="Desk analysis"/>
+          <Tabs items={desk?['Scanner','Strategy insights','Order book','Recent trades','Liquidity insights']:['Scanner','Strategy insights','Liquidity insights']} selected={sideTab} onChange={setSideTab} label="Desk analysis"/>
           {sideTab==='Strategy insights' && <StrategyDetails data={chart} row={row} config={state?.strategy} cashRisk={state?Number(state.risk.cash_risk):undefined}
             onReplay={()=>{setResults(null);navigate('Replay')}}/>}
-          {(sideTab==='Order book'||sideTab==='Liquidity insights') && <DeskLiquidity {...deskLiquidity} detailed={sideTab==='Order book'} showMap={()=>{setDeskLayers(['book','liquidations','structure']);setDeskView('Liquidity')}}/>}
+          {desk&&(sideTab==='Order book'||sideTab==='Recent trades')&&<LiveOrderFlow market={liveMarket} trades={sideTab==='Recent trades'}/>}
+          {sideTab==='Liquidity insights' && <DeskLiquidity {...deskLiquidity} detailed={false} showMap={()=>{setDeskLayers(['book','liquidations','structure']);setDeskView('Liquidity')}}/>}
           {sideTab==='Scanner' &&           <section className="panel scanner">
             <div className="panel-title"><div><h2>Market scanner</h2><p>{visibleRows.length} of {rows.length} streams</p></div><button onClick={()=>navigate('Watchlist')}>Edit watchlist</button></div>
             <div className="scanner-tools">
@@ -833,7 +893,7 @@ function App() {
               <input aria-label="Activity panel height" type="range" min="100" max="370" value={blotterHeight} onChange={e=>setBlotterHeight(Number(e.target.value))}/></>}
           </div>
           {blotterOpen && <div className="blotter-body" style={{height:blotterHeight}}>
-            {blotterTab==='Positions' && <PaperRows items={state?.account.positions??[]}/>}
+            {blotterTab==='Positions' && <PaperRows items={state?.account.positions??[]} market={desk&&symbol?{symbol,quote:liveMarket?.quote??null,maxAge:Number(state?.risk.quote_age_ms??5000)}:undefined}/>}
             {blotterTab==='Open orders' && <button disabled={busy} onClick={()=>void readAccount()}>Read BingX open orders</button>}
             {blotterTab==='Open orders' && account && <ExchangeOrders orders={account.open_orders}/>}
             {blotterTab==='Order history' && <PaperRows items={state?.account.orders??[]}/>}
@@ -982,7 +1042,7 @@ function App() {
       </details>}
       {pane==='Risk calculator' && <RiskCalculator request={api}/>}
 
-      {['Overview','Positions','Portfolio overview','System health','Pending orders','Trade history','Signals','Rejected signals'].includes(pane) && <Suspense fallback={<p>Loading portfolios…</p>}><Portfolios request={api} view={pane} navigate={navigate}/></Suspense>}
+      {['Overview','Engines','Positions','Portfolio overview','System health','Pending orders','Trade history','Signals','Rejected signals'].includes(pane) && <Suspense fallback={<p>Loading portfolios…</p>}><Portfolios request={api} view={pane} navigate={navigate}/></Suspense>}
       {pane==='Paper reset' && <Suspense fallback={<p>Loading reset…</p>}><PaperReset request={api}/></Suspense>}
       {(pane==='Notifications' || pane==='Telegram') && <Suspense fallback={<p>Loading notification settings…</p>}><NotificationSettings request={api} tab={pane==='Telegram'?'telegram':'mac'} onTab={tab=>navigate(tab==='telegram'?'Telegram':'Notifications')}/></Suspense>}
       {pane==='Preferences' && <><button aria-pressed={advanced} onClick={()=>setAdvanced(!advanced)}>{advanced?'Hide advanced controls':'Show advanced controls'}</button><LiquidityPreferences symbols={state?.watchlist.symbols??[]}/></>}

@@ -1,3 +1,4 @@
+import {goldFamilyLabel} from './goldFamilies'
 import {useEffect,useState} from 'react'
 
 type Group = {session:string;family:string;net:number;closed?:number;wins:number;losses:number;
@@ -29,8 +30,8 @@ export function GoldPerformance({groups,net}:{groups:Group[];net?:number}) {
       <div className="research-table-actions">
         <label>Session <select value={session} onChange={e=>setSession(e.target.value)}><option value="all">All sessions</option>
           {sessions.map(name=><option key={name}>{name}</option>)}</select></label>
-        <label>Setup <select value={family} onChange={e=>setFamily(e.target.value)}><option value="all">Both</option>
-          <option value="breakout">Breakout</option><option value="reversal">Reversal</option></select></label>
+        <label>Setup <select value={family} onChange={e=>setFamily(e.target.value)}><option value="all">All setups</option>
+          {[...new Set(groups.map(row=>row.family))].map(key=><option key={key} value={key}>{goldFamilyLabel(key)}</option>)}</select></label>
       </div>
     </div>
     <div className="gold-performance-cards">{bars.map(({name,rows})=>{
@@ -44,12 +45,9 @@ export function GoldPerformance({groups,net}:{groups:Group[];net?:number}) {
       return <div className="research-bar session-performance-bar" key={name}><span>{name}</span><div><i className={pnl<0?'negative':''}
         style={{width:50*Math.abs(pnl)/max+'%'}}/></div><strong className={tone(pnl)}>{amount(pnl)}</strong></div>
     })}
-    <div className="table-wrap"><table><thead><tr><th>Session</th><th>Breakout</th><th>Reversal</th><th>Net P&amp;L</th></tr></thead>
+    <div className="table-wrap"><table><thead><tr><th>Session</th><th>Net P&amp;L</th></tr></thead>
       <tbody>{[...bars].sort((a,b)=>sum(b.rows,'net')-sum(a.rows,'net')).map(({name,rows})=><tr key={name}><td>{name}</td>
-        {['breakout','reversal'].map(key=>{
-          const row=rows.find(item=>item.family===key)
-          return <td key={key} className={row?tone(row.net):undefined}>{row?amount(row.net):'—'}</td>
-        })}<td className={tone(sum(rows,'net'))}>{amount(sum(rows,'net'))}</td></tr>)}</tbody></table></div>
+        <td className={tone(sum(rows,'net'))}>{amount(sum(rows,'net'))}</td></tr>)}</tbody></table></div>
     {!!points.length&&<details><summary>Session realized P&amp;L curves</summary>
       <svg viewBox="0 0 760 165" className="research-equity" role="img" aria-label="Realized P&L by session and setup">
         {series.map(row=>{

@@ -11,7 +11,7 @@ FILTERS = ("enforce_min_net_rr", "enforce_session_risk_limit", "require_positive
 PARAMETERS = (
     "min_reward_risk", "target_r", "confirmation_minutes", "atr_buffer", "value_area",
     "trailing_atr", "break_even_r", "atr_period", "bins", "max_trades",
-    "loss_cooldown_minutes", "partial_fraction", "signal_family", "session_filter",
+    "loss_cooldown_minutes", "partial_fraction", "signal_family", "session_filter", "pivot_strength",
 )
 ADVANCED_BUDGET_LIMIT = 512
 CONFIRM_AT = 200

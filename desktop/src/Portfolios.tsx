@@ -15,6 +15,8 @@ type Worker = {id:string;status:string;heartbeat:number|null;last_data:number|nu
 type Dashboard = {portfolios:Portfolio[];scanner:string;service:string;websocket:boolean; subscriptions:number;strategy_streams:number;
   gold_heartbeat:number|null; ny_heartbeat:number|null;emergency_stop:boolean;rest_requests:number;rest_cache_hits:number;
   resources?:{cpu_percent:number;peak_rss_mib:number};websocket_reconnects?:number;
+  market_metrics?:{streams:number;instruments:number;packets:number;malformed_dispatches:number;dispatch_ms:number;
+    largest_recent_candle_lag_ms:number|null};
   workers?:Worker[];pending_deliveries?:Record<string,number>;
   combined:Record<'balance'|'realized'|'unrealized'|'daily'|'equity'|'positions'|'exposure'|'available_balance'|'margin_used',number>; equity_history?:number[]; recent_events?:Order[]; ledger?:Order[]}
 const ledgerPanes:Record<string,string[]> = {
@@ -105,6 +107,12 @@ export function Portfolios({request,view,navigate}:{request:Request;view:string;
           <div><dt>Peak backend RAM</dt><dd>{data.resources.peak_rss_mib} MiB</dd></div>
           <div><dt>WebSocket reconnects</dt><dd>{data.websocket_reconnects}</dd></div>
         </>}
+        {data.market_metrics&&<>
+          <div><dt>Market streams / instruments</dt><dd>{data.market_metrics.streams} / {data.market_metrics.instruments}</dd></div>
+          <div><dt>Socket packets / malformed callbacks</dt><dd>{data.market_metrics.packets} / {data.market_metrics.malformed_dispatches}</dd></div>
+          <div><dt>Socket dispatch average</dt><dd>{data.market_metrics.dispatch_ms} ms</dd></div>
+          <div><dt>Highest recent candle lag</dt><dd>{data.market_metrics.largest_recent_candle_lag_ms??'—'} ms</dd></div>
+        </>}
         {data.pending_deliveries && <>
           <div><dt>Telegram pending</dt><dd>{data.pending_deliveries.notification_outbox}</dd></div>
           <div><dt>macOS pending</dt><dd>{data.pending_deliveries.mac_notification}</dd></div>
@@ -123,7 +131,24 @@ export function Portfolios({request,view,navigate}:{request:Request;view:string;
         </tr>)}</tbody>
       </table></div>}
     </section>}
-    {view!=='System health' && <>
+    {view==='Engines'&&<section className="panel settings">
+      <div className="actions">
+        <button onClick={()=>navigate('Signals')}>Signals</button>
+        <button onClick={()=>navigate('Rejected signals')}>Rejections</button>
+        <button onClick={()=>navigate('System health')}>Worker diagnostics</button>
+      </div>
+      <div className="table-wrap"><table><thead><tr>
+        {['Engine','State','Open','Closed','Realized P&L','Controls'].map(label=><th scope="col" key={label}>{label}</th>)}
+      </tr></thead><tbody>{data.portfolios.map(item=><tr key={item.id}>
+        <th scope="row">{item.name}</th>
+        <td>{item.selected?(item.running?'Running':'Paused'):'Inactive'}</td>
+        <td>{item.account.positions.length}</td><td>{item.metrics.closed_trades}</td><td>{value(item.account.realized)}</td>
+        <td><button disabled={busy||data.emergency_stop||!item.selected}
+          onClick={()=>void action(item)}>{item.running?'Pause':'Start paper'}</button>
+          <button onClick={()=>navigate('Strategy',item.id)}>Configure</button></td>
+      </tr>)}</tbody></table></div>
+    </section>}
+    {!['System health','Engines'].includes(view) && <>
       {view==='Overview' && <section className="panel settings portfolio-wide">
         <h2>Combined virtual portfolio</h2>
         <dl className="levels">

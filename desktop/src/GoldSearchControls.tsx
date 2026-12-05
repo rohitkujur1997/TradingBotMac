@@ -1,3 +1,4 @@
+import {goldFamilies} from './goldFamilies'
 import {GOLD_SEARCH_LIMIT,validGoldSearchBudget} from './goldResearchResults'
 
 export type GoldSearch = {mode:'quick'|'advanced'|'grid';axes:Record<string,(number|string)[]>;
@@ -12,7 +13,7 @@ const parameters:[string,string,(number|string)[]][]=[
   ['value_area','Value area',[.6,.7,.8]],['trailing_atr','Trailing stop (ATR)',[0,.5,1,1.5,2]],
   ['break_even_r','Break-even R',[.5,1,1.5]],['atr_period','ATR period',[7,14,21]],['bins','Profile bins',[20,40,60]],
   ['max_trades','Maximum session trades',[1,2,3,5]],['loss_cooldown_minutes','Loss cooldown (minutes)',[15,30,60]],
-  ['partial_fraction','Partial exit fraction',[0,.25,.5]],['signal_family','Signal family',['breakout','reversal','both']],
+  ['partial_fraction','Partial exit fraction',[0,.25,.5]],['signal_family','Signal family',Object.keys(goldFamilies)],['pivot_strength','Swing confirmation bars',[2,3,5]],
   ['session_filter','Trading session',['Sydney','Tokyo','London','New York','all']],
 ]
 

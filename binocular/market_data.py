@@ -1,5 +1,6 @@
 """Read-only forming candles on the shared public market socket."""
 import asyncio
+from collections import deque
 from dataclasses import asdict
 import json
 from math import isfinite
@@ -9,6 +10,7 @@ import httpx
 
 from .bingx import INTERVALS, market_candle, native_interval
 from .domain import Candle
+from .liquidity import levels
 
 STALE_MS = 15_000
 
@@ -23,7 +25,6 @@ class MarketFeed:
         self.bucket = None
         self.stamp = None
         self.connected = False
-        self.quote = None
         self.listeners = set()
         self.recovery = None
 
@@ -33,7 +34,7 @@ class MarketFeed:
 
     def status(self, connected):
         self.connected = connected
-        self.quote = None
+        self.bucket, self.parts, self.stamp, self.received_at = None, {}, None, None
         if self.recovery:
             self.recovery.cancel()
         self.recovery = asyncio.create_task(self.seed()) if connected and self.width != INTERVALS[self.native] else None
@@ -55,16 +56,6 @@ class MarketFeed:
             self.notify()
 
     def packet(self, packet):
-        if "@depth" in packet["dataType"]:
-            book = packet["data"]
-            stamp = int(packet.get("ts") or time() * 1000)
-            bid = max((float(level[0]) for level in book["bids"]), default=0.)
-            ask = min((float(level[0]) for level in book["asks"]), default=0.)
-            if (0 < bid <= ask and isfinite(ask) and
-                    (self.quote is None or stamp >= self.quote["time"])):
-                self.quote = dict(bid=bid, ask=ask, time=stamp)
-                self.notify()
-            return
         _, _, row = market_candle(packet)
         payload = packet["data"]
         payload = payload[-1] if isinstance(payload, list) else payload
@@ -100,8 +91,88 @@ class MarketFeed:
             preview = asdict(Candle(self.bucket, self.width, rows[0].open, max(row.high for row in rows),
                                     min(row.low for row in rows), rows[-1].close, sum(row.volume for row in rows)))
         return dict(preview=preview, price=rows[-1].close if received and rows else None,
-                    connected=self.connected, stale=stale, updated_at=self.stamp or received,
-                    quote=self.quote if self.quote and now - self.quote["time"] <= STALE_MS else None)
+                    connected=self.connected, stale=stale, updated_at=self.stamp or received)
+
+
+class SymbolMarket:
+    """Latest authoritative depth snapshot and bounded recent market activity."""
+
+    def __init__(self):
+        self.feeds = set()
+        self.book = None
+        self.mark = self.ticker = self.funding = self.funding_task = None
+        self.trades = deque(maxlen=40)
+        self.trade_ids = deque(maxlen=256)
+
+    def status(self, connected):
+        self.book = self.mark = self.ticker = None
+        self.trades.clear()
+        self.trade_ids.clear()
+        for feed in self.feeds:
+            feed.notify()
+
+    def packet(self, packet):
+        channel, data = packet["dataType"], packet["data"]
+        now = int(time() * 1000)
+        stamp = int(packet.get("ts") or (data.get("E") if isinstance(data, dict) else None) or now)
+        if channel.endswith("@depth50@500ms"):
+            if self.book and stamp <= self.book["time"]:
+                return
+            bids = sorted(levels(data["bids"]), reverse=True)[:12]
+            asks = sorted(levels(data["asks"]))[:12]
+            if not bids or not asks or bids[0][0] > asks[0][0]:
+                return
+            self.book = dict(time=stamp, bids=bids, asks=asks)
+        elif channel.endswith("@markPrice"):
+            price = float(data["p"])
+            if not isfinite(price) or price <= 0 or (self.mark and stamp < self.mark["time"]):
+                return
+            self.mark = dict(price=price, time=stamp)
+        elif channel.endswith("@ticker"):
+            price, change, volume = (float(data[key]) for key in ("c", "P", "q"))
+            if not all(map(isfinite, (price, change, volume))) or price <= 0 or volume < 0:
+                return
+            if self.ticker and stamp < self.ticker["time"]:
+                return
+            self.ticker = dict(price=price, change=change, volume=volume, time=stamp)
+        else:
+            for trade in data:
+                parsed = levels([(trade["p"], trade["q"])])
+                if not parsed:
+                    continue
+                trade_time = int(trade["T"])
+                identity = trade.get("t", trade.get("id"))
+                if identity is not None and identity in self.trade_ids:
+                    continue
+                if identity is not None:
+                    self.trade_ids.append(identity)
+                price, quantity = parsed[0]
+                self.trades.append(dict(time=trade_time, price=price, quantity=quantity))
+        for feed in self.feeds:
+            feed.notify()
+
+    async def refresh_funding(self, exchange, symbol):
+        while True:
+            try:
+                data = await exchange.get("/openApi/swap/v2/quote/premiumIndex", symbol=symbol)
+                rate, next_time = float(data["lastFundingRate"]), int(data["nextFundingTime"])
+                if data["symbol"] == symbol and isfinite(rate) and next_time > 0:
+                    self.funding = dict(rate=rate, next_time=next_time, time=int(time() * 1000))
+                    for feed in self.feeds:
+                        feed.notify()
+            except (ValueError, KeyError, TypeError, httpx.HTTPError):
+                pass
+            await asyncio.sleep(60)
+
+    def snapshot(self):
+        now = int(time() * 1000)
+        book = self.book if self.book and abs(now - self.book["time"]) <= STALE_MS else None
+        mark = self.mark if self.mark and abs(now - self.mark["time"]) <= STALE_MS else None
+        ticker = self.ticker if self.ticker and abs(now - self.ticker["time"]) <= STALE_MS else None
+        funding = self.funding if self.funding and now - self.funding["time"] < 120_000 else None
+        return dict(book=book, mark=mark, ticker=ticker, funding=funding,
+                    trades=sorted(self.trades, key=lambda trade: trade["time"], reverse=True)[:20],
+                    quote=dict(bid=book["bids"][0][0], ask=book["asks"][0][0], time=book["time"]) if book else None)
 
 
 class MarketDataHub:
@@ -109,6 +180,7 @@ class MarketDataHub:
         self.socket = socket
         self.exchange = exchange
         self.feeds = {}
+        self.symbols = {}
         self.clients = 0
 
     async def stream(self, symbol, interval):
@@ -116,13 +188,23 @@ class MarketDataHub:
         feed = self.feeds.get(key)
         if feed is None:
             feed = self.feeds[key] = MarketFeed(self.exchange, symbol, interval)
-            self.socket.attach(feed, [f"{symbol}@kline_{feed.native}", f"{symbol}@depth50@500ms"], feed.packet, feed.status)
+            market = self.symbols.get(symbol)
+            if market is None:
+                market = self.symbols[symbol] = SymbolMarket()
+                self.socket.attach(market, [f"{symbol}@{channel}" for channel in
+                                           ("depth50@500ms", "trade", "markPrice", "ticker")],
+                                   market.packet, market.status)
+                if self.exchange is not None:
+                    market.funding_task = asyncio.create_task(market.refresh_funding(self.exchange, symbol))
+            market.feeds.add(feed)
+            self.socket.attach(feed, [f"{symbol}@kline_{feed.native}"], feed.packet, feed.status)
+        market = self.symbols[symbol]
         listener = asyncio.Event()
         feed.listeners.add(listener)
         try:
             while True:
                 listener.clear()
-                yield "data: " + json.dumps(feed.snapshot()) + "\n\n"
+                yield "data: " + json.dumps({**feed.snapshot(), **market.snapshot()}) + "\n\n"
                 try:
                     await asyncio.wait_for(listener.wait(), timeout=2)
                 except TimeoutError:
@@ -135,3 +217,10 @@ class MarketDataHub:
                 if feed.recovery:
                     feed.recovery.cancel()
                 self.feeds.pop(key)
+                market.feeds.remove(feed)
+                if not market.feeds:
+                    self.socket.detach(market)
+                    self.symbols.pop(symbol)
+                    if market.funding_task:
+                        market.funding_task.cancel()
+                        await asyncio.gather(market.funding_task, return_exceptions=True)

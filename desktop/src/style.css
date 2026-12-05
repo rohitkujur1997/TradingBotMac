@@ -307,3 +307,9 @@ tr.notification-highlight { background:#1b4043; outline:1px solid #50d9ba; outli
   .terminal-content:has(> .gold-desk-viewport){overflow:auto}
   .gold-desk-viewport .gold-chart-panel{min-height:250px}
 }
+
+.live-order-flow td,.live-order-flow th{text-align:right;font-variant-numeric:tabular-nums}
+.live-order-flow .book-ask td:first-child{color:#fa7187}
+.live-order-flow .book-bid td:first-child{color:#43d7a9}
+.chart-drawing-controls{display:flex;align-items:center;gap:8px;padding:3px 10px;font-size:12px}
+.chart-drawing-controls button{min-height:28px;padding:3px 8px}

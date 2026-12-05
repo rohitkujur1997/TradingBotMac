@@ -1,9 +1,10 @@
+import {addCandles,addVolume,volumePoint} from './CandleChart'
 import {usePreference} from './Shell'
 import {IstDateTime} from './IstDateTime'
 import {candleRange, istInput, istStamp} from './backtestTime'
 import {exportCsv} from './exportCsv'
 import {useEffect, useMemo, useRef, useState} from 'react'
-import {CandlestickSeries, HistogramSeries, LineSeries, createChart, createSeriesMarkers, LineStyle,
+import {LineSeries, createChart, createSeriesMarkers, LineStyle,
   type IChartApi, type ISeriesApi, type ISeriesMarkersPluginApi, type Time, type UTCTimestamp} from 'lightweight-charts'
 import {completedBuckets, quote, scenarioStudy, simulate, type Action, type Bar, type Funding, type Ticket} from './replaySimulation'
 
@@ -49,10 +50,8 @@ function ReplayChart({bars, count, events, levels, height, drawings, onDraw,onPr
         return type<3?local.slice(5,10):local.slice(11)
       }}})
     chart.current=view
-    candles.current=view.addSeries(CandlestickSeries,{upColor:'#50d9ba',downColor:'#fa718d',borderVisible:false,
-      wickUpColor:'#50d9ba',wickDownColor:'#fa718d'})
-    volume.current=view.addSeries(HistogramSeries,{priceFormat:{type:'volume'},priceLineVisible:false,lastValueVisible:false},1)
-    view.panes()[1].setHeight(78)
+    candles.current=addCandles(view)
+    volume.current=addVolume(view,1)
     markers.current=createSeriesMarkers(candles.current,[])
     return ()=>{view.remove();chart.current=null;candles.current=null;volume.current=null;prior.current={bars:[],count:0}}
   },[])
@@ -60,8 +59,7 @@ function ReplayChart({bars, count, events, levels, height, drawings, onDraw,onPr
   useEffect(()=>{
     const view=chart.current
     if(!view||!showComparison)return
-    const series=view.addSeries(CandlestickSeries,{upColor:'#50d9ba',downColor:'#fa718d',
-      borderVisible:false,wickUpColor:'#50d9ba',wickDownColor:'#fa718d'},2)
+    const series=addCandles(view,{pane:2})
     secondary.current=series
     view.panes()[2].setHeight(130)
     return ()=>{
@@ -76,7 +74,7 @@ function ReplayChart({bars, count, events, levels, height, drawings, onDraw,onPr
     const candle=candles.current, histogram=volume.current
     if(!candle||!histogram)return
     const draw=(bar:Bar)=>({...bar,time:utc(bar.start)})
-    const vol=(bar:Bar)=>({time:utc(bar.start),value:bar.volume,color:bar.close>=bar.open?'#327b70':'#8e4b62'})
+    const vol=volumePoint
     const old=prior.current
     if(old.bars===bars && count>=old.count && count-old.count<=25) {
       for(let i=old.count;i<count;i++) {candle.update(draw(bars[i]));histogram.update(vol(bars[i]))}

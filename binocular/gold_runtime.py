@@ -16,7 +16,7 @@ import httpx
 from .bingx import gold_contract, market_candle
 from .domain import aggregate
 from .gold import GOLD, MINUTE, GoldConfig, volume_profile
-from .gold_unified import instrument_terms
+from .gold_unified import STRUCTURE_FAMILIES, instrument_terms
 from .notifications import Notice
 from .paper import GoldPaper
 from .portfolio import GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED
@@ -567,7 +567,7 @@ class GoldRuntime:
         if self.portfolio == GOLD_UNIFIED:
             counts = {(window.name, family): dict(session=window.name, family=family, candidates=0,
                       confirmations=0, rejections=0, entries=0, targets=0, stops=0, early_exits=0, pnl=0.)
-                      for window in config.sessions for family in ("breakout", "reversal")}
+                      for window in config.sessions for family in ("breakout", "reversal", *STRUCTURE_FAMILIES)}
             entries = {event["id"]: event for event in events if event["kind"] == "Entry"}
             for event in events:
                 origin = entries.get(event.get("entry_id"), event)
@@ -579,7 +579,10 @@ class GoldRuntime:
                 if key:
                     bucket[key] += 1
                 bucket["pnl"] += event.get("pnl", 0.)
+            structure = state.get("market_structure", {}).get(str(config.pivot_strength), {})
             diagnostics = dict(session_activity=list(counts.values()),
+                market_structure={interval: {name: frame.get(name) for name in ("end", "trend", "high", "low")}
+                                  for interval, frame in structure.items()},
                 configuration_revision=config.configuration_revision,
                 pending_configuration_revision=(self.config.configuration_revision if self.config != config else None),
                 pending_activation_waiting_for_position=bool(self.config != config and state.get("position")))

@@ -1,12 +1,11 @@
 import {useEffect, useRef, useState, type ReactNode} from 'react'
 
 export const modules = [
-  {name:'Overview', icon:'◈', pages:['Overview']},
-  {name:'Markets', icon:'▦', pages:['Workspace','Watchlist','Liquidity map']},
-  {name:'Binocular', icon:'⌁', pages:['Strategy']},
+  {name:'Terminal', icon:'▦', pages:['Workspace','Watchlist','Liquidity map']},
+  {name:'Bot Engines', icon:'⌁', pages:['Engines','Strategy']},
   {name:'Gold Engine', icon:'◈', pages:['Unified Gold']},
-  {name:'Positions & History', icon:'≡', pages:['Positions','Pending orders','Trade history','Signals','Rejected signals','Order history']},
-  {name:'Backtesting', icon:'↗', pages:['Replay']},
+  {name:'Portfolio', icon:'≡', pages:['Overview','Positions','Pending orders','Trade history','Signals','Rejected signals','Order history']},
+  {name:'Research', icon:'↗', pages:['Replay']},
   {name:'Settings', icon:'⚙', pages:['Preferences','Connection','Execution limits','Notifications','Paper reset','System health','Risk calculator','System log']},
 ]
 
