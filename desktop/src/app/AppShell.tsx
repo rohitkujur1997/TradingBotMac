@@ -1,12 +1,12 @@
 import {useEffect, useRef, useState, type ReactNode} from 'react'
 
 export const modules = [
-  {name:'Terminal', icon:'▦', pages:['Workspace','Watchlist','Liquidity map']},
-  {name:'Bot Engines', icon:'⌁', pages:['Engines','Strategy']},
-  {name:'Gold Engine', icon:'◈', pages:['Unified Gold']},
-  {name:'Portfolio', icon:'≡', pages:['Overview','Positions','Pending orders','Trade history','Signals','Rejected signals','Order history']},
-  {name:'Research', icon:'↗', pages:['Replay']},
-  {name:'Settings', icon:'⚙', pages:['Preferences','Connection','Execution limits','Notifications','Paper reset','System health','Risk calculator','System log']},
+  {name:'Terminal', pages:['Workspace','Watchlist','Liquidity map']},
+  {name:'Gold Intelligence', pages:['Unified Gold']},
+  {name:'Bot Engines', pages:['Engines','Strategy']},
+  {name:'Portfolio', pages:['Overview','Positions','Pending orders','Trade history','Signals','Rejected signals','Order history']},
+  {name:'Research Studio', pages:['Replay']},
+  {name:'Settings', pages:['Preferences','Connection','Execution limits','Notifications','Paper reset','System health','Risk calculator','System log']},
 ]
 
 const pageTitles: Record<string,string> = { 'Portfolio overview':'Accounts', Strategy:'Configuration', Positions:'Open positions', 'Trade history':'Closed trades',
@@ -28,8 +28,12 @@ export function Tabs({items,selected,onChange,label}:{items:string[];selected:st
   </div>
 }
 
-export function Shell({page,navigate,status,children,research=false}:{research?:boolean;page:string;navigate:(page:string)=>void;status:ReactNode;children:ReactNode}) {
-  const [collapsed,setCollapsed] = usePreference('binocular.sidebar',false)
+export function Shell({page,navigate,status,children,instrument,trading=false,research=false}:{research?:boolean;trading?:boolean;instrument:ReactNode;page:string;navigate:(page:string)=>void;status:ReactNode;children:ReactNode}) {
+  const [clock,setClock] = useState(Date.now)
+  useEffect(()=>{
+    const timer=window.setInterval(()=>setClock(Date.now()),1000)
+    return ()=>window.clearInterval(timer)
+  },[])
   const palette=useRef<HTMLDialogElement>(null)
   const [query,setQuery]=useState('')
   const available=modules
@@ -56,15 +60,15 @@ export function Shell({page,navigate,status,children,research=false}:{research?:
     window.addEventListener('keydown',shortcut)
     return ()=>window.removeEventListener('keydown',shortcut)
   },[navigate])
-  return <main className={['terminal-shell',collapsed&&'collapsed',research&&'research-theme'].filter(Boolean).join(' ')}>
-    <aside className="terminal-sidebar">
-      <button className="brand terminal-brand" onClick={()=>setCollapsed(!collapsed)} aria-label={collapsed?'Expand sidebar':'Collapse sidebar'} title={collapsed?'Expand sidebar':'Collapse sidebar'}><span>◈</span>{!collapsed && ' BINOCULAR'}</button>
-      <nav aria-label="Main navigation">{available.map((item)=><button key={item.name} title={`${item.name} · Option+${modules.indexOf(item)+1}`}
-        aria-label={item.name} aria-current={current===item?'page':undefined} className={current===item?'selected':''}
-        onClick={()=>navigate(item.pages[0])}><span className="nav-icon" aria-hidden>{item.icon}</span>{!collapsed && item.name}</button>)}</nav>
-    </aside>
-    <section className="terminal-body">
-      <div className="terminal-status">{status}</div>
+  return <main className={['terminal-shell','app-shell',research&&'research-theme'].filter(Boolean).join(' ')}>
+    <div className="app-navigation">
+      <div className="app-brand"><span aria-hidden>◈</span> BINOCULAR</div>
+      <nav aria-label="Main navigation">{available.map((item,index)=><button key={item.name} title={`${item.name} · Option+${index+1}`}
+        aria-current={current===item?'page':undefined} onClick={()=>navigate(item.pages[0])}>{item.name}</button>)}</nav>
+      <div className="app-tools">{instrument}<button onClick={openPalette} title="Search pages (⌘K)">Search <kbd>⌘K</kbd></button>
+        <button onClick={()=>navigate('Notifications')}>Notifications</button></div>
+    </div>
+    <section className="terminal-body app-body">
       <dialog ref={palette} className="page-palette" aria-labelledby="page-palette-title">
         <h2 id="page-palette-title">Find a page</h2>
         <label>Search pages <input autoFocus value={query} onChange={e=>setQuery(e.target.value)}
@@ -74,10 +78,11 @@ export function Shell({page,navigate,status,children,research=false}:{research?:
         {!pages.length&&<p role="status">No matching pages.</p>}
         <button onClick={()=>palette.current?.close()}>Close</button>
       </dialog>
-      <div className="content terminal-content">
-        <header className="terminal-heading"><h1>{current.name}</h1>{current.pages.length>1 && <Tabs items={current.pages} selected={page} onChange={navigate} label={current.name}/>}</header>
+      <div className={`content terminal-content ${trading?'terminal-active':''}`}>
+        {!trading && current.pages.length>1 && <Tabs items={current.pages} selected={page} onChange={navigate} label={current.name}/>}
         {children}
       </div>
     </section>
+    <footer className="terminal-status">{status}<time>{new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Kolkata',timeStyle:'medium',hour12:false}).format(clock)} IST</time></footer>
   </main>
 }

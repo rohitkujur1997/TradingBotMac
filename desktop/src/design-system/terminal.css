@@ -1,0 +1,91 @@
+.app-shell {
+  --surface-app:#0b0e11;
+  --surface-card:#11151a;
+  --surface-raised:#171c23;
+  --line:#252b33;
+  --text:#eaecef;
+  --muted:#929aa5;
+  --teal:#0ecb81;
+  --negative:#f6465d;
+  --accent:#d8ae65;
+  color:var(--text);
+  font: 12px/1.35 system-ui,sans-serif;
+  font-variant-numeric:tabular-nums;
+  grid-template:42px minmax(0,1fr) auto / minmax(0,1fr);
+}
+.app-navigation {
+  display:flex;
+  align-items:center;
+  gap:12px;
+  padding-inline:12px;
+  border-bottom:1px solid var(--line);
+  overflow:auto hidden;
+  white-space:nowrap;
+}
+.app-brand {font-weight:750;letter-spacing:.08em}
+.app-brand span {color:var(--accent)}
+.app-navigation nav {display:flex;margin:0;gap:2px;align-self:stretch}
+.app-navigation nav button {border:0;border-radius:0;border-bottom:2px solid transparent;background:transparent;color:var(--muted)}
+.app-navigation nav button[aria-current="page"] {color:var(--text);border-bottom-color:var(--accent)}
+.app-tools {margin-left:auto;display:flex;align-items:center;gap:4px}
+.app-shell button,.app-shell select,.app-shell input:not([type=range]):not([type=checkbox]) {border-radius:3px;padding:4px 7px}
+.app-shell .panel,.app-shell .tiles article {border-radius:3px}
+.app-shell .app-body {display:block}
+.app-shell .terminal-content {height:100%}
+.app-shell .terminal-active {display:flex;flex-direction:column;overflow:hidden;padding:0}
+.app-shell .terminal-status {min-height:28px;border-top:1px solid var(--line);border-bottom:0;overflow:auto hidden}
+.app-shell .terminal-status .badge {background:none;color:var(--accent);border:0}
+.app-shell table {font-size:11px}
+.app-shell th,.app-shell td {padding:4px 6px;height:27px}
+.app-shell .terminal-tabs button[aria-pressed=true],.app-shell button[aria-pressed=true] {color:var(--accent)}
+.trading-workspace {display:flex;flex-direction:column;flex:1;min-height:0}
+.market-header {display:flex;min-height:52px;align-items:center;gap:clamp(12px,2vw,28px);overflow:auto hidden;padding-inline:12px;border-bottom:1px solid var(--line);white-space:nowrap}
+.market-header strong {font-size:14px}
+.market-header div {display:grid;gap:2px}
+.market-header span {color:var(--muted);font-size:11px}
+.workspace-panels {display:flex;padding:2px 4px;gap:4px;border-bottom:1px solid var(--line)}
+.workspace-panels button {border-color:transparent;background:transparent}
+.workspace-desk {display:grid;min-height:0;min-width:0}
+.trading-workspace .workspace-desk {flex:1}
+.strategy-workspace .workspace-desk {grid-template-columns:minmax(0,2fr) minmax(240px,1fr)}
+.workspace-side {display:flex;flex-direction:column;min-width:0;overflow:hidden;border-inline-end:1px solid var(--line);background:var(--surface-card)}
+.workspace-side[hidden] {display:none}
+.trading-workspace .chart-panel {flex:1;min-height:0;display:flex;flex-direction:column;border:0;border-radius:0;position:relative}
+.trading-workspace .chart-panel .chart {flex:1;height:auto;min-height:0}
+.workspace-side-header {display:flex;align-items:center;justify-content:space-between;gap:4px;padding:4px 6px;border-bottom:1px solid var(--line)}
+.workspace-column {position:relative;min-width:0;min-height:0}
+.workspace-chart {display:flex;flex-direction:column}
+.workspace-side-header {cursor:grab;user-select:none;touch-action:none;flex:none}
+.workspace-side-header:active {cursor:grabbing}
+.workspace-side-header span {color:var(--muted)}
+.workspace-resize {position:absolute;z-index:6;touch-action:none}
+.workspace-resize-x {inset-block:0;width:7px;cursor:col-resize}
+.workspace-resize-x.at-start {inset-inline-start:0}
+.workspace-resize-x.at-end {inset-inline-end:0}
+.workspace-resize-y {inset-inline:0;inset-block-start:0;height:7px;cursor:row-resize}
+.workspace-resize:hover,.workspace-resize:focus-visible {background:var(--accent)}
+.workspace-column:is(.drop-before,.drop-after)::after {
+  content:'';position:absolute;inset-block:0;width:3px;background:var(--accent);z-index:7;pointer-events:none
+}
+.workspace-column.drop-before::after {inset-inline-start:0}
+.workspace-column.drop-after::after {inset-inline-end:0}
+.workspace-side-body {overflow:auto;min-height:0}
+.workspace-side-body .actions {justify-content:flex-start;padding:4px}
+.workspace-side-body thead {position:sticky;top:0;background:var(--surface-card)}
+.workspace-activity {position:relative;flex:none;max-height:35%;overflow:hidden;border-top:1px solid var(--line)}
+.workspace-activity .blotter-body {max-height:24dvh}
+.app-shell .desk-chart-controls {min-height:32px;padding:2px 6px}
+.app-shell .desk-blotter {margin:0;border:0}
+.app-shell .blotter-header {padding:2px 4px}
+@media (max-width:950px) {
+  .app-navigation {gap:4px;padding-inline:4px}
+  .app-shell .app-tools kbd {display:none}
+  .market-header {gap:12px}
+}
+.workspace-watch td:first-child button {text-align:left;overflow-wrap:anywhere;padding-inline:0}
+.workspace-watch .workspace-side-body > button {margin:4px}
+.workspace-flow .live-order-flow th,.workspace-flow .live-order-flow td {height:22px;padding:2px 6px}
+.workspace-controls .desk-side,.workspace-controls .scanner {background:transparent;border:0}
+.workspace-controls .scanner-tools {padding:4px}
+.trading-workspace .chart-origin {padding:2px 6px}
+.trading-workspace .chart-viewport {padding:2px 6px}

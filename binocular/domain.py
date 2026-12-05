@@ -24,7 +24,11 @@ class Candle:
         return self.start + self.interval
 
 
-def aggregate(candles, interval, exchange_time):
+def bucket_start(stamp, interval, origin=0):
+    return (stamp - origin) // interval * interval + origin
+
+
+def aggregate(candles, interval, exchange_time, *, origin=0):
     """Aggregate only complete UTC-aligned buckets from uniform native candles."""
     unique = {}
     for candle in candles:
@@ -42,7 +46,7 @@ def aggregate(candles, interval, exchange_time):
     buckets = {}
     for row in rows:
         if row.end <= exchange_time:
-            buckets.setdefault(row.start // interval * interval, []).append(row)
+            buckets.setdefault(bucket_start(row.start, interval, origin), []).append(row)
     return [
         Candle(start, interval, group[0].open, max(c.high for c in group),
                min(c.low for c in group), group[-1].close, sum(c.volume for c in group))

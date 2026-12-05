@@ -1,5 +1,5 @@
 import {addCandles,addVolume,volumePoint} from './CandleChart'
-import {usePreference} from './Shell'
+import {usePreference} from './app/AppShell'
 import {IstDateTime} from './IstDateTime'
 import {candleRange, istInput, istStamp} from './backtestTime'
 import {exportCsv} from './exportCsv'

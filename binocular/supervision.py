@@ -41,12 +41,36 @@ class AutomationSupervisor:
         if scanner.task is None or scanner.task.done():
             scanner.task = asyncio.create_task(scanner.run_supervised())
 
+    def lifecycle(self, worker, enabled, status, last_data, now):
+        task = worker.task
+        if task is not None and not task.done() and task.cancelling():
+            return "STOPPING"
+        if self.scanner.stop or self.reset.blocked or not enabled:
+            return "STOPPED"
+        if task is None or task.done():
+            return "FAILED"
+        if worker.heartbeat is None:
+            return "STARTING"
+        if now - worker.heartbeat > 180_000 or status in ("Degraded", "Stale data"):
+            return "DEGRADED"
+        if status in ("Connecting", "REST polling") or getattr(worker, "socket_lost_since", None) is not None:
+            return "RECONNECTING"
+        if status == "Synchronizing" or getattr(worker, "startup_pending", False) or last_data is None:
+            return "WARMING_UP"
+        if worker is not self.scanner and now - last_data > 2 * INTERVALS.get(
+            getattr(getattr(worker, "config_class", None), "native_interval", "1m"), INTERVALS["1m"]
+        ):
+            return "DEGRADED"
+        return "RUNNING"
+
     def snapshot(self):
+        now = int(self.clock() * 1000)
         quiet = self.scanner.stop or self.reset.blocked
         return [
             dict(id=identifier, enabled=enabled, status=(
                 "Paused" if quiet or not enabled else
                 "Stopped" if worker.task is None or worker.task.done() else status),
+                lifecycle=self.lifecycle(worker, enabled, status, last_data, now),
                 heartbeat=worker.heartbeat, last_data=last_data,
                 consecutive_failures=self.failures.get(identifier, 0),
                 restarts=self.restarts.get(identifier, 0))

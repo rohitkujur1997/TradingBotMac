@@ -9,24 +9,33 @@ from time import time
 import httpx
 
 from .bingx import INTERVALS, market_candle, native_interval
-from .domain import Candle
+from .domain import Candle, bucket_start
 from .liquidity import levels
 
 STALE_MS = 15_000
+DAY_MS = 86_400_000
+MARKET_INTERVALS = {**INTERVALS, "1w": 7 * DAY_MS}
+
+
+def market_interval(interval):
+    # The epoch began on a Thursday. Four days later is Monday 00:00 UTC.
+    return ("1d", MARKET_INTERVALS[interval], 4 * DAY_MS) if interval == "1w" else (
+        native_interval(interval), MARKET_INTERVALS[interval], 0)
+
 
 
 class MarketFeed:
     def __init__(self, exchange, symbol, interval):
         self.exchange = exchange
         self.symbol = symbol
-        self.native = native_interval(interval)
-        self.width = INTERVALS[interval]
+        self.native, self.width, self.origin = market_interval(interval)
         self.parts = {}
         self.bucket = None
-        self.stamp = None
+        self.stamp = self.received_at = None
         self.connected = False
         self.listeners = set()
         self.recovery = None
+        self.trade_prices = deque(maxlen=2048)
 
     def notify(self):
         for listener in self.listeners:
@@ -34,25 +43,34 @@ class MarketFeed:
 
     def status(self, connected):
         self.connected = connected
+        self.trade_prices.clear()
         self.bucket, self.parts, self.stamp, self.received_at = None, {}, None, None
         if self.recovery:
             self.recovery.cancel()
-        self.recovery = asyncio.create_task(self.seed()) if connected and self.width != INTERVALS[self.native] else None
+        self.recovery = asyncio.create_task(self.seed()) if connected and self.exchange is not None else None
         self.notify()
 
     async def seed(self):
         try:
             stamp = await self.exchange.time()
-            start = stamp // self.width * self.width
+            start = bucket_start(stamp, self.width, self.origin)
             rows = await self.exchange.candles(self.symbol, self.native, limit=16, startTime=start, endTime=stamp)
         except (ValueError, KeyError, httpx.HTTPError):
             return
         if self.bucket is None or self.bucket < start:
             self.bucket, self.parts = start, {}
+            self.stamp = self.received_at = None
         if self.bucket == start:
+            active = False
             for row in rows:
-                if start <= row.start and row.end <= stamp:
-                    self.parts.setdefault(row.start, row)
+                if start <= row.start <= stamp < start + self.width:
+                    if row.start not in self.parts:
+                        self.parts[row.start] = row
+                        active |= stamp < row.end
+            if active and self.stamp is None and self.received_at is None:
+                # Trades can update a REST-seeded candle before its first socket kline.
+                self.stamp = stamp
+                self.received_at = int(time() * 1000)
             self.notify()
 
     def packet(self, packet):
@@ -66,32 +84,74 @@ class MarketFeed:
         previous = self.parts.get(row.start)
         if previous and (row.volume < previous.volume or row.high < previous.high or row.low > previous.low):
             return
-        bucket = row.start // self.width * self.width
+        bucket = bucket_start(row.start, self.width, self.origin)
         if self.bucket is not None and bucket < self.bucket:
             return
         if bucket != self.bucket:
             self.bucket, self.parts = bucket, {}
-            if row.start > bucket and (self.recovery is None or self.recovery.done()):
+            if self.exchange is not None and row.start > bucket and (self.recovery is None or self.recovery.done()):
                 self.recovery = asyncio.create_task(self.seed())
-        if previous == row and (not stamp or stamp == self.stamp):
+        if previous == row and stamp and stamp == self.stamp:
             return
         self.parts[row.start] = row
         if stamp:
             self.stamp = stamp
+            while self.trade_prices and self.trade_prices[0][0] <= stamp:
+                self.trade_prices.popleft()
         self.received_at = int(time() * 1000)
         self.notify()
+
+    def trade(self, stamp, price, received_at):
+        if abs(received_at - stamp) > STALE_MS:
+            return
+        self.trade_prices.append((stamp, price))
+        bucket = bucket_start(stamp, self.width, self.origin)
+        if (self.connected and self.exchange is not None and (self.bucket is None or bucket > self.bucket)
+                and (self.recovery is None or self.recovery.done())):
+            self.recovery = asyncio.create_task(self.seed())
 
     def snapshot(self):
         rows = sorted(self.parts.values(), key=lambda row: row.start)
         preview = None
         received = getattr(self, "received_at", None)
         now = int(time() * 1000)
-        stale = not self.connected or received is None or now - (self.stamp or received) > STALE_MS
+        updated_at = self.stamp or received
+        price = rows[-1].close if received and rows else None
         if rows and rows[0].start == self.bucket and all(a.end == b.start for a, b in zip(rows, rows[1:])):
-            preview = asdict(Candle(self.bucket, self.width, rows[0].open, max(row.high for row in rows),
-                                    min(row.low for row in rows), rows[-1].close, sum(row.volume for row in rows)))
-        return dict(preview=preview, price=rows[-1].close if received and rows else None,
-                    connected=self.connected, stale=stale, updated_at=self.stamp or received)
+            row = Candle(self.bucket, self.width, rows[0].open, max(part.high for part in rows),
+                         min(part.low for part in rows), rows[-1].close, sum(part.volume for part in rows))
+            # Klines own cumulative volume. Trade and kline packets do not share a sequence
+            # watermark that proves which quantities are already included in the kline.
+            watermark = self.stamp or received or 0
+            trades = [(stamp, price) for stamp, price in self.trade_prices
+                      if max(watermark + 1, row.start) <= stamp < row.end]
+            if trades:
+                _, (updated_at, price) = max(enumerate(trades), key=lambda item: (item[1][0], item[0]))
+                prices = [trade_price for _, trade_price in trades]
+                row = Candle(row.start, row.interval, row.open, max(row.high, max(prices)),
+                             min(row.low, min(prices)), price, row.volume)
+            preview = asdict(row)
+        stale = (not self.connected or updated_at is None or now - updated_at > STALE_MS
+                 or (preview is not None and now >= preview["start"] + preview["interval"]))
+        return dict(preview=preview, price=price, connected=self.connected, stale=stale, updated_at=updated_at)
+
+
+def ticker_snapshot(packet, now):
+    data = packet["data"]
+    stamp = int(packet.get("ts") or data.get("E") or now)
+    price, change = (float(data[key]) for key in ("c", "P"))
+    if not all(map(isfinite, (price, change))) or price <= 0:
+        return None
+    ticker = dict(price=price, change=change, time=stamp)
+    for source, name in (("h", "high"), ("l", "low"), ("v", "base_volume"), ("q", "volume")):
+        try:
+            value = float(data[source])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if isfinite(value) and value >= 0:
+            ticker[name] = value
+    return ticker
+
 
 
 class SymbolMarket:
@@ -114,7 +174,7 @@ class SymbolMarket:
     def packet(self, packet):
         channel, data = packet["dataType"], packet["data"]
         now = int(time() * 1000)
-        stamp = int(packet.get("ts") or (data.get("E") if isinstance(data, dict) else None) or now)
+        stamp = int(packet.get("ts") or (data.get("E") or data.get("T") if isinstance(data, dict) else None) or now)
         if channel.endswith("@depth50@500ms"):
             if self.book and stamp <= self.book["time"]:
                 return
@@ -129,12 +189,9 @@ class SymbolMarket:
                 return
             self.mark = dict(price=price, time=stamp)
         elif channel.endswith("@ticker"):
-            price, change, volume = (float(data[key]) for key in ("c", "P", "q"))
-            if not all(map(isfinite, (price, change, volume))) or price <= 0 or volume < 0:
-                return
-            if self.ticker and stamp < self.ticker["time"]:
-                return
-            self.ticker = dict(price=price, change=change, volume=volume, time=stamp)
+            ticker = ticker_snapshot(packet, now)
+            if ticker and (self.ticker is None or ticker["time"] >= self.ticker["time"]):
+                self.ticker = ticker
         else:
             for trade in data:
                 parsed = levels([(trade["p"], trade["q"])])
@@ -147,6 +204,8 @@ class SymbolMarket:
                 if identity is not None:
                     self.trade_ids.append(identity)
                 price, quantity = parsed[0]
+                for feed in self.feeds:
+                    feed.trade(trade_time, price, now)
                 self.trades.append(dict(time=trade_time, price=price, quantity=quantity))
         for feed in self.feeds:
             feed.notify()
@@ -171,7 +230,8 @@ class SymbolMarket:
         ticker = self.ticker if self.ticker and abs(now - self.ticker["time"]) <= STALE_MS else None
         funding = self.funding if self.funding and now - self.funding["time"] < 120_000 else None
         return dict(book=book, mark=mark, ticker=ticker, funding=funding,
-                    trades=sorted(self.trades, key=lambda trade: trade["time"], reverse=True)[:20],
+                    trades=sorted((trade for trade in self.trades if abs(now - trade["time"]) <= STALE_MS),
+                                  key=lambda trade: trade["time"], reverse=True)[:20],
                     quote=dict(bid=book["bids"][0][0], ask=book["asks"][0][0], time=book["time"]) if book else None)
 
 
@@ -182,6 +242,29 @@ class MarketDataHub:
         self.feeds = {}
         self.symbols = {}
         self.clients = 0
+
+    async def tickers(self, symbols):
+        """Use the same public socket as chart streams with one SSE client per watchlist."""
+        owner = object()
+        values = {}
+
+        def receive(packet):
+            symbol = packet["dataType"].split("@", 1)[0]
+            ticker = ticker_snapshot(packet, int(time() * 1000))
+            if ticker and (symbol not in values or ticker["time"] >= values[symbol]["time"]):
+                values[symbol] = ticker
+
+        self.socket.attach(owner, [f"{symbol}@ticker" for symbol in symbols],
+                           receive, lambda connected: values.clear())
+        try:
+            while True:
+                now = int(time() * 1000)
+                fresh = {symbol: ticker for symbol, ticker in values.items()
+                         if abs(now - ticker["time"]) <= STALE_MS}
+                yield "data: " + json.dumps(fresh) + "\n\n"
+                await asyncio.sleep(1)
+        finally:
+            self.socket.detach(owner)
 
     async def stream(self, symbol, interval):
         key = symbol, interval

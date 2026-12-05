@@ -56,3 +56,29 @@ def test_gold_structure_candidate_requires_later_confirmation(family, event, sid
     signal = config.confirm(session, history[1:] + [None], confirm, [2] * 14)
     assert signal["family"] == family and signal["side"] == side
     assert side * (signal["target"] - close) > 0
+
+
+def test_structure_summary_uses_only_confirmed_pivots_and_resets_on_missing_bars():
+    from binocular.domain import Candle
+    from binocular.market_structure import summarize_structure
+
+    def bar(index, high):
+        return Candle(index * 60_000, 60_000, 100, high, 90, 100, 1)
+
+    candles = [bar(0, 110), bar(1, 115), bar(2, 120), bar(3, 115), bar(4, 110)]
+    assert summarize_structure(candles[:-1], strength=2)["pivots"]["high"] == []
+    summary = summarize_structure(candles, strength=2)
+    assert summary["pivots"]["high"][0]["confirmed"] == candles[-1].end
+    assert summary["resistance"] == 120
+    assert summarize_structure(candles + [bar(7, 112)], strength=2)["resistance"] is None
+
+
+def test_trendline_requires_multiple_touches_and_rejects_invalidated_boundary():
+    from binocular.market_structure import fit_trendline
+
+    points = [dict(start=stamp, confirmed=stamp + 2, price=price)
+              for stamp, price in [(1, 100), (3, 102), (5, 104)]]
+    assert fit_trendline(points[:2], "high", 2, 8, 1, 105) is None
+    line = fit_trendline(points, "high", 2, 8, 1, 105)
+    assert (line["touches"], line["residual_atr"], line["end_price"]) == (3, 0, 106)
+    assert fit_trendline(points, "high", 2, 8, 1, 110) is None

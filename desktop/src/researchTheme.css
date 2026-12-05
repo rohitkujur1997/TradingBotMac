@@ -26,10 +26,7 @@
   font: 14px/1.45 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-variant-numeric: tabular-nums;
 }
-.research-theme :is(.terminal-sidebar,.terminal-status) { background: var(--surface-app); border-color: var(--line); }
-.research-theme .terminal-sidebar .terminal-brand { background: var(--surface-card); border-color: var(--line); }
-.research-theme .terminal-sidebar nav button { color: var(--muted); }
-.research-theme .terminal-sidebar nav button.selected { background: var(--accent-surface); color: var(--teal); border-color: transparent; box-shadow: none; }
+.research-theme .terminal-status { background: var(--surface-app); border-color: var(--line); }
 .research-theme .terminal-status .badge { color: var(--warning); background: var(--surface-raised); border-color: transparent; }
 .research-theme .terminal-content {
   display: grid;
@@ -40,8 +37,6 @@
   max-width: 1260px;
 }
 .research-theme .terminal-content > * { grid-column: 1 / -1; min-width: 0; }
-.research-theme .terminal-content > .terminal-heading { grid-column: 1; margin: 0; align-self: center; }
-.research-theme .terminal-heading h1 { margin: 0; font-size: 24px; font-weight: 600; letter-spacing: -.025em; }
 .research-theme .terminal-content > .research-strategy-picker { grid-column: 2; grid-row: 1; }
 .research-strategy-picker label { display: flex; gap: var(--space-2); align-items: center; color: var(--muted); font-size: 12px; }
 .research-subheading,.research-section-header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); flex-wrap: wrap; }
@@ -136,9 +131,7 @@
 }
 
 .terminal-shell { background: var(--surface-app); color: var(--text); }
-.terminal-shell :is(.terminal-sidebar,.terminal-status) { background: var(--surface-app); border-color: var(--line); }
-.terminal-shell .terminal-brand { background: var(--surface-card); border-color: var(--line); }
-.terminal-shell .terminal-sidebar nav button.selected { background: var(--accent-surface); color: var(--teal); border-color: transparent; box-shadow: none; }
+.terminal-shell .terminal-status { background: var(--surface-app); border-color: var(--line); }
 .terminal-shell :is(button,input,select,summary):focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
 .terminal-dialog {
   position: fixed;
@@ -184,7 +177,6 @@
   .strategy-settings-layout { grid-template-columns: minmax(0,1fr); }
   .strategy-settings-nav { flex-direction: row; }
 }
-.terminal-shell .terminal-heading h1 { font-size: 24px; font-weight: 600; letter-spacing: -.025em; }
 .terminal-shell .terminal-status .badge { color: var(--warning); background: var(--surface-raised); border-color: transparent; }
 .terminal-shell :is(.settings,.terminal-dialog) :is(input:not([type=checkbox],[type=range],[type=radio]),select) {
   border-radius: var(--radius-control);
@@ -208,7 +200,7 @@
   --accent-surface: #153a36;
   --research-chart-grid: #243247;
 }
-.terminal-shell:has(.gold-desk) :is(.terminal-sidebar,.terminal-status) {
+.terminal-shell:has(.gold-desk) .terminal-status {
   background: var(--surface-card);
 }
 .gold-desk .gold-session-strip .session-active {

@@ -4,7 +4,7 @@ import type {HistoricalCandle} from './GoldReplay'
 export type MarketSnapshot = {
   book:{bids:[number,number][];asks:[number,number][];time:number}|null
   mark:{price:number;time:number}|null
-  ticker:{price:number;change:number;volume:number;time:number}|null
+  ticker:{price:number;change:number;volume?:number;base_volume?:number;high?:number;low?:number;time:number}|null
   funding:{rate:number;next_time:number;time:number}|null
   trades:{time:number;price:number;quantity:number}[]
   preview:HistoricalCandle|null
@@ -69,10 +69,10 @@ export function LiveOrderFlow({market,trades=false}:{market:MarketSnapshot|null;
       <td>{trade.price}</td><td>{trade.quantity}</td></tr>)}</tbody></table>
   if(!book)return <p className="scanner-empty" role="status">Waiting for a fresh BingX order book.</p>
   return <table className="live-order-flow"><thead><tr><th>Price</th><th>Quantity</th></tr></thead><tbody>
-    {[...book.asks].reverse().map(([price,size])=><tr className="book-ask" key={'ask'+price}><td>{price}</td><td>{size}</td></tr>)}
+    {book.asks.slice(0,7).reverse().map(([price,size])=><tr className="book-ask" key={'ask'+price}><td>{price}</td><td>{size}</td></tr>)}
     <tr><td colSpan={2}>Spread {Number((book.asks[0][0]-book.bids[0][0]).toPrecision(5))}
       {market?.mark&&` · Mark ${market.mark.price}`}</td></tr>
-    {book.bids.map(([price,size])=><tr className="book-bid" key={'bid'+price}><td>{price}</td><td>{size}</td></tr>)}
+    {book.bids.slice(0,7).map(([price,size])=><tr className="book-bid" key={'bid'+price}><td>{price}</td><td>{size}</td></tr>)}
   </tbody></table>
 }
 

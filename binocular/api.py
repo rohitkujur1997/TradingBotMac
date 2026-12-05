@@ -24,7 +24,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from .account import AccountReader, KeychainCredentialError, keychain_credentials
 from .bingx import GOLD_CONTRACT, PublicBingX, INTERVALS, MarketSocket, gold_contract, market_candle, native_interval, notifications
-from .domain import Candle, aggregate
+from .domain import Candle, aggregate, bucket_start
 from .entry import Policy
 from .gold_optimization import GoldOptimization, FIELDS as GOLD_FILTER_FIELDS
 from .gold_consensus import ConsensusQuery, LeaderboardQuery, analyze
@@ -41,7 +41,8 @@ from .paper import Paper, Risk
 from .paper_reset import PaperReset
 from .sessions import IST
 from .portfolio import BINOCULAR, GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED
-from .market_data import MarketDataHub
+from .market_data import MARKET_INTERVALS, MarketDataHub, market_interval
+from .market_structure import summarize_structure
 from .macos_notifications import NativePreferences
 from .telegram_keychain import TelegramKeychain, valid_token
 from .telegram_transport import TelegramTransport
@@ -1589,28 +1590,38 @@ async def liquidity_structure(symbol: str, interval: str):
     anchor = candles[-1].end if candles else 0
     previous = service.daily_ranges.get(symbol, {}).get(anchor // DAY - 1)
     return dict(candles=[asdict(bar) for bar in candles], zones=structure(candles),
-                metadata=metadata[1], previous_day=previous)
+                metadata=metadata[1], previous_day=previous, analysis=summarize_structure(candles))
 
 
 @app.get("/api/market-history/{symbol}/{interval}")
 async def market_history(symbol: str, interval: str, before: int | None = Query(None, gt=0)):
-    if interval not in INTERVALS or not re.fullmatch(r"[A-Z0-9]{1,32}-USDT", symbol):
+    if interval not in MARKET_INTERVALS or not re.fullmatch(r"[A-Z0-9]{1,32}-USDT", symbol):
         raise HTTPException(422, "Invalid contract or interval")
     exchange = scanner().exchange
     try:
         now = await exchange.time()
         cutoff = min(now, before) if before else now
-        cutoff = cutoff // INTERVALS[interval] * INTERVALS[interval]
-        rows = await exchange.candles(symbol, native_interval(interval), limit=360, endTime=cutoff-1)
+        native, width, origin = market_interval(interval)
+        cutoff = bucket_start(cutoff, width, origin)
+        rows = await exchange.candles(symbol, native, limit=360, endTime=cutoff-1)
     except (ValueError, httpx.HTTPError) as error:
         raise HTTPException(502, "Market history unavailable") from error
-    return [asdict(row) for row in aggregate(rows, INTERVALS[interval], cutoff)]
+    return [asdict(row) for row in aggregate(rows, width, cutoff, origin=origin)]
+
+
+@app.get("/api/watchlist-stream")
+async def watchlist_stream():
+    return market_events(app.state.market_data.tickers(tuple(scanner().watchlist.symbols)))
 
 
 @app.get("/api/market-stream/{symbol}/{interval}")
 async def market_stream(symbol: str, interval: str):
-    if interval not in INTERVALS or not re.fullmatch(r"[A-Z0-9]{1,32}-USDT", symbol):
+    if interval not in MARKET_INTERVALS or not re.fullmatch(r"[A-Z0-9]{1,32}-USDT", symbol):
         raise HTTPException(422, "Invalid contract or interval")
+    return market_events(app.state.market_data.stream(symbol, interval))
+
+
+def market_events(source):
     hub = app.state.market_data
     if hub.clients >= 16:
         raise HTTPException(429, "Too many market streams")
@@ -1618,7 +1629,7 @@ async def market_stream(symbol: str, interval: str):
 
     async def events():
         try:
-            async with aclosing(hub.stream(symbol, interval)) as stream:
+            async with aclosing(source) as stream:
                 async for event in stream:
                     yield event
         finally:

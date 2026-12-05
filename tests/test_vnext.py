@@ -180,6 +180,9 @@ def test_supervisor_recovers_only_failed_opted_in_worker_and_respects_reset():
             assert old_asian.done() and asian.task is not old_asian and ny.task is old_ny
             assert notices == [asian.portfolio]
             assert supervisor.snapshot()[1]["restarts"] == 1
+            assert [item["lifecycle"] for item in supervisor.snapshot()] == ["WARMING_UP", "DEGRADED", "STOPPED"]
+            scanner.last_data = now * 1000
+            assert supervisor.snapshot()[0]["lifecycle"] == "RUNNING"
             replacement = asian.task
             for tick in range(1, 2881):
                 now = 500 + tick * 30

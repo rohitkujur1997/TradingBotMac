@@ -3,8 +3,8 @@ import {CandlestickSeries, HistogramSeries, type IChartApi, type UTCTimestamp} f
 export function addCandles(chart: IChartApi, options: {pane?: number; precision?: number} = {}) {
   const {pane = 0, precision} = options
   return chart.addSeries(CandlestickSeries, {
-    upColor:'#50d9ba', downColor:'#fa7187', borderVisible:false,
-    wickUpColor:'#50d9ba', wickDownColor:'#fa7187',
+    upColor:'#0ecb81', downColor:'#f6465d', borderVisible:false,
+    wickUpColor:'#0ecb81', wickDownColor:'#f6465d',
     ...(precision===undefined ? {} : {priceFormat:{type:'price',precision,minMove:10**-precision}}),
   },pane)
 }

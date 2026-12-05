@@ -1,7 +1,9 @@
+import {TradingWorkspace} from './layouts/TradingWorkspace'
+import {MarketHeader} from './layouts/MarketHeader'
 import {DrawingTools} from './ChartDrawings'
 import {addCandles,addVolume,volumePoint} from './CandleChart'
 import type {ReactNode} from 'react'
-import {LiveMarketStatus,loadMarketHistory,useLiveMarket} from './LiveMarket'
+import {LiveOrderFlow,loadMarketHistory,useLiveMarket} from './LiveMarket'
 import {useEffect,useMemo,useRef,useState,useCallback} from 'react'
 import {LineSeries,LineStyle,TickMarkType,createChart,createSeriesMarkers,type Time,type UTCTimestamp,type ISeriesApi} from 'lightweight-charts'
 import {exportCsv} from './exportCsv'
@@ -62,7 +64,7 @@ function chartAppearance(host:HTMLElement) {
   }
 }
 
-export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,loadOlder,highlighted,overview,performance}:{rows:HistoricalCandle[];run:VisualRun;market:string;cutoff:number;summary:Record<string,string>;initialEquity:number;loadOlder?:(before:number)=>Promise<void>;highlighted?:string;overview?:ReactNode;performance?:ReactNode}) {
+export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,loadOlder,highlighted,overview,performance,sessionPanel}:{rows:HistoricalCandle[];run:VisualRun;market:string;cutoff:number;summary:Record<string,string>;initialEquity:number;loadOlder?:(before:number)=>Promise<void>;highlighted?:string;overview?:ReactNode;performance?:ReactNode;sessionPanel?:ReactNode}) {
   const host=useRef<HTMLDivElement>(null)
   const shades=useRef<HTMLDivElement>(null)
   const equityHost=useRef<HTMLDivElement>(null)
@@ -75,7 +77,7 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
   const requested=useRef<number | undefined>(undefined)
   const [analysis,setAnalysis]=useState(true)
   const [width,setWidth]=useState(rows.length>2000?15*minute:minute)
-  const liveInterval=({1:'1m',5:'5m',10:'10m',15:'15m',30:'30m',45:'45m',60:'1h',240:'4h',1440:'1d'} as Record<number,string>)[width/minute]
+  const liveInterval=({1:'1m',3:'3m',5:'5m',10:'10m',15:'15m',30:'30m',45:'45m',60:'1h',120:'2h',240:'4h',360:'6h',720:'12h',1440:'1d',10080:'1w'} as Record<number,string>)[width/minute]
   const liveMarket=useLiveMarket(live?market:undefined,liveInterval)
   const [exchangeHistory,setExchangeHistory]=useState<{key:string; rows:HistoricalCandle[]}>()
   const historyKey=`${market}/${liveInterval}`
@@ -97,6 +99,8 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
   const [jump,setJump]=useState('')
   const [only,setOnly]=useState('all')
   const [view,setView]=useState<'signals'|'trades'>('signals')
+  const [chartOnly,setChartOnly]=useState(false)
+  const [recentTrades,setRecentTrades]=useState(false)
   const [panel,setPanel]=useState('Overview')
   const [newest,setNewest]=useState(true)
   const [page,setPage]=useState(0)
@@ -118,7 +122,7 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
     finally {setLoadingBefore(false)}
   },[loadOlder,rows])
   const complete=cursor===rows.length
-  const allBars=useMemo(()=>displayBuckets(rows,width),[rows,width])
+  const allBars=useMemo(()=>live&&liveInterval==='1w'?[]:displayBuckets(rows,width),[rows,width,live,liveInterval])
   const bars=useMemo(()=>{
     const completed=allBars.filter(bar=>bar.start+width<=limit)
     if(!live||exchangeHistory?.key!==historyKey)return completed
@@ -220,17 +224,15 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
         if(found){setSelected(found.id);if(live)setPanel('History')}
       }
     })
-    let previewShown=false
+    let previewStart:number|undefined
     series.current={preview:bar=>{
-      if(!bar){
-        if(previewShown){candleSeries.pop(1);volume.pop(1);previewShown=false}
-        return
-      }
-      previewShown=true
+      if(previewStart!==undefined&&previewStart!==bar?.start){candleSeries.pop(1);volume.pop(1)}
+      previewStart=bar?.start
+      if(!bar)return
       candleSeries.update({...bar,time:utc(bar.start)})
       volume.update(volumePoint(bar))
     },render:(data,events)=>{
-      previewShown=false
+      previewStart=undefined
       current=events
       candleSeries.setData(data.map(bar=>({...bar,time:utc(bar.start)})))
       volume.setData(data.map(volumePoint))
@@ -373,8 +375,7 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
     return ()=>instance.remove()
   },[run,limit])
   const pageRows=history.slice(page*25,(page+1)*25)
-  return <section className={live?"gold-replay gold-live-layout":"gold-replay"}>
-    <div className="gold-chart-column">
+  const chartPanel=<div className="gold-chart-column">
     <h3>{market} {live?'paper chart':'historical chart'}</h3>
     {!live&&mode==='completed'&&<p>Backtest fills <strong>{visible.filter(event=>event.kind==='Entry').length}</strong> ·
       {' '}Skipped entries <strong>{visible.filter(event=>event.kind==='Entry skipped').length}</strong>.
@@ -395,10 +396,10 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
       <label>Speed <select value={speed} onChange={event=>setSpeed(+event.target.value)}>{[1,4,8,24,60].map(value=><option key={value}>{value}</option>)}</select></label>
       </>}
       <label>Chart candles <select value={width} onChange={event=>setWidth(+event.target.value)}>
-        {[1,5,10,15,30,45,60,240,1440].map(value=><option key={value} value={value*minute}>{value>=1440?'1 day':value>=60?value/60+' hour':value+' min'}</option>)}</select></label>
+        {(live?[1,3,5,10,15,30,45,60,120,240,360,720,1440,10080]:[1,5,10,15,30,45,60,240,1440]).map(value=><option key={value} value={value*minute}>{value===10080?'1 week':value===1440?'1 day':value>=60?value/60+' hour':value+' min'}</option>)}</select></label>
       <button onClick={()=>chart.current?.timeScale().fitContent()}>Fit data</button>
-      {live&&<><button onClick={()=>chart.current?.timeScale().scrollToRealTime()}>Return to live</button>
-        <LiveMarketStatus market={liveMarket}/>{liveMarket?.price!=null&&<strong>{liveMarket.price.toFixed(2)}</strong>}</>}
+      {live&&<><button aria-pressed={chartOnly} onClick={()=>setChartOnly(!chartOnly)}>{chartOnly?'Exit chart-only':'Chart-only'}</button><button onClick={()=>chart.current?.timeScale().scrollToRealTime()}>Return to live</button>
+        </>}
       {live&&<button disabled={loadingBefore||!rows.length} onClick={()=>void older()}>{loadingBefore?'Loading history…':'Load older history'}</button>}
     </div>
     {!live&&<div className="actions replay-toolbar">
@@ -425,7 +426,7 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
       'Hover for OHLC and volume. Darker session bands indicate the profile-building period.'}</small>
     <div className="historical-chart"><div className="historical-chart-host" ref={host}/><div className="session-shading" ref={shades}/></div>
     </div>
-    <div className={live?'gold-live-inspector':undefined}>
+  const inspector=<div className={live?'gold-live-inspector':undefined}>
     {live&&<div className="terminal-tabs gold-live-tabs" role="group" aria-label="Chart details">
       {['Overview','Profiles','History','Performance'].map(tab=><button key={tab} aria-pressed={panel===tab}
         onClick={()=>setPanel(tab)}>{tab}</button>)}
@@ -514,5 +515,13 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
     </details>}
     </div>
     </div>
-  </section>
+  if (!live)return <section className="gold-replay">{chartPanel}{inspector}</section>
+  return <div className="gold-live-layout">
+    <TradingWorkspace terminal workspace="gold" chartOnly={chartOnly} header={<MarketHeader market={liveMarket} symbol={market}/>} watch={sessionPanel} chart={chartPanel}
+      flow={<><div className="terminal-tabs" role="group" aria-label="Gold order flow">
+        <button aria-pressed={!recentTrades} onClick={()=>setRecentTrades(false)}>Order book</button>
+        <button aria-pressed={recentTrades} onClick={()=>setRecentTrades(true)}>Recent trades</button>
+      </div><LiveOrderFlow market={liveMarket} trades={recentTrades}/></>}
+      controls={inspector}/>
+  </div>
 }

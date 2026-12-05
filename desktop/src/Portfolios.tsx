@@ -11,7 +11,7 @@ export type Session = {id:string;name:string;phase:string;start:number;end:numbe
 type Portfolio = {id:string;name:string;selected:boolean;running:boolean;calendar?:{next_signal:number|null;skipped:string|null;sessions?:Session[]};availability?:{status:string};
   account:{balance:number;daily:number;realized:number;unrealized:number;positions:Order[];orders:Order[];exposure?:number;active_risk?:number};
   metrics:{win_rate:number|null;profit_factor:number|null;realized_drawdown:number;closed_trades:number}}
-type Worker = {id:string;status:string;heartbeat:number|null;last_data:number|null;consecutive_failures:number;restarts:number}
+type Worker = {id:string;status:string;lifecycle?:string;heartbeat:number|null;last_data:number|null;consecutive_failures:number;restarts:number}
 type Dashboard = {portfolios:Portfolio[];scanner:string;service:string;websocket:boolean; subscriptions:number;strategy_streams:number;
   gold_heartbeat:number|null; ny_heartbeat:number|null;emergency_stop:boolean;rest_requests:number;rest_cache_hits:number;
   resources?:{cpu_percent:number;peak_rss_mib:number};websocket_reconnects?:number;
@@ -126,7 +126,7 @@ export function Portfolios({request,view,navigate}:{request:Request;view:string;
         <thead><tr>{['Paper worker','Status','Heartbeat (IST)','Last data (IST)','Failed checks','Restarts'].map(label=><th scope="col" key={label}>{label}</th>)}</tr></thead>
         <tbody>{data.workers.map(worker=><tr key={worker.id}>
           <th scope="row">{data.portfolios.find(item=>item.id===worker.id)?.name??worker.id}</th>
-          <td>{worker.status}</td><td>{worker.heartbeat?stamp(worker.heartbeat):'—'}</td>
+          <td>{worker.lifecycle??worker.status}</td><td>{worker.heartbeat?stamp(worker.heartbeat):'—'}</td>
           <td>{worker.last_data?stamp(worker.last_data):'—'}</td><td>{worker.consecutive_failures}</td><td>{worker.restarts}</td>
         </tr>)}</tbody>
       </table></div>}
@@ -138,15 +138,21 @@ export function Portfolios({request,view,navigate}:{request:Request;view:string;
         <button onClick={()=>navigate('System health')}>Worker diagnostics</button>
       </div>
       <div className="table-wrap"><table><thead><tr>
-        {['Engine','State','Open','Closed','Realized P&L','Controls'].map(label=><th scope="col" key={label}>{label}</th>)}
-      </tr></thead><tbody>{data.portfolios.map(item=><tr key={item.id}>
+        {['Engine','State','Heartbeat (IST)','Last data (IST)','Open','Closed','Win rate','Net realized','Drawdown','Controls'].map(label=><th scope="col" key={label}>{label}</th>)}
+      </tr></thead><tbody>{data.portfolios.map(item=>{
+        const worker=data.workers?.find(row=>row.id===item.id)
+        return <tr key={item.id}>
         <th scope="row">{item.name}</th>
-        <td>{item.selected?(item.running?'Running':'Paused'):'Inactive'}</td>
-        <td>{item.account.positions.length}</td><td>{item.metrics.closed_trades}</td><td>{value(item.account.realized)}</td>
+        <td>{worker?.lifecycle??worker?.status??'Unavailable'}</td>
+        <td>{worker?.heartbeat?stamp(worker.heartbeat):'—'}</td>
+        <td>{worker?.last_data?stamp(worker.last_data):'—'}</td>
+        <td>{item.account.positions.length}</td><td>{item.metrics.closed_trades}</td>
+        <td>{item.metrics.win_rate==null?'—':`${value(item.metrics.win_rate*100)}%`}</td>
+        <td>{value(item.account.realized)}</td><td>{value(item.metrics.realized_drawdown)}</td>
         <td><button disabled={busy||data.emergency_stop||!item.selected}
           onClick={()=>void action(item)}>{item.running?'Pause':'Start paper'}</button>
           <button onClick={()=>navigate('Strategy',item.id)}>Configure</button></td>
-      </tr>)}</tbody></table></div>
+      </tr>})}</tbody></table></div>
     </section>}
     {!['System health','Engines'].includes(view) && <>
       {view==='Overview' && <section className="panel settings portfolio-wide">

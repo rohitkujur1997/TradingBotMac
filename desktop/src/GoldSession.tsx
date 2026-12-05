@@ -74,7 +74,7 @@ function GoldSessionStrip({sessions,position,events}:{sessions:SessionWindow[];p
       <div>{profileStatus}</div>
       {!current&&reference&&referenceTime!=null&&
         <div>Reference only · {timestamp(referenceTime,'Asia/Kolkata')} IST</div>}
-      <div>{session.execution_enabled?'Execution enabled':'Execution disabled · monitoring only'}</div>
+      {session.active&&<div>{session.execution_enabled?'Paper execution enabled':'Paper execution disabled · monitoring only'}</div>}
       {[...new Set(['breakout','reversal',...Object.keys(session.latest_by_family??{})])].map(family=>{
         const signal=session.latest_by_family?.[family]
         return <div key={family}>{goldFamilyLabel(family)} · {signal?(signal.side===1?'Long':'Short'):'—'}</div>
@@ -84,7 +84,7 @@ function GoldSessionStrip({sessions,position,events}:{sessions:SessionWindow[];p
   })}</div>
 }
 
-function LiveGoldChart({data,request,highlighted,overview}:{data:GoldState;request:Request;highlighted?:string;overview:ReactNode}) {
+function LiveGoldChart({data,request,highlighted,overview,sessionPanel}:{data:GoldState;request:Request;highlighted?:string;overview:ReactNode;sessionPanel:ReactNode}) {
   const [past,setPast]=useState<{rows:Candle[];events:HistoricalEvent[]}>({rows:[],events:[]})
   const loadOlder=useCallback(async (before:number)=>{
     const {candles,before:start}=await request<{candles:Candle[];before:number}>(
@@ -117,7 +117,7 @@ function LiveGoldChart({data,request,highlighted,overview}:{data:GoldState;reque
   },[data.calendar.sessions,data.events,currentHistory,past.events])
   return <GoldTradingChart rows={rows} run={run} market={data.market_symbol??String(data.effective_config.symbol)}
     cutoff={0} summary={{}} initialEquity={data.account.balance} loadOlder={loadOlder} highlighted={highlighted}
-    overview={overview} performance={<GoldPaperPerformance request={request}/>}/>
+    overview={overview} sessionPanel={sessionPanel} performance={<GoldPaperPerformance request={request}/>}/>
 }
 
 async function loadChartEvents(request:Request,start:number,end:number,signal?:AbortSignal){
@@ -315,10 +315,10 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
         'Margin reserved (USDT)':data.account.reserved_margin,'Net P&L (USDT)':data.account.realized+data.account.unrealized,
       }).map(([label,value])=><div key={label}><span>{label}</span><strong className={label.startsWith('Net')&&value?(value>0?'green':'red'):undefined}>
         {value==null?'—':value.toFixed(2)}</strong></div>)}</div>
-      <GoldSessionStrip sessions={data.calendar.sessions??[]} position={position} events={data.events}/>
       {data.error&&<p role="status">{data.error}</p>}
       {data.account.daily_locked&&<p role="status">Daily loss lockout active until the next UTC trading day</p>}
       <section className="gold-chart-panel"><LiveGoldChart data={data} request={request} highlighted={highlightedEvent}
+        sessionPanel={<GoldSessionStrip sessions={data.calendar.sessions??[]} position={position} events={data.events}/>}
         overview={<div className="gold-inspector" aria-label="Gold inspector">
           {data.market_structure&&Object.entries(data.market_structure).map(([frame,structure])=>structure.end&&<section key={frame}>
             <h3>{frame==='primary'?'15m structure':'1h structure'}</h3>
