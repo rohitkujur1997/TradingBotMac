@@ -23,10 +23,10 @@ export type Health = {
   }
   reason?:string;code?:string;fetching?:boolean;worker_running?:boolean;last_success?:number;last_scan?:number;last_attempt?:number;next_scan?:number;failures?:number;blocked?:boolean
 }
-export type HistoryPair = Pair & {stamp:number}
-export type History = {rows:HistoryPair[];previous:HistoryPair|null}
+export type HistoryPair = Pair & {stamp:number;retrieved?:number}
+export type History = {rows:HistoryPair[];previous:HistoryPair|null;preceding:HistoryPair|null;next_before:number|null}
 export type Activity = {id:number;kind:string;stamp:number|null;observed:number;bot?:string;name?:string;symbol?:string;reason?:string;conditions?:Check[];before?:Pair|boolean;current?:Pair|boolean}
-export type Overview = {snapshot:Snapshot|null;health:Health;snapshots:number;telegram:{status:string;last_sent:number|null;error:string|null}}
+export type Overview = {snapshot:Snapshot|null;health:Health;snapshots:number;observations?:number;backend?:{version:string;finealgo_api:number;pid:number};telegram:{status:string;last_sent:number|null;error:string|null}}
 export type Analytics = {bot:string;observations:number;pairs:number;average_score:number|null;running:number;looking:number;paused:number;up:number;down:number}
 export type Delivery = {id:string;scope:string;status:string;attempts:number;updated:number;error:string|null}
 export type Preferences = {
@@ -45,7 +45,7 @@ export const tally = (pair?:Pair|null) => pair ? `${pair.passed??'—'}/${pair.t
 export const score = (pair:Pair) => pair.total && pair.passed!=null && pair.passed<=pair.total ? pair.passed/pair.total*100 : null
 export const tone = (trend?:Pair['trend']) => trend==='UP'?'green':trend==='DOWN'?'red':''
 export const labels:Record<string,string> = {
-  score_up:'Conditions improving',score_down:'Conditions declining',condition_passed:'Condition passed',condition_failed:'Condition failed',
+  score_up:'Conditions improving',score_down:'Conditions declining',condition_passed:'Condition passed',condition_failed:'Condition failed',condition_updated:'Condition text changed',
   trend_reversed:'Trend reversal',all_passing:'All conditions passing',running:'Provider reports active trade',looking:'Returned to LOOKING',
   bot_paused:'Bot paused',bot_resumed:'Bot resumed',regime:'Market regime changed',new_bot:'New bot',
   new_symbol:'New symbol',missing_symbol:'Missing symbol',api_unavailable:'API unavailable',api_recovered:'API recovered',

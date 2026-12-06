@@ -11,6 +11,7 @@ LIMIT = 3800
 LABELS = {
     "score_up": "Conditions improving", "score_down": "Conditions declining",
     "condition_passed": "Conditions passed", "condition_failed": "Conditions failed",
+    "condition_updated": "Condition text changed",
     "trend_reversed": "Trend reversal", "all_passing": "All conditions passing",
     "running": "Provider reports active trade", "looking": "Returned to LOOKING",
     "bot_paused": "Bot paused", "bot_resumed": "Bot resumed", "regime": "Market regime changed",
@@ -114,9 +115,16 @@ def report(scan, events, prefs, *, now, predicate=None, forecast=None):
                                                for label, value in failed[:3 if not prefs.compact else 1]))
         sections.append((title, lines or ["No changes" if prefs.changes_only and pairs else "No setups in this view"]))
     summaries = Counter(LABELS.get(event["kind"], event["kind"]) for event in events)
-    sections.append(("<b>Changes since previous scan</b>", [
-        " · ".join(f"{label}: {count}" for label, count in summaries.items()) if summaries else "No recorded changes."
-    ]))
+    highlights = {}
+    for event in events:
+        if event["kind"] in {"running", "looking", "trend_reversed", "score_up", "score_down"}:
+            key = (event["name"], event["symbol"])
+            highlights.setdefault(key, []).append(LABELS[event["kind"]])
+    summary_lines = [" · ".join(f"{label}: {count}" for label, count in summaries.items())
+                     if summaries else "No recorded changes."]
+    summary_lines.extend(f"{h(bot, 48)} · {h(symbol, 32)} · {', '.join(changes)}"
+                         for (bot, symbol), changes in list(highlights.items())[:6])
+    sections.append(("<b>Changes since previous scan</b>", summary_lines))
     return split_report(header, sections)
 
 

@@ -15,8 +15,8 @@ from .store import Store
 
 URL = DEFAULT_ENDPOINT
 MAX_BODY = 512_000
-MIN_REQUEST_INTERVAL = 30
-POLICY_REASON = "No provider approval is recorded. Record genuine FineAlgo approval in notification settings before polling."
+MIN_REQUEST_INTERVAL = 300
+POLICY_REASON = "Automated access is not recorded as permitted. Confirm FineAlgo’s permission for this public endpoint in Provider setup."
 LOG = logging.getLogger(__name__)
 
 
@@ -136,9 +136,7 @@ class FineAlgo:
 
     def schedule_start(self):
         state = self.store.read("provider", {})
-        due = self.earliest_request(state)
-        if state.get("status") == "unavailable":
-            due = max(due, state.get("due", 0))
+        due = self.scheduled_request(state)
         self.store.write("provider", dict(state, due=due))
 
     def configure(self, preferences):
@@ -158,7 +156,11 @@ class FineAlgo:
 
     @staticmethod
     def earliest_request(state):
-        return max(state.get("retry_until", 0), state.get("request_started", 0) + MIN_REQUEST_INTERVAL)
+        started = state.get("request_started")
+        return max(state.get("retry_until", 0), started + MIN_REQUEST_INTERVAL if started is not None else 0)
+
+    def scheduled_request(self, state):
+        return max(self.earliest_request(state), state.get("due", 0))
 
     def control(self, action):
         if action in {"start", "refresh"} and not self.authorized:
@@ -176,9 +178,7 @@ class FineAlgo:
                 raise ProviderError(state["reason"], blocked=True, code="provider_access_denied")
             if self.poll_lock.locked():
                 return self.status()
-            due = self.earliest_request(state)
-            if state.get("status") == "unavailable":
-                due = max(due, state.get("due", 0))
+            due = self.scheduled_request(state)
             with self.store.db:
                 self.store.write("provider", dict(state, due=due))
             self.wake.set()
@@ -298,7 +298,7 @@ class FineAlgo:
         retry_until = max(previous.get("retry_until", 0), now + error.retry if error.retry else 0)
         state = dict(previous, status="unavailable", reason=str(error), code=error.code, failures=failures,
                      last_attempt=now, blocked=error.blocked, retry_until=retry_until,
-                     due=max(retry_until, now + min(3600, 60 * 2 ** min(failures - 1, 6))))
+                     due=max(self.earliest_request(previous), retry_until, now + min(3600, 60 * 2 ** min(failures - 1, 6))))
         if error.blocked:
             provider = self.store.provider()
             state["rejected_approval"] = [provider.endpoint, provider.approval_reference]
@@ -316,46 +316,51 @@ class FineAlgo:
             events = self.store.insert(scan)
             if not live:
                 return dict(inserted=events is not None, stamp=scan["stamp"])
-            if not scan["online"]:
-                self.failure(ProviderError("FineAlgo reports that its engine is offline."), now)
-                return
             if now - scan["stamp"] / 1e6 > max(3 * scan["interval"], 900):
                 self.failure(ProviderError("FineAlgo has stopped publishing fresh scans."), now)
                 return
+            if not scan["online"]:
+                self.failure(ProviderError("FineAlgo reports that its engine is offline."), now)
+                if events is not None and (latest is None or scan["stamp"] >= latest):
+                    self.queue_scan_report(scan, events, prefs, now)
+                return
             previous = self.store.read("provider", {})
-            due = now + max(MIN_REQUEST_INTERVAL, scan["countdown"] + prefs.safety_delay)
-            if events is None and scan["countdown"] == 0:
-                due = now + max(MIN_REQUEST_INTERVAL, min(scan["interval"], 60))
+            started = previous.get("request_started", now)
+            due = max(started + MIN_REQUEST_INTERVAL, now + scan["countdown"] + prefs.safety_delay)
             self.store.write("provider", dict(status="online", reason=None, last_attempt=now,
                                               next_scan=scan["next_scan"], interval=scan["interval"], due=due, failures=0, last_success=now, last_scan=scan["stamp"],
-                                              request_started=previous.get("request_started", now)))
+                                              request_started=started))
             if previous.get("status") == "unavailable":
                 recovered = self.store.record_event(dict(kind="api_recovered"), None, now)
                 self.notify_events([recovered], prefs, now)
             if events is None or (latest is not None and scan["stamp"] < latest):
                 return
             self.notify_events(events, prefs, now)
-            interval = prefs.frequency * 60 * 1_000_000
-            bucket = scan["stamp"] // interval
-            last_report = self.store.read("report_stamp")
-            if last_report is not None and prefs.frequency > 5 and bucket <= last_report // interval:
-                return
-            if prefs.changes_only and not self.matching_events(events, prefs):
-                return
-            if self.enqueue("finealgo_report", f"report:{scan['stamp']}",
-                            self.public_report(scan, self.matching_events(events, prefs), prefs, now), now):
-                self.store.write("report_stamp", scan["stamp"])
+            self.queue_scan_report(scan, events, prefs, now)
+
+    def queue_scan_report(self, scan, events, prefs, now):
+        stamp = scan["stamp"]
+        last_report = self.store.read("report_stamp")
+        interval = prefs.frequency * 60 * 1_000_000
+        if last_report is not None and (stamp <= last_report or
+                (prefs.frequency > 5 and stamp // interval == last_report // interval)):
+            return
+        relevant = self.matching_events(events, prefs)
+        if prefs.changes_only and not relevant:
+            return
+        if self.enqueue("finealgo_report", f"report:{stamp}", self.public_report(scan, relevant, prefs, now), now):
+            self.store.write("report_stamp", stamp)
 
     async def poll(self):
         provider = self.store.provider()
+        now = int(self.clock())
+        state = self.store.read("provider", {})
         if (not provider.approved or self.poll_lock.locked() or not self.store.preferences().enabled
-                or self.store.read("provider", {}).get("blocked")):
+                or state.get("blocked") or now < self.scheduled_request(state)):
             return
         async with self.poll_lock:
-            now = int(self.clock())
             generation = self.generation
             with self.store.db:
-                state = self.store.read("provider", {})
                 self.store.write("last_http_request", dict(started=now, endpoint=provider.endpoint, status=None, content_type=None))
                 self.store.write("provider", dict(state, request_started=now, last_attempt=now,
                                                   due=max(state.get("due", 0), now + MIN_REQUEST_INTERVAL)))
@@ -370,6 +375,11 @@ class FineAlgo:
                 self.storage_error = False
             except (ProviderError, ValueError, TypeError, RecursionError, TimeoutError) as error:
                 if generation != self.generation:
+                    if isinstance(error, ProviderError) and error.retry > 0:
+                        with self.store.db:
+                            state = self.store.read("provider", {})
+                            retry_until = max(state.get("retry_until", 0), int(self.clock()) + error.retry)
+                            self.store.write("provider", dict(state, retry_until=retry_until))
                     return
                 if isinstance(error, TimeoutError):
                     error = ProviderError("FineAlgo request exceeded the total time limit.")
@@ -380,20 +390,14 @@ class FineAlgo:
                 self.storage_error = False
 
     async def run(self):
-        # Resume promptly on backend restart, while retaining rate limits and failure backoff.
-        first = True
+        # Honor the saved publication schedule and server retry deadlines across restarts.
         while True:
             self.wake.clear()
             delay = 15
             try:
                 state = self.store.read("provider", {})
                 if self.authorized and self.store.preferences().enabled and not state.get("blocked"):
-                    if first and state.get("status") == "online":
-                        with self.store.db:
-                            state = dict(state, due=self.earliest_request(state))
-                            self.store.write("provider", state)
-                    first = False
-                    wait = state.get("due", 0) - int(self.clock())
+                    wait = self.scheduled_request(state) - int(self.clock())
                     if wait <= 0:
                         await self.poll()
                         continue

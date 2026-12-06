@@ -51,25 +51,41 @@ class Store:
         ):
             yield bot, dict(json.loads(payload), checks=checks.get((bot, symbol), []))
 
-    def last_pair(self, bot, symbol, before):
+    def last_pair(self, bot, symbol, before, *, online_only=True):
         row = self.db.execute(
-            """SELECT p.stamp,p.payload FROM finealgo_pair p JOIN finealgo_scan s ON s.stamp=p.stamp
-               WHERE p.bot=? AND p.symbol=? AND p.stamp<? AND json_extract(s.payload,'$.online')=1
-               ORDER BY p.stamp DESC LIMIT 1""", (bot, symbol, before)).fetchone()
+            """SELECT p.stamp,p.payload,s.retrieved FROM finealgo_pair p JOIN finealgo_scan s ON s.stamp=p.stamp
+               WHERE p.bot=? AND p.symbol=? AND p.stamp<? AND (NOT ? OR json_extract(s.payload,'$.online')=1)
+               ORDER BY p.stamp DESC LIMIT 1""", (bot, symbol, before, online_only)).fetchone()
         return self.pair_row(bot, symbol, row) if row else None
 
     def pair_row(self, bot, symbol, row):
-        stamp, data = row
+        stamp, data, retrieved = row
         checks = self.db.execute(
             """SELECT payload FROM finealgo_condition WHERE stamp=? AND bot=? AND symbol=? ORDER BY ordinal""",
             (stamp, bot, symbol))
-        return dict(json.loads(data), stamp=stamp, checks=[json.loads(item[0]) for item in checks])
+        return dict(json.loads(data), stamp=stamp, retrieved=retrieved, checks=[json.loads(item[0]) for item in checks])
 
     def history(self, bot, symbol, start, end, limit=300):
         rows = self.db.execute(
-            """SELECT stamp,payload FROM finealgo_pair WHERE bot=? AND symbol=? AND stamp BETWEEN ? AND ?
-               ORDER BY stamp DESC LIMIT ?""", (bot, symbol, start, end, limit))
+            """SELECT p.stamp,p.payload,s.retrieved FROM finealgo_pair p JOIN finealgo_scan s ON s.stamp=p.stamp
+               WHERE p.bot=? AND p.symbol=? AND p.stamp BETWEEN ? AND ?
+               ORDER BY p.stamp DESC LIMIT ?""", (bot, symbol, start, end, limit))
         return [self.pair_row(bot, symbol, row) for row in rows]
+
+    def history_page(self, bot, symbol, start, end, before, limit):
+        if before is not None:
+            end = min(end, before - 1)
+        rows = self.history(bot, symbol, start, end, limit + 1)
+        has_more = len(rows) > limit
+        visible = rows[:limit]
+        return dict(
+            rows=visible,
+            next_before=visible[-1]["stamp"] if has_more else None,
+            preceding=(rows[-1] if has_more else
+                       self.last_pair(bot, symbol, visible[-1]["stamp"], online_only=False) if visible else None),
+            previous=(visible[1] if len(visible) > 1 else
+                      self.last_pair(bot, symbol, visible[0]["stamp"], online_only=False) if visible else None),
+        )
 
     def universe(self):
         rows = self.db.execute("""SELECT bot,symbol FROM finealgo_pair GROUP BY bot,symbol ORDER BY bot,symbol""")

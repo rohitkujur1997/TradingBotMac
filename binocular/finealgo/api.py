@@ -1,6 +1,7 @@
 """Local read-only research endpoints and FineAlgo preferences."""
 import json
 import logging
+import os
 import sqlite3
 from typing import Literal
 
@@ -25,6 +26,8 @@ class DatabaseRoute(APIRoute):
 
 router = APIRouter(prefix="/api/finealgo", route_class=DatabaseRoute)
 MAX_STAMP = 10**17
+HISTORY_API_VERSION = 2
+MAX_HISTORY_HOURS = 30 * 24
 
 
 @router.get("/settings")
@@ -85,8 +88,10 @@ async def import_snapshot(request: Request):
 async def overview(request: Request):
     service = request.app.state.finealgo
     count = service.store.db.execute("SELECT COUNT(*) FROM finealgo_scan").fetchone()[0]
-    return dict(snapshot=service.store.snapshot(), health=service.status(), snapshots=count,
-                telegram=service.telegram_status())
+    pairs = service.store.db.execute("SELECT COUNT(*) FROM finealgo_pair").fetchone()[0]
+    return dict(snapshot=service.store.snapshot(), health=service.status(), snapshots=count, observations=pairs,
+                telegram=service.telegram_status(), backend=dict(version=request.app.version,
+                finealgo_api=HISTORY_API_VERSION, pid=os.getpid()))
 
 
 def history_range(service, start, end, window_hours):
@@ -98,7 +103,7 @@ def history_range(service, start, end, window_hours):
 
 @router.get("/activity")
 async def activity(request: Request, start: int = Query(0, ge=0, le=MAX_STAMP),
-                   end: int = Query(MAX_STAMP, ge=0, le=MAX_STAMP), window_hours: int | None = Query(None, ge=1, le=168)):
+                   end: int = Query(MAX_STAMP, ge=0, le=MAX_STAMP), window_hours: int | None = Query(None, ge=1, le=MAX_HISTORY_HOURS)):
     service = request.app.state.finealgo
     return service.store.events(*history_range(service, start, end, window_hours))
 
@@ -106,16 +111,16 @@ async def activity(request: Request, start: int = Query(0, ge=0, le=MAX_STAMP),
 @router.get("/history")
 async def history(request: Request, bot: str = Query(min_length=1, max_length=80),
                   symbol: str = Query(min_length=1, max_length=80), start: int = Query(0, ge=0, le=MAX_STAMP),
-                  end: int = Query(MAX_STAMP, ge=0, le=MAX_STAMP), window_hours: int | None = Query(None, ge=1, le=168)):
+                  end: int = Query(MAX_STAMP, ge=0, le=MAX_STAMP), window_hours: int | None = Query(None, ge=1, le=MAX_HISTORY_HOURS),
+                  before: int | None = Query(None, ge=0, le=MAX_STAMP), limit: int = Query(300, ge=1, le=300)):
     service = request.app.state.finealgo
-    store = service.store
-    rows = store.history(bot, symbol, *history_range(service, start, end, window_hours))
-    return dict(rows=rows, previous=store.last_pair(bot, symbol, rows[0]["stamp"]) if rows else None)
+    lower, upper = history_range(service, start, end, window_hours)
+    return service.store.history_page(bot, symbol, lower, upper, before, limit)
 
 
 @router.get("/analytics")
 async def analytics(request: Request, start: int = Query(0, ge=0, le=MAX_STAMP),
-                    end: int = Query(MAX_STAMP, ge=0, le=MAX_STAMP), window_hours: int | None = Query(None, ge=1, le=168)):
+                    end: int = Query(MAX_STAMP, ge=0, le=MAX_STAMP), window_hours: int | None = Query(None, ge=1, le=MAX_HISTORY_HOURS)):
     service = request.app.state.finealgo
     db = service.store.db
     start, end = history_range(service, start, end, window_hours)

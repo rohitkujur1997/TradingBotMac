@@ -1,14 +1,14 @@
-import {useEffect,useState} from 'react'
+import {Fragment,useEffect,useState} from 'react'
 import {Tabs} from '../../app/AppShell'
 import {IstDateTime} from '../../IstDateTime'
 import {istInput,istStamp} from '../../backtestTime'
+import {ProviderAccess} from './FineAlgoSettings'
 import {ProgressChart} from './ProgressChart'
 import {display,explainFineAlgoError,ist,labels,score,tally,tone,useFineAlgo,type Activity,type Analytics,type Bot,type Check,type Delivery,
-  type History,type Overview,type Pair,type Request,type Settings} from './data'
+  type History,type HistoryPair,type Overview,type Pair,type Request,type Settings} from './data'
 import './finealgo.css'
 
 const empty:Bot[]=[]
-const noHistory:History['rows']=[]
 const id=(bot:string,symbol:string)=>JSON.stringify([bot,symbol])
 const distinct=(values:string[])=>[...new Set(values)].sort()
 
@@ -39,7 +39,7 @@ function ProviderStatus({overview,showDeliveries}:{overview:Overview;showDeliver
   },[])
   const bots=Object.values(snapshot?.bots??{})
   const pairs=bots.flatMap(bot=>bot.pairs)
-  const seconds=Math.max(0,Math.ceil((health.next_scan??0)-clock))
+  const seconds=Math.max(0,Math.ceil((health.due??health.next_scan??0)-clock))
   const connected=health.enabled&&health.status==='online'&&health.authorized&&!health.code
   const status=health.code?connections[health.code]??health.code:!health.enabled?'Monitoring disabled':
     health.fetching?'Fetching snapshot':connected?'Connected':'Waiting for first scan'
@@ -56,11 +56,11 @@ function ProviderStatus({overview,showDeliveries}:{overview:Overview;showDeliver
       </section>
       <section className="ai-status-group" aria-label="Scan coverage">
         <h2>Scan coverage</h2>
-        <strong title={health.next_scan?ist(health.next_scan):undefined}>{next==='—'?'No scan scheduled':`Next scan · ${next}`}</strong>
+        <strong title={health.due?ist(health.due):undefined}>{next==='—'?'No scan scheduled':`Next scan · ${next}`}</strong>
         <dl>
           <div><dt>Last successful scan</dt><dd>{ist(health.last_scan!=null?health.last_scan/1e6:health.last_success)}</dd></div>
           <div><dt>Tracked setups</dt><dd>{bots.length} bots · {pairs.length} pairs · {pairs.filter(pair=>pair.state==='RUNNING').length} running</dd></div>
-          <div><dt>Historical snapshots</dt><dd>{display(snapshots)}</dd></div>
+          <div><dt>Historical snapshots</dt><dd>{display(snapshots)}{overview.observations!=null&&` · ${display(overview.observations)} pair observations`}</dd></div>
         </dl>
       </section>
       <section className="ai-status-group" aria-label="Telegram">
@@ -75,6 +75,8 @@ function ProviderStatus({overview,showDeliveries}:{overview:Overview;showDeliver
     {health.diagnostics&&<details className="ai-diagnostics">
       <summary>FineAlgo request diagnostics</summary>
       <dl>
+        {overview.backend&&<div><dt>Backend version</dt><dd>Binocular {overview.backend.version} · FineAlgo API {overview.backend.finealgo_api} · PID {overview.backend.pid}</dd></div>}
+        <div><dt>Next scheduled request</dt><dd>{health.authorized&&health.enabled&&!health.blocked&&health.due?ist(health.due):'—'}</dd></div>
         <div><dt>Request</dt><dd>{health.diagnostics.request_method} {health.diagnostics.request_url}</dd></div>
         <div><dt>Last request</dt><dd>{health.diagnostics.last_requested==null?'No request recorded':ist(health.diagnostics.last_requested)}</dd></div>
         <div><dt>HTTP status</dt><dd>{health.diagnostics.http_status??'No HTTP response recorded'}</dd></div>
@@ -127,11 +129,78 @@ function Comparison({current,previous}:{current:Pair;previous?:Pair|null}) {
   </>
 }
 
+function pairChanges(current:Pair,previous:Pair|null) {
+  if(!previous)return 'First recorded observation'
+  const changes:string[]=[]
+  if(previous.source_state!==current.source_state)changes.push(`${previous.source_state} → ${current.source_state}`)
+  if(previous.passed!==current.passed||previous.total!==current.total)changes.push(`Conditions ${tally(previous)} → ${tally(current)}`)
+  if(previous.trend!==current.trend)changes.push(`Trend ${previous.trend??'—'} → ${current.trend??'—'}`)
+  if(previous.side!==current.side&&!current.restricted)changes.push('Public direction changed')
+  const earlier=new Map(previous.checks.map(check=>[check.id,check]))
+  const later=new Map(current.checks.map(check=>[check.id,check]))
+  const changed=[...new Set([...earlier.keys(),...later.keys()])].filter(key=>{
+    const old=earlier.get(key),next=later.get(key)
+    return !old||!next||old.ok!==next.ok||old.text!==next.text||old.label!==next.label
+  }).length
+  if(changed)changes.push(`${changed} check${changed===1?'':'s'} changed`)
+  if(previous.price!==current.price)changes.push('Price changed')
+  return changes.join(' · ')||'No changes'
+}
+
+function PairHistory({request,bot,symbol,range,stamp}:{request:Request;bot:string;symbol:string;range:string;stamp:number}) {
+  const [cursors,setCursors]=useState<number[]>([])
+  const [expanded,setExpanded]=useState<number|null>(null)
+  const before=cursors.at(-1)
+  const params=new URLSearchParams(range)
+  params.set('bot',bot)
+  params.set('symbol',symbol)
+  params.set('limit','100')
+  if(before!=null)params.set('before',String(before))
+  const history=useFineAlgo<History>(request,`finealgo/history?${params}`,before==null?stamp:0)
+  if(history?.error)return <p role="alert">{history.error}</p>
+  if(!history?.value)return <p role="status">Loading pair history…</p>
+  const {rows,next_before:next,preceding}=history.value
+  return <>
+    {!rows.length&&<p>No matching historical observations.</p>}
+    {!!rows.length&&<>
+      <p>Newest first. Charts cover this page of observations. Trend and direction belong to the timestamp shown.</p>
+      <div className="ai-history-charts">
+        <div><h3>Condition progression</h3><ProgressChart rows={rows}/></div>
+        <div><h3>Observed price</h3><ProgressChart rows={rows} metric="price"/></div>
+      </div>
+      <div className="table-wrap"><table>
+        <thead><tr>{['Scan (IST)','Observed price','State','Public direction','Observed trend','Conditions','Checks','Changes'].map(label=><th key={label}>{label}</th>)}</tr></thead>
+        <tbody>{rows.map((row,index)=>{
+          const earlier=rows[index+1]??preceding??null
+          return <Fragment key={row.stamp}>
+            <tr><td>{ist(row.stamp/1e6)}</td><td>{display(row.price)}</td><td>{row.source_state}</td>
+              <td>{row.restricted?'Restricted':row.side??'—'}</td><td className={tone(row.trend)}>{row.trend??'—'}</td>
+              <td>{tally(row)}</td><td><button aria-expanded={expanded===row.stamp}
+                onClick={()=>setExpanded(expanded===row.stamp?null:row.stamp)}>{row.checks.length} public checks</button></td>
+              <td className="ai-change-cell">{pairChanges(row,earlier)}</td></tr>
+            {expanded===row.stamp&&<tr className="ai-history-detail"><td colSpan={8}>
+              <p>Scan {ist(row.stamp/1e6)} · Retrieved {ist(row.retrieved)} · 24h change {row.chg24==null?'—':display(row.chg24)+'%'}</p>
+              {earlier&&<p>Preceding observation {ist(earlier.stamp/1e6)}</p>}
+              <Comparison current={row} previous={earlier}/>
+            </td></tr>}
+          </Fragment>
+        })}</tbody>
+      </table></div>
+    </>}
+    <div className="ai-controls ai-pairs" aria-label="Pair history pages">
+      <button disabled={!cursors.length} onClick={()=>{setCursors(value=>value.slice(0,-1));setExpanded(null)}}>Newer page</button>
+      <span>Page {cursors.length+1} · {rows.length} observations</span>
+      <button disabled={next==null} onClick={()=>{if(next!=null){setCursors(value=>[...value,next]);setExpanded(null)}}}>Older page</button>
+    </div>
+  </>
+}
+
 export default function AnalystIntelligence({request,openSettings}:{request:Request;openSettings:()=>void}) {
   const [tab,setTab]=useState<View>('Live Scanner')
   const [reload,setReload]=useState(0)
   const overview=useFineAlgo<Overview>(request,'finealgo/overview',reload,6000)
-  const config=useFineAlgo<Settings>(request,tab==='Pair History'?'finealgo/settings':null,reload)
+  const [providerOpen,setProviderOpen]=useState(false)
+  const config=useFineAlgo<Settings>(request,tab==='Pair History'||providerOpen?'finealgo/settings':null,reload,providerOpen?10000:0)
   const deliveries=useFineAlgo<Delivery[]>(request,tab==='Notification History'?'finealgo/deliveries':null,reload,6000)
   const [selection,setSelection]=useState('')
   const [filters,setFilters]=useState({bot:'',symbol:'',timeframe:'',state:'',trend:'',minimum:''})
@@ -139,7 +208,8 @@ export default function AnalystIntelligence({request,openSettings}:{request:Requ
   const [end,setEnd]=useState('')
   const [notice,setNotice]=useState('')
   const [busy,setBusy]=useState(false)
-  const [customDate,setCustomDate]=useState(false)
+  const [rangeHours,setRangeHours]=useState('24')
+  const customDate=rangeHours==='custom'
   const snapshot=overview?.value?.snapshot
   const bots=snapshot?Object.values(snapshot.bots):empty
   const visible=bots.flatMap(bot=>bot.pairs.map(pair=>({bot,pair}))).filter(({bot,pair})=>
@@ -154,13 +224,9 @@ export default function AnalystIntelligence({request,openSettings}:{request:Requ
   const from=start?istStamp(start)*1000:0
   const to=end?(istStamp(end)+59_999)*1000:1e17
   const datesValid=Number.isFinite(from)&&Number.isFinite(to)&&from<=to
-  const range=new URLSearchParams(customDate?{start:String(from),end:String(to)}:{window_hours:'24'})
-  const history=useFineAlgo<History>(request,tab==='Pair History'&&selected&&datesValid?`finealgo/history?${new URLSearchParams({
-    ...Object.fromEntries(range),bot:selected.bot,symbol:selected.symbol})}`:null,snapshot?.stamp??0,15_000)
+  const range=new URLSearchParams(customDate?{start:String(from),end:String(to)}:{window_hours:rangeHours})
   const activity=useFineAlgo<Activity[]>(request,tab==='Activity Timeline'&&datesValid?`finealgo/activity?${range}`:null,snapshot?.stamp??0,15_000)
   const analytics=useFineAlgo<Analytics[]>(request,tab==='Historical Analytics'&&datesValid?`finealgo/analytics?${range}`:null,snapshot?.stamp??0,15_000)
-  const rows=history?.value?.rows??noHistory
-  const current=rows[0]
   const filteredEvents=(activity?.value??[]).filter(event=>
     (!filters.bot||event.bot===filters.bot)&&(!filters.symbol||event.symbol===filters.symbol))
 
@@ -186,10 +252,14 @@ export default function AnalystIntelligence({request,openSettings}:{request:Requ
     setTab('Pair History')
   }
   const dateFields=<div className="ai-date">
-    <button aria-pressed={!customDate} onClick={()=>{setCustomDate(false);setStart('');setEnd('')}}>Last 24 hours</button>
-    <button aria-pressed={customDate} onClick={()=>{
-      if(!customDate){setCustomDate(true);setStart(istInput(Date.now()-86_400_000));setEnd(istInput(Date.now()))}
-    }}>Custom range</button>
+    <label>Time range <select value={rangeHours} onChange={event=>{
+      const value=event.target.value
+      setRangeHours(value)
+      if(value==='custom'&&!start&&!end){setStart(istInput(Date.now()-86_400_000));setEnd(istInput(Date.now()))}
+    }}>
+      <option value="1">Last 1 hour</option><option value="6">Last 6 hours</option><option value="24">Last 24 hours</option>
+      <option value="168">Last 7 days</option><option value="720">Last 30 days</option><option value="custom">Custom range</option>
+    </select></label>
     {customDate&&<><IstDateTime label="From" value={start} onChange={setStart}/><IstDateTime label="Through" value={end} onChange={setEnd}/></>}
     {!datesValid&&<p role="alert">Choose a valid IST date range.</p>}
   </div>
@@ -217,6 +287,11 @@ export default function AnalystIntelligence({request,openSettings}:{request:Requ
     {overview?.error&&<p className="ai-diagnostic red" role="alert">{overview.error}</p>}
     {overview?.value&&<ProviderStatus overview={overview.value} showDeliveries={()=>setTab('Notification History')}/>}
     {!overview?.value&&!overview?.error&&<p role="status">Connecting to the local backend…</p>}
+    {overview?.value&&<details className="ai-section" open={providerOpen} onToggle={event=>setProviderOpen(event.currentTarget.open)}>
+      <summary>Provider setup</summary>
+      {providerOpen&&(config?.value?<ProviderAccess request={request} settings={config.value} onChange={()=>setReload(value=>value+1)}/>:
+        <p role={config?.error?'alert':'status'}>{config?.error??'Loading provider settings…'}</p>)}
+    </details>}
     {!!bots.length&&<BotCards bots={bots} active={filters.bot} select={bot=>{setFilters(current=>({...current,bot}));setTab('Bot Explorer')}}/>}
     <Tabs items={[...views]} selected={tab} onChange={value=>setTab(value as View)} label="Analyst Intelligence views"/>
     {tab==='Live Scanner'&&<section className="ai-section"><h2>Live Scanner</h2>
@@ -243,7 +318,7 @@ export default function AnalystIntelligence({request,openSettings}:{request:Requ
           <strong>{overview?.error?'Scanner unavailable':overview?.value?.health.code==='provider_policy'?'Waiting for FineAlgo access':
             overview?.value?.health.code?connections[overview.value.health.code]:overview?.value?.health.enabled===false?'Monitoring is off':'Waiting for the first scan'}</strong>
           <p>{overview?.error?'Reconnect to the Binocular backend and check status.':overview?.value?.health.code==='provider_policy'?
-            'Record genuine FineAlgo approval in Notification settings to start polling.':
+            'Record genuine FineAlgo approval under Provider setup above to start polling.':
             overview?.value?.health.enabled===false?'Start monitoring to retrieve the latest available snapshot.':
             'The worker records scans automatically when data becomes available.'}</p>
         </div>}
@@ -257,15 +332,9 @@ export default function AnalystIntelligence({request,openSettings}:{request:Requ
         </select></label>
       </div>
       {config?.error&&<p role="alert">{config.error}</p>}
-      {history?.error&&<p role="alert">{history.error}</p>}
-      {current?<><Comparison current={current} previous={history?.value?.previous}/>
-        <h3>Condition progression</h3><ProgressChart rows={rows}/>
-        <details><summary>Trend and state history · {rows.length} observations</summary><div className="table-wrap"><table>
-          <thead><tr>{['Scan (IST)','Trend','State','Conditions','Price'].map(label=><th key={label}>{label}</th>)}</tr></thead>
-          <tbody>{rows.map(row=><tr key={row.stamp}><td>{ist(row.stamp/1e6)}</td><td className={tone(row.trend)}>{row.trend??'—'}</td>
-            <td>{row.state}</td><td>{tally(row)}</td><td>{display(row.price)}</td></tr>)}</tbody>
-        </table></div></details>
-      </>:!history?.error&&datesValid&&<p>{!selected?'Select a recorded bot and pair.':history?.value?'No matching historical observations.':'Loading pair history…'}</p>}
+      {datesValid&&(selected?<PairHistory key={JSON.stringify([selected.key,range.toString()])}
+        request={request} bot={selected.bot} symbol={selected.symbol} range={range.toString()} stamp={snapshot?.stamp??0}/>:
+        <p>Select a recorded bot and pair.</p>)}
     </section>}
     {tab==='Activity Timeline'&&<section className="ai-section"><h2>Activity Timeline</h2>{dateFields}
       {activity?.error&&<p role="alert">{activity.error}</p>}

@@ -212,6 +212,11 @@ def changes(before, after, previous_pairs, previous_bots):
                 add("condition_passed", bot, symbol, old, current, [item for item in changed if item["ok"]])
             if any(not item["ok"] for item in changed):
                 add("condition_failed", bot, symbol, old, current, [item for item in changed if not item["ok"]])
+            text_changes = [item for item in current["checks"] if item["id"] in prior_checks
+                            and item["ok"] == prior_checks[item["id"]]["ok"]
+                            and item["text"] != prior_checks[item["id"]]["text"]]
+            if text_changes:
+                add("condition_updated", bot, symbol, old, current, text_changes)
             old_score, new_score = score(old), score(current)
             if old_score is not None and new_score is not None and old_score != new_score:
                 add("score_up" if new_score > old_score else "score_down", bot, symbol, old, current, changed)

@@ -25,7 +25,7 @@ function ProviderSetup({settings,save,revoke,busy}:{settings:Settings;save:(payl
   const validInterval=Number.isInteger(interval)&&interval>=300&&interval<=3600
   return <fieldset>
     <legend>Provider access</legend>
-    <p>Record approval only after FineAlgo confirms that you may poll this endpoint automatically. Use the approval email date or ticket number. Enter an identifier only. This connection does not use an API token or browser login.</p>
+    <p>The public endpoint serves JSON without a login or API key. FineAlgo’s crawler directives cover /api/. Record approval only after FineAlgo permits automated polling of this endpoint. Use a nonsecret reference, such as the approval email date or ticket number.</p>
     <dl className="levels">
       <div><dt>Approval</dt><dd>{provider.recorded_at==null?'Not recorded':`Recorded ${ist(provider.recorded_at)}`}</dd></div>
       <div><dt>Connection</dt><dd>{health?.reason??(health?.status==='online'?'Connected':health?.fetching?'Receiving data':'Waiting for first scan')}</dd></div>
@@ -52,6 +52,27 @@ function ProviderSetup({settings,save,revoke,busy}:{settings:Settings;save:(payl
   </fieldset>
 }
 
+export function ProviderAccess({request,settings,onChange}:{request:Request;settings:Settings;onChange:()=>void}) {
+  const [busy,setBusy]=useState(false)
+  const [notice,setNotice]=useState('')
+  async function save(payload?:unknown) {
+    setBusy(true)
+    setNotice('')
+    try {
+      if(payload===undefined)await request('finealgo/provider/revoke','POST',{})
+      else await request('finealgo/provider','PUT',payload)
+      setNotice(payload===undefined?'Provider approval removed. Monitoring stopped.':'Provider approval saved. Monitor status updates automatically.')
+      onChange()
+    }catch(error){setNotice(explainFineAlgoError(error))}
+    finally{setBusy(false)}
+  }
+  return <>
+    <ProviderSetup key={JSON.stringify(settings.provider)} settings={settings} busy={busy}
+      save={value=>void save(value)} revoke={()=>void save()}/>
+    {notice&&<p role="status">{notice}</p>}
+  </>
+}
+
 export function FineAlgoSettings({request}:{request:Request}) {
   const [draft,setDraft]=useState<Preferences>()
   const [refresh,setRefresh]=useState(0)
@@ -76,23 +97,10 @@ export function FineAlgoSettings({request}:{request:Request}) {
     }catch(error){setNotice(explainFineAlgoError(error))}
     finally{setBusy(false)}
   }
-  async function saveProvider(payload?:unknown) {
-    setBusy(true)
-    setNotice('')
-    try {
-      if(payload===undefined)await request('finealgo/provider/revoke','POST',{})
-      else await request('finealgo/provider','PUT',payload)
-      setDraft(undefined)
-      setNotice(payload===undefined?'Provider approval removed. Monitoring stopped.':'Provider approval saved. Monitor status updates automatically.')
-      setRefresh(value=>value+1)
-    }catch(error){setNotice(explainFineAlgoError(error))}
-    finally{setBusy(false)}
-  }
   return <section className="panel settings">
     <h2>FineAlgo</h2>
     <p>Reports and commands use the saved private Telegram chat. Bot and symbol selections filter notifications.</p>
-    {settings?.value&&<ProviderSetup key={JSON.stringify(settings.value.provider)} settings={settings.value} busy={busy}
-      save={value=>void saveProvider(value)} revoke={()=>void saveProvider()}/>}
+    {settings?.value&&<ProviderAccess request={request} settings={settings.value} onChange={()=>{setDraft(undefined);setRefresh(value=>value+1)}}/>}
     {(settings?.value?.muted_until??0)>Date.now()/1000&&<p>Notifications muted until {ist(settings?.value?.muted_until)}.</p>}
     {preferences&&<>
       <div className="checks">{switches.map(([key,label])=><label key={key}>

@@ -90,3 +90,8 @@
 .ai-diagnostics dl {display:grid;gap:4px}
 .ai-diagnostics dl div {display:grid;grid-template-columns:minmax(95px,155px) minmax(0,1fr);gap:8px}
 .ai-diagnostics dd {margin:0;color:var(--text);overflow-wrap:anywhere}
+
+.ai-history-charts {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:12px}
+.ai-history-charts > div {min-width:0}
+.ai-section td.ai-change-cell {white-space:normal;min-width:160px}
+.ai-section .ai-history-detail td {white-space:normal;background:var(--surface-app);padding:10px}
