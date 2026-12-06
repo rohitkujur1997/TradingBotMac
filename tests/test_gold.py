@@ -415,3 +415,42 @@ def test_gold_recovers_started_session_tail_after_cutoff(tmp_path, monkeypatch):
             assert all(event["kind"] != "Entry" for event in recovered.paper.events())
 
     asyncio.run(scenario())
+
+
+def test_launch_agent_updates_loaded_configuration_and_rolls_back_on_failure(tmp_path):
+    domain = "gui/501"
+    plist = tmp_path / f"{LABEL}.plist"
+    definition = agent_definition(Path("/app/new/python"), Path("/app"), tmp_path)
+    previous = agent_definition(Path("/app/old/python"), Path("/app"), tmp_path, database=tmp_path / "chosen.sqlite")
+    previous["EnvironmentVariables"]["BINOCULAR_FINEALGO_PROVIDER_PERMISSION"] = "granted"
+    plist.write_bytes(plistlib.dumps(previous))
+    loaded = True
+    fail_next_bootstrap = True
+    operations = []
+
+    def launchctl(*args, quiet=False):
+        nonlocal loaded, fail_next_bootstrap
+        operations.append(args[0])
+        if args[0] == "print":
+            return int(not loaded)
+        if args[0] == "bootstrap":
+            if fail_next_bootstrap:
+                fail_next_bootstrap = False
+                return 10
+            assert not loaded
+            loaded = True
+        if args[0] == "bootout":
+            loaded = False
+        return 0
+
+    assert manage("update", plist, domain, launchctl, definition=definition) == 10
+    assert plistlib.loads(plist.read_bytes()) == previous and loaded
+    assert manage("enable", plist, domain, launchctl, definition=definition) == 0
+    updated = plistlib.loads(plist.read_bytes())
+    assert updated["ProgramArguments"][0] == "/app/new/python"
+    assert updated["EnvironmentVariables"] == {"BINOCULAR_DB":str(tmp_path / "chosen.sqlite"),"BINOCULAR_SERVICE":"launchd"}
+    assert operations.count("bootout") == 2
+    assert manage("enable", plist, domain, launchctl, definition=definition) == 0
+    assert operations.count("bootout") == 2
+    assert manage("restart", plist, domain, launchctl) == 0
+    assert operations.count("bootout") == 3

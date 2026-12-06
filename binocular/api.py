@@ -37,7 +37,7 @@ from .gold_ny import NewYorkConfig
 from .gold_unified import GoldSignalFamily, GOLD_MAX_PAPER_LEVERAGE, SESSION_STRATEGY_FIELDS, SessionName, UnifiedGoldConfig, instrument_terms
 from .liquidity import LiquidityService, structure
 from .finealgo.api import router as finealgo_router
-from .finealgo.service import PERMISSION_SETTING, FineAlgo
+from .finealgo.service import FineAlgo
 from .notifications import NotificationEvent, Notice, NotificationPreferences, NotificationService, paper_guard
 from .paper import Paper, Risk
 from .paper_reset import PaperReset
@@ -514,9 +514,7 @@ async def lifespan(app):
             notifier = NotificationService(app.state.scanner, app.state.gold,
                                            TelegramTransport(telegram_client), TelegramKeychain(), ny=app.state.ny)
             app.state.notifier = notifier
-            finealgo = app.state.finealgo = FineAlgo(
-                runtime_scanner.database, finealgo_client, notifier,
-                authorized=os.getenv(PERMISSION_SETTING) == "granted")
+            finealgo = app.state.finealgo = FineAlgo(runtime_scanner.database, finealgo_client, notifier)
             notifier.finealgo = finealgo
             finealgo.start()
             app.state.paper_reset = PaperReset(path, app.state.scanner, gold_workers, notifier)

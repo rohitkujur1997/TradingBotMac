@@ -1,9 +1,11 @@
 import asyncio
 from copy import deepcopy
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 import json
 from pathlib import Path
+from time import monotonic, sleep
 
 import httpx
 import pytest
@@ -11,7 +13,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from binocular.finealgo.api import router
-from binocular.finealgo.domain import Preferences, provider_stamp, public_scan
+from binocular.finealgo.domain import Preferences, ProviderApproval, ProviderConfiguration, provider_stamp, public_scan
 from binocular.finealgo.reports import LIMIT, report, units
 from binocular.finealgo.service import FineAlgo, ProviderError, fetch_public
 from binocular.notifications import NotificationPreferences, NotificationService
@@ -42,7 +44,11 @@ def service(connection, *, client=None, now=lambda: NOW, authorized=False):
     notifier = NotificationService(Scanner(db), None, Transport(), None, clock=now)
     notifier.preferences = NotificationPreferences(enabled=True, chat_id="501", commands_enabled=False)
     notifier.token = "fake-token"
-    result = FineAlgo(db, client, notifier, authorized=authorized, clock=now)
+    result = FineAlgo(db, client, notifier, clock=now)
+    if authorized and not result.authorized:
+        with db:
+            result.store.write("provider_configuration", ProviderConfiguration(
+                approval_reference="Fixture-only test approval", recorded_at=int(now())).model_dump())
     notifier.finealgo = result
     return result
 
@@ -419,7 +425,10 @@ def test_finealgo_diagnostics_distinguish_local_gate_http_and_transport(tmp_path
             assert denied["diagnostics"]["content_type"] == "text/html; charset=utf-8"
 
             permitted.control("stop")
-            permitted.control("start")
+            with pytest.raises(ProviderError, match="renewed"):
+                permitted.control("start")
+            permitted.configure_provider(ProviderApproval(
+                confirmed=True, approval_reference="Fixture renewed approval"))
             await permitted.poll()
             offline = permitted.status()
             assert offline["code"] == "provider_unavailable"
@@ -429,3 +438,106 @@ def test_finealgo_diagnostics_distinguish_local_gate_http_and_transport(tmp_path
 
     with database_session(tmp_path / "diagnostics.sqlite") as conn:
         asyncio.run(scenario(conn))
+
+
+def test_saved_approval_drives_api_worker_reports_and_persists_across_restart(tmp_path):
+    path = tmp_path / "workflow.sqlite"
+    clock = [NOW]
+    requests = []
+    second = variant(300)
+    gold = second["bots"]["gold_trend"]["coins"][0]
+    gold["passed"] = 1
+    gold["checks"][0]["ok"] = False
+    endpoint = "https://finealgo.com/api/approved-engine"
+
+    def handler(request):
+        assert request.method == "GET"
+        assert str(request.url) == endpoint
+        assert "cookie" not in request.headers and "authorization" not in request.headers
+        requests.append(clock[0])
+        return httpx.Response(200, json=FIXTURE if len(requests) == 1 else second)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        with database_session(path) as connection:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as provider:
+                engine = service(connection, client=provider, now=lambda: clock[0])
+                app.state.finealgo = engine
+                engine.start()
+                try:
+                    yield
+                finally:
+                    await engine.close()
+
+    app = FastAPI(lifespan=lifespan)
+    app.include_router(router)
+
+    def wait_for(client, count, request_count):
+        deadline = monotonic() + 3
+        while monotonic() < deadline:
+            data = client.get("/api/finealgo/overview").json()
+            if (data["snapshots"] == count and len(requests) == request_count
+                    and data["health"].get("last_success") == clock[0]):
+                return data
+            sleep(.02)
+        pytest.fail("The scheduled worker did not finish the expected fixture scan.")
+
+    async def deliver(engine):
+        while engine.notifier.outbox.due(clock[0]):
+            await engine.notifier.deliver_one(clock[0])
+
+    def report_messages(transport):
+        return [message for _, message in transport.sent if "<b>FineAlgo Market Scanner</b>" in message]
+
+    approve = dict(endpoint=endpoint, confirmed=True, approval_reference="Fixture-only approval reference")
+    with TestClient(app) as client:
+        assert client.get("/api/finealgo/overview").json()["health"]["worker_running"]
+        assert client.post("/api/finealgo/monitor/start").status_code == 403
+        assert not requests
+        for endpoint_value in ("https://finealgo.com.evil.test/api/engine", "http://finealgo.com/api/engine",
+                               "https://finealgo.com/api/engine?token=secret", "https://finealgo.com/api/../dashboard"):
+            assert client.put("/api/finealgo/provider", json={**approve, "endpoint":endpoint_value}).status_code == 422
+        assert client.put("/api/finealgo/provider", json={**approve, "confirmed":False}).status_code == 422
+        assert client.put("/api/finealgo/provider", json=approve).json()["preferences"]["enabled"]
+
+        first = wait_for(client, 1, 1)
+        assert first["health"]["diagnostics"]["http_status"] == 200
+        bots = first["snapshot"]["bots"]
+        assert len(bots) == 6 and sum(len(bot["pairs"]) for bot in bots.values()) == 33
+        engine = app.state.finealgo
+        client.portal.call(deliver, engine)
+        first_reports = report_messages(engine.notifier.transport)
+        combined = "\n".join(first_reports)
+        for bot in bots.values():
+            assert bot["name"] in combined
+            assert all(pair["symbol"] in combined for pair in bot["pairs"])
+        assert "IST" in combined and "3794.99" in combined
+        assert "Member details" in combined
+
+        clock[0] += 300
+        client.portal.call(engine.wake.set)
+        wait_for(client, 2, 2)
+        assert sum(row["observations"] for row in client.get("/api/finealgo/analytics").json()) == 66
+        history = client.get("/api/finealgo/history", params={"bot":"gold_trend","symbol":"XAUUSD"}).json()
+        assert [row["passed"] for row in history["rows"]] == [1, 2]
+        assert set(client.get("/api/finealgo/settings").json()["universe"]) == set(bots)
+        assert {row["kind"] for row in client.get("/api/finealgo/activity").json()} == {"score_down", "condition_failed"}
+        client.portal.call(deliver, engine)
+        assert len(report_messages(engine.notifier.transport)) > len(first_reports)
+        assert any("Conditions declining" in message for _, message in engine.notifier.transport.sent)
+        deliveries = client.get("/api/finealgo/deliveries").json()
+        assert {row["scope"] for row in deliveries} == {"finealgo_report","finealgo_event"}
+        assert all(row["status"] == "sent" for row in deliveries)
+        delivery_count = len(deliveries)
+
+    clock[0] += 300
+    with TestClient(app) as client:
+        saved = client.get("/api/finealgo/settings").json()
+        assert saved["provider"]["approval_reference"] == approve["approval_reference"]
+        assert saved["preferences"]["enabled"]
+        wait_for(client, 2, 3)
+        assert len(client.get("/api/finealgo/deliveries").json()) == delivery_count
+        assert not app.state.finealgo.notifier.transport.sent
+        assert not client.post("/api/finealgo/provider/revoke").json()["live_authorized"]
+        assert not client.get("/api/finealgo/settings").json()["preferences"]["enabled"]
+        assert client.get("/api/finealgo/overview").json()["snapshots"] == 2

@@ -7,7 +7,7 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.routing import APIRoute
 
-from .domain import Preferences, public_scan
+from .domain import Preferences, ProviderApproval, public_scan
 from .service import MAX_BODY, ProviderError
 
 class DatabaseRoute(APIRoute):
@@ -35,6 +35,16 @@ async def settings(request: Request):
 @router.put("/settings")
 async def configure(request: Request, preferences: Preferences):
     return request.app.state.finealgo.configure(preferences)
+
+
+@router.put("/provider")
+async def save_provider(request: Request, approval: ProviderApproval):
+    return request.app.state.finealgo.configure_provider(approval)
+
+
+@router.post("/provider/revoke")
+async def revoke_provider(request: Request):
+    return request.app.state.finealgo.configure_provider()
 
 
 @router.post("/monitor/{action}")

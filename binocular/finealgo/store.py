@@ -1,7 +1,7 @@
 """SQLite storage and the read-only FineAlgo history interface."""
 import json
 
-from .domain import Preferences, changes
+from .domain import Preferences, ProviderConfiguration, changes
 
 
 def encode(value):
@@ -21,6 +21,9 @@ class Store:
 
     def preferences(self):
         return Preferences.model_validate(self.read("preferences", {}))
+
+    def provider(self):
+        return ProviderConfiguration.model_validate(self.read("provider_configuration", {}))
 
     def snapshot(self, stamp=None):
         if stamp is None:

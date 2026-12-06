@@ -15,10 +15,10 @@ export type Snapshot = {
   feeds:number|null;candles:number|null;bots:Record<string,Bot>
 }
 export type Health = {
-  enabled:boolean;authorized:boolean;muted_until:number;status?:string;due?:number
+  enabled:boolean;authorized:boolean;muted_until:number;status?:string;due?:number;interval?:number
   diagnostics?:{
     request_url:string;request_method:string;last_requested:number|null;http_status:number|null;content_type:string|null
-    permission_setting:string;permission_configured:boolean;monitoring_enabled:boolean;reports_enabled:boolean
+    permission_setting:string;permission_configured:boolean;monitoring_enabled:boolean;reports_enabled:boolean;response_url?:string|null
     report_frequency:number;worker_state:string;reason:string|null
   }
   reason?:string;code?:string;fetching?:boolean;worker_running?:boolean;last_success?:number;last_scan?:number;last_attempt?:number;next_scan?:number;failures?:number;blocked?:boolean
@@ -34,7 +34,8 @@ export type Preferences = {
   bots:Record<string,boolean>;symbols:Record<string,Record<string,boolean>>;min_score:number;safety_delay:number;cooldown:number
   trend:boolean;improving:boolean;deteriorating:boolean;running:boolean;bot_state:boolean;regime:boolean;health:boolean
 }
-export type Settings = {preferences:Preferences;universe:Record<string,string[]>;live_authorized:boolean;muted_until:number}
+export type ProviderConfiguration = {endpoint:string;fallback_interval:number;approval_reference:string|null;recorded_at:number|null}
+export type Settings = {preferences:Preferences;universe:Record<string,string[]>;live_authorized:boolean;muted_until:number;provider?:ProviderConfiguration;health?:Health}
 
 const formatter = new Intl.DateTimeFormat('en-IN',{dateStyle:'medium',timeStyle:'medium',timeZone:'Asia/Kolkata'})
 const numbers = new Intl.NumberFormat(undefined,{maximumFractionDigits:8})

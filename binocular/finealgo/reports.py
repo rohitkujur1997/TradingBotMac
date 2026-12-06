@@ -106,7 +106,7 @@ def report(scan, events, prefs, *, now, predicate=None, forecast=None):
                 context += " · 🔒 Member details"
             for index in range(0, len(rows), 4):
                 names = ", ".join(h(item["symbol"], 45) + (f" ({h(item['name'], 38)})" if not prefs.compact and item["name"] != item["symbol"] else "")
-                                  + (f" {item['price']:g}" if item["price"] is not None and not prefs.compact else "")
+                                  + (f" {h(item['price'], 24)}" if item["price"] is not None else "")
                                   for item in rows[index:index+4])
                 lines.append(f"{names} · {context}")
             if failed:

@@ -79,7 +79,7 @@ function ProviderStatus({overview,showDeliveries}:{overview:Overview;showDeliver
         <div><dt>Last request</dt><dd>{health.diagnostics.last_requested==null?'No request recorded':ist(health.diagnostics.last_requested)}</dd></div>
         <div><dt>HTTP status</dt><dd>{health.diagnostics.http_status??'No HTTP response recorded'}</dd></div>
         <div><dt>Response content type</dt><dd>{health.diagnostics.content_type??'—'}</dd></div>
-        <div><dt>Local permission check</dt><dd>{health.diagnostics.permission_configured?'Configured locally':'Blocked locally'} · {health.diagnostics.permission_setting}</dd></div>
+        <div><dt>Local permission check</dt><dd>{health.diagnostics.permission_configured?'Approval recorded':'No approval recorded'} · {health.diagnostics.permission_setting}</dd></div>
         <div><dt>Monitoring configuration</dt><dd>{health.diagnostics.monitoring_enabled?'Enabled':'Disabled'} · Telegram reports {health.diagnostics.reports_enabled?`every ${health.diagnostics.report_frequency} min`:'disabled'}</dd></div>
         <div><dt>Background worker</dt><dd>{health.worker_running?'Running':'Stopped'} · {health.diagnostics.worker_state.replaceAll('_',' ')}</dd></div>
         {health.diagnostics.reason&&<div><dt>Reason</dt><dd>{health.diagnostics.reason}</dd></div>}
@@ -243,7 +243,7 @@ export default function AnalystIntelligence({request,openSettings}:{request:Requ
           <strong>{overview?.error?'Scanner unavailable':overview?.value?.health.code==='provider_policy'?'Waiting for FineAlgo access':
             overview?.value?.health.code?connections[overview.value.health.code]:overview?.value?.health.enabled===false?'Monitoring is off':'Waiting for the first scan'}</strong>
           <p>{overview?.error?'Reconnect to the Binocular backend and check status.':overview?.value?.health.code==='provider_policy'?
-            'Binocular has blocked polling locally. Open request diagnostics for details.':
+            'Record genuine FineAlgo approval in Notification settings to start polling.':
             overview?.value?.health.enabled===false?'Start monitoring to retrieve the latest available snapshot.':
             'The worker records scans automatically when data becomes available.'}</p>
         </div>}

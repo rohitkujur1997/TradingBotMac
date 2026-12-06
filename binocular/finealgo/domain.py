@@ -5,8 +5,39 @@ import math
 import re
 from unicodedata import normalize
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Literal
+
+DEFAULT_ENDPOINT = "https://finealgo.com/api/engine"
+
+
+class ProviderEndpoint(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    endpoint: str = Field(DEFAULT_ENDPOINT, max_length=240)
+    fallback_interval: int = Field(300, ge=300, le=3600)
+
+    @field_validator("endpoint")
+    @classmethod
+    def validate_endpoint(cls, value):
+        if not re.fullmatch(r"https://finealgo\.com/api/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", value):
+            raise ValueError("Use a provider-approved HTTPS API URL on finealgo.com without query parameters.")
+        return value
+
+
+class ProviderApproval(ProviderEndpoint):
+    confirmed: Literal[True]
+    approval_reference: str = Field(min_length=5, max_length=240)
+    enable_monitoring: bool = True
+
+
+class ProviderConfiguration(ProviderEndpoint):
+    approval_reference: str | None = None
+    recorded_at: int | None = None
+
+    @property
+    def approved(self):
+        return bool(self.approval_reference and self.recorded_at is not None)
+
 
 EVENT_SETTINGS = {
     "trend_reversed": "trend", "score_up": "improving", "all_passing": "improving",
@@ -98,7 +129,7 @@ def public_statistics(value, fields):
             or isinstance(item, str) and len(item) <= 100}
 
 
-def public_scan(data, retrieved):
+def public_scan(data, retrieved, *, fallback_interval=300):
     if not isinstance(data, dict) or data.get("member") is not False:
         raise ValueError("FineAlgo response must be explicitly anonymous")
     if type(data.get("online")) is not bool or not isinstance(data.get("bots"), dict) or len(data["bots"]) > 300:
@@ -106,8 +137,8 @@ def public_scan(data, retrieved):
     stamp = provider_stamp(data.get("last_run"))
     if stamp > (retrieved + 300) * 1_000_000:
         raise ValueError("FineAlgo scan timestamp is ahead of the local clock")
-    interval = min(3600, max(60, count(data.get("interval"), 300)))
-    countdown = min(3600, count(data.get("next_scan_in"), interval))
+    interval = max(60, count(data.get("interval"), fallback_interval))
+    countdown = count(data.get("next_scan_in"), interval)
     bots = {}
     for bot_id, raw in data["bots"].items():
         if not text(bot_id, 80) or text(bot_id, 80) != bot_id or not isinstance(raw, dict) or not isinstance(raw.get("coins"), list):

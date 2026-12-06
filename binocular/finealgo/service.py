@@ -9,15 +9,14 @@ from time import time
 
 import httpx
 
-from .domain import EVENT_SETTINGS, public_scan, score
+from .domain import DEFAULT_ENDPOINT, EVENT_SETTINGS, ProviderConfiguration, public_scan, score
 from .reports import LABELS, alert, h, ist, report, split_report
 from .store import Store
 
-URL = "https://finealgo.com/api/engine"
+URL = DEFAULT_ENDPOINT
 MAX_BODY = 512_000
 MIN_REQUEST_INTERVAL = 30
-PERMISSION_SETTING = "BINOCULAR_FINEALGO_PROVIDER_PERMISSION"
-POLICY_REASON = f"Binocular stopped polling before the HTTP request because {PERMISSION_SETTING}=granted is not configured."
+POLICY_REASON = "No provider approval is recorded. Record genuine FineAlgo approval in notification settings before polling."
 LOG = logging.getLogger(__name__)
 
 
@@ -29,9 +28,9 @@ class ProviderError(ValueError):
         self.code = code
 
 
-async def fetch_public(client, now, on_response=None):
+async def fetch_public(client, now, on_response=None, *, endpoint=DEFAULT_ENDPOINT):
     try:
-        async with client.stream("GET", URL, headers={"Accept": "application/json"}, follow_redirects=False) as response:
+        async with client.stream("GET", endpoint, headers={"Accept": "application/json"}, follow_redirects=False) as response:
             content_type = response.headers.get("content-type")
             if on_response is not None:
                 on_response(response.status_code, content_type[:160] if content_type else None)
@@ -63,11 +62,10 @@ async def fetch_public(client, now, on_response=None):
 
 
 class FineAlgo:
-    def __init__(self, db, client, notifier, *, authorized=False, clock=time):
+    def __init__(self, db, client, notifier, *, clock=time):
         self.store = Store(db)
         self.client = client
         self.notifier = notifier
-        self.authorized = authorized
         self.clock = clock
         self.task = None
         self.wake = asyncio.Event()
@@ -86,9 +84,62 @@ class FineAlgo:
                 await self.task
             self.task = None
 
+    @property
+    def authorized(self):
+        return self.store.provider().approved
+
     def settings(self):
+        provider = self.store.provider()
         return dict(preferences=self.store.preferences().model_dump(), universe=self.store.universe(),
-                    live_authorized=self.authorized, muted_until=self.store.read("muted_until", 0))
+                    live_authorized=provider.approved, muted_until=self.store.read("muted_until", 0),
+                    provider=provider.model_dump(), health=self.status())
+
+    def configure_provider(self, approval=None):
+        with self.store.db:
+            previous = self.store.provider()
+            if approval is None:
+                provider = ProviderConfiguration(endpoint=previous.endpoint, fallback_interval=previous.fallback_interval)
+            else:
+                new_approval = (previous.endpoint, previous.approval_reference) != (approval.endpoint, approval.approval_reference)
+                provider = ProviderConfiguration(
+                    endpoint=approval.endpoint, fallback_interval=approval.fallback_interval,
+                    approval_reference=approval.approval_reference,
+                    recorded_at=int(self.clock()) if new_approval else previous.recorded_at,
+                )
+            prefs = self.store.preferences()
+            enabled = bool(approval and approval.enable_monitoring)
+            if provider != previous:
+                self.store.write("provider_configuration", provider.model_dump())
+                state = self.store.read("provider", {})
+                if (provider.endpoint, provider.approval_reference) != (previous.endpoint, previous.approval_reference):
+                    # Revocation never clears a denial or a server retry deadline.
+                    rejected = state.get("rejected_approval")
+                    renewed = provider.approved and [provider.endpoint, provider.approval_reference] != rejected
+                    if renewed:
+                        state = {key: state[key] for key in ("retry_until", "request_started", "last_success", "last_scan") if key in state}
+                        state["due"] = self.earliest_request(state)
+                        self.store.write("provider", state)
+                if provider.endpoint != previous.endpoint:
+                    self.cancel("finealgo_report")
+                    self.cancel("finealgo_event")
+            if enabled != prefs.enabled:
+                self.store.write("preferences", prefs.model_copy(update={"enabled": enabled}).model_dump())
+                if enabled:
+                    self.schedule_start()
+            if not enabled:
+                self.cancel("finealgo_report")
+                self.cancel("finealgo_event")
+        if provider != previous or enabled != prefs.enabled:
+            self.generation += 1
+            self.wake.set()
+        return self.settings()
+
+    def schedule_start(self):
+        state = self.store.read("provider", {})
+        due = self.earliest_request(state)
+        if state.get("status") == "unavailable":
+            due = max(due, state.get("due", 0))
+        self.store.write("provider", dict(state, due=due))
 
     def configure(self, preferences):
         with self.store.db:
@@ -99,11 +150,7 @@ class FineAlgo:
             if not preferences.enabled or not preferences.events:
                 self.cancel("finealgo_event")
             if self.authorized and preferences.enabled and not previous.enabled:
-                state = self.store.read("provider", {})
-                state["blocked"] = False
-                # Preserve a server-provided retry deadline, even across setting changes.
-                state["due"] = self.earliest_request(state)
-                self.store.write("provider", state)
+                self.schedule_start()
         if previous.enabled != preferences.enabled:
             self.generation += 1
         self.wake.set()
@@ -116,6 +163,9 @@ class FineAlgo:
     def control(self, action):
         if action in {"start", "refresh"} and not self.authorized:
             raise ProviderError(POLICY_REASON, blocked=True, code="provider_policy")
+        if action == "start" and self.store.read("provider", {}).get("blocked"):
+            raise ProviderError("FineAlgo rejected the last request. Record renewed provider approval before restarting.",
+                                blocked=True, code="provider_access_denied")
         if action in {"start", "stop"}:
             self.configure(self.store.preferences().model_copy(update={"enabled": action == "start"}))
         elif action == "refresh":
@@ -137,6 +187,7 @@ class FineAlgo:
     def status(self):
         state = self.store.read("provider", {})
         prefs = self.store.preferences()
+        provider = self.store.provider()
         worker = self.task is not None and not self.task.done()
         fetching = self.poll_lock.locked()
         result = dict(state, enabled=prefs.enabled, authorized=self.authorized,
@@ -145,7 +196,7 @@ class FineAlgo:
             result.update(code="provider_policy", reason=POLICY_REASON)
         elif self.storage_error:
             result.update(code="database_error", reason="FineAlgo could not write to the local database. The worker will retry.")
-        elif not prefs.enabled:
+        elif not prefs.enabled and not state.get("blocked"):
             result.update(code="monitoring_disabled", reason="External monitoring is disabled in FineAlgo notification settings.")
         request = self.store.read("last_http_request")
         last_requested = request["started"] if request else state.get("request_started")
@@ -162,18 +213,20 @@ class FineAlgo:
         else:
             worker_state = "waiting_for_scan"
         result["diagnostics"] = dict(
-            request_url=URL, request_method="GET", last_requested=last_requested,
+            request_url=provider.endpoint, request_method="GET", last_requested=last_requested,
             http_status=request["status"] if request else None,
             content_type=request["content_type"] if request else None,
-            permission_setting=PERMISSION_SETTING, permission_configured=self.authorized,
+            permission_setting="Saved provider approval", permission_configured=provider.approved,
+            approval_recorded_at=provider.recorded_at, fallback_interval=provider.fallback_interval,
+            response_url=request.get("endpoint") if request else None,
             monitoring_enabled=prefs.enabled, reports_enabled=prefs.reports, report_frequency=prefs.frequency,
             worker_state=worker_state, reason=result.get("reason"),
         )
         return result
 
-    def record_http_response(self, started, status, content_type):
+    def record_http_response(self, started, endpoint, status, content_type):
         with self.store.db:
-            self.store.write("last_http_request", dict(started=started, status=status, content_type=content_type))
+            self.store.write("last_http_request", dict(started=started, endpoint=endpoint, status=status, content_type=content_type))
 
     def telegram_status(self):
         prefs = self.notifier.preferences
@@ -246,6 +299,9 @@ class FineAlgo:
         state = dict(previous, status="unavailable", reason=str(error), code=error.code, failures=failures,
                      last_attempt=now, blocked=error.blocked, retry_until=retry_until,
                      due=max(retry_until, now + min(3600, 60 * 2 ** min(failures - 1, 6))))
+        if error.blocked:
+            provider = self.store.provider()
+            state["rejected_approval"] = [provider.endpoint, provider.approval_reference]
         self.store.write("provider", state)
         if previous.get("status") != "unavailable":
             event = self.store.record_event(dict(kind="api_unavailable", reason=str(error)), None, now)
@@ -271,7 +327,7 @@ class FineAlgo:
             if events is None and scan["countdown"] == 0:
                 due = now + max(MIN_REQUEST_INTERVAL, min(scan["interval"], 60))
             self.store.write("provider", dict(status="online", reason=None, last_attempt=now,
-                                              next_scan=scan["next_scan"], due=due, failures=0, last_success=now, last_scan=scan["stamp"],
+                                              next_scan=scan["next_scan"], interval=scan["interval"], due=due, failures=0, last_success=now, last_scan=scan["stamp"],
                                               request_started=previous.get("request_started", now)))
             if previous.get("status") == "unavailable":
                 recovered = self.store.record_event(dict(kind="api_recovered"), None, now)
@@ -291,24 +347,26 @@ class FineAlgo:
                 self.store.write("report_stamp", scan["stamp"])
 
     async def poll(self):
-        if not self.authorized or self.poll_lock.locked() or not self.store.preferences().enabled:
+        provider = self.store.provider()
+        if (not provider.approved or self.poll_lock.locked() or not self.store.preferences().enabled
+                or self.store.read("provider", {}).get("blocked")):
             return
         async with self.poll_lock:
             now = int(self.clock())
             generation = self.generation
             with self.store.db:
                 state = self.store.read("provider", {})
-                self.store.write("last_http_request", dict(started=now, status=None, content_type=None))
+                self.store.write("last_http_request", dict(started=now, endpoint=provider.endpoint, status=None, content_type=None))
                 self.store.write("provider", dict(state, request_started=now, last_attempt=now,
                                                   due=max(state.get("due", 0), now + MIN_REQUEST_INTERVAL)))
             try:
                 def record_response(status, content_type):
-                    self.record_http_response(now, status, content_type)
+                    self.record_http_response(now, provider.endpoint, status, content_type)
 
-                body = await asyncio.wait_for(fetch_public(self.client, now, record_response), timeout=20)
+                body = await asyncio.wait_for(fetch_public(self.client, now, record_response, endpoint=provider.endpoint), timeout=20)
                 if generation != self.generation:
                     return
-                self.ingest(public_scan(json.loads(body), int(self.clock())), live=True)
+                self.ingest(public_scan(json.loads(body), int(self.clock()), fallback_interval=provider.fallback_interval), live=True)
                 self.storage_error = False
             except (ProviderError, ValueError, TypeError, RecursionError, TimeoutError) as error:
                 if generation != self.generation:

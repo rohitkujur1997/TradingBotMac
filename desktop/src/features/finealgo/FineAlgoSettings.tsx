@@ -13,6 +13,45 @@ const limits = [
   ['cooldown','Event cooldown (minutes)',0,1440],
 ] as const
 
+function ProviderSetup({settings,save,revoke,busy}:{settings:Settings;save:(payload:unknown)=>void;revoke:()=>void;busy:boolean}) {
+  const provider=settings.provider
+  const health=settings.health
+  const [endpoint,setEndpoint]=useState(provider?.endpoint??'https://finealgo.com/api/engine')
+  const [reference,setReference]=useState(provider?.approval_reference??'')
+  const [interval,setInterval]=useState(provider?.fallback_interval??300)
+  const [confirmed,setConfirmed]=useState(false)
+  const [monitor,setMonitor]=useState(provider?.recorded_at==null||settings.preferences.enabled)
+  if(!provider)return <p>Restart the updated Binocular backend to load persistent provider settings.</p>
+  const validInterval=Number.isInteger(interval)&&interval>=300&&interval<=3600
+  return <fieldset>
+    <legend>Provider access</legend>
+    <p>Record approval only after FineAlgo confirms that you may poll this endpoint automatically. Use the approval email date or ticket number. Enter an identifier only. This connection does not use an API token or browser login.</p>
+    <dl className="levels">
+      <div><dt>Approval</dt><dd>{provider.recorded_at==null?'Not recorded':`Recorded ${ist(provider.recorded_at)}`}</dd></div>
+      <div><dt>Connection</dt><dd>{health?.reason??(health?.status==='online'?'Connected':health?.fetching?'Receiving data':'Waiting for first scan')}</dd></div>
+      <div><dt>Last successful request</dt><dd>{ist(health?.last_success)}</dd></div>
+      <div><dt>Last HTTP status</dt><dd>{health?.diagnostics?.http_status??'No response recorded'}</dd></div>
+      <div><dt>Provider scan interval</dt><dd>{health?.interval==null?'—':`${health.interval} seconds`}</dd></div>
+    </dl>
+    <div className="fields">
+      <label>Approved endpoint<input type="url" maxLength={240} value={endpoint} onChange={event=>{setEndpoint(event.target.value);setConfirmed(false)}}/></label>
+      <label>Approval reference<input maxLength={240} value={reference} onChange={event=>{setReference(event.target.value);setConfirmed(false)}}/></label>
+      <label>Fallback interval (seconds)<input type="number" min="300" max="3600" step="1" value={interval}
+        onChange={event=>setInterval(Number(event.target.value))}/></label>
+    </div>
+    <div className="checks">
+      <label><input type="checkbox" checked={confirmed} onChange={event=>setConfirmed(event.target.checked)}/> FineAlgo approved automated access to this endpoint</label>
+      <label><input type="checkbox" checked={monitor} onChange={event=>setMonitor(event.target.checked)}/> Start monitoring on save</label>
+    </div>
+    <div className="actions">
+      <button disabled={busy||!confirmed||reference.trim().length<5||!validInterval} onClick={()=>save({
+        endpoint,approval_reference:reference,fallback_interval:interval,confirmed:true,enable_monitoring:monitor,
+      })}>Save provider approval</button>
+      {provider.recorded_at!=null&&<button disabled={busy} onClick={revoke}>Remove approval and stop</button>}
+    </div>
+  </fieldset>
+}
+
 export function FineAlgoSettings({request}:{request:Request}) {
   const [draft,setDraft]=useState<Preferences>()
   const [refresh,setRefresh]=useState(0)
@@ -37,14 +76,27 @@ export function FineAlgoSettings({request}:{request:Request}) {
     }catch(error){setNotice(explainFineAlgoError(error))}
     finally{setBusy(false)}
   }
+  async function saveProvider(payload?:unknown) {
+    setBusy(true)
+    setNotice('')
+    try {
+      if(payload===undefined)await request('finealgo/provider/revoke','POST',{})
+      else await request('finealgo/provider','PUT',payload)
+      setDraft(undefined)
+      setNotice(payload===undefined?'Provider approval removed. Monitoring stopped.':'Provider approval saved. Monitor status updates automatically.')
+      setRefresh(value=>value+1)
+    }catch(error){setNotice(explainFineAlgoError(error))}
+    finally{setBusy(false)}
+  }
   return <section className="panel settings">
     <h2>FineAlgo</h2>
     <p>Reports and commands use the saved private Telegram chat. Bot and symbol selections filter notifications.</p>
-    {settings?.value&&!settings.value.live_authorized&&<p>FineAlgo disallows automated access to its API. Live polling is inactive until the backend has provider permission.</p>}
+    {settings?.value&&<ProviderSetup key={JSON.stringify(settings.value.provider)} settings={settings.value} busy={busy}
+      save={value=>void saveProvider(value)} revoke={()=>void saveProvider()}/>}
     {(settings?.value?.muted_until??0)>Date.now()/1000&&<p>Notifications muted until {ist(settings?.value?.muted_until)}.</p>}
     {preferences&&<>
       <div className="checks">{switches.map(([key,label])=><label key={key}>
-        <input type="checkbox" checked={preferences[key]} onChange={event=>set(key,event.target.checked)}/>{label}
+        <input type="checkbox" disabled={key==='enabled'&&!settings?.value?.live_authorized&&!preferences.enabled} checked={preferences[key]} onChange={event=>set(key,event.target.checked)}/>{label}
       </label>)}</div>
       <div className="fields">
         <label>Report frequency<select value={preferences.frequency} onChange={event=>set('frequency',Number(event.target.value))}>
