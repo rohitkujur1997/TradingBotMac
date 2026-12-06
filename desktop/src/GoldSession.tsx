@@ -1,3 +1,4 @@
+import {StructuralAnalysis} from './features/structure/StructuralAnalysis'
 import {goldFamilies,goldFamilyLabel} from './goldFamilies'
 import type {ReactNode} from 'react'
 import {GoldPresetSelector,GoldStrategyLibrary,goldPresetSelectionKey,type GoldPreset} from './GoldPresets'
@@ -115,9 +116,11 @@ function LiveGoldChart({data,request,highlighted,overview,sessionPanel}:{data:Go
     for(const session of data.calendar.sessions??[])windows.set(session.id,session as ProfileWindow)
     return {events,session_instances:[...windows.values()],equity_points:[],breakdown:[],configuration_id:''}
   },[data.calendar.sessions,data.events,currentHistory,past.events])
+  const loadStructure=useCallback((symbol:string, interval:string, query:string, signal:AbortSignal)=>
+    request<{analysis:import('./ChartLiquidity').StructuralGeometry}>(`liquidity/${symbol}/${interval}/structure?${query}`,'GET',undefined,signal),[request])
   return <GoldTradingChart rows={rows} run={run} market={data.market_symbol??String(data.effective_config.symbol)}
     cutoff={0} summary={{}} initialEquity={data.account.balance} loadOlder={loadOlder} highlighted={highlighted}
-    overview={overview} sessionPanel={sessionPanel} performance={<GoldPaperPerformance request={request}/>}/>
+    overview={overview} sessionPanel={sessionPanel} loadStructure={loadStructure} performance={<GoldPaperPerformance request={request}/>}/>
 }
 
 async function loadChartEvents(request:Request,start:number,end:number,signal?:AbortSignal){
@@ -215,7 +218,9 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
   const [session,setSession]=useState('all')
   const [family,setFamily]=useState('both')
   const [customPeriod,setCustomPeriod]=useState(false)
-  const [showLibrary,setShowLibrary]=useState(false)
+  const [workspacePage,setWorkspacePage]=useState('Workspace')
+  const showLibrary=workspacePage==='Strategy Library'
+  const showStructure=workspacePage==='Structural Analysis'
   const [savedPresets,setSavedPresets]=useState<GoldPreset[]>([])
   const [loadedResult,setLoadedResult]=useState<{run:string;id:number}>()
   const [loadedPreset,setLoadedPreset]=useState(()=>localStorage.getItem(goldPresetSelectionKey)??'')
@@ -285,23 +290,24 @@ export function GoldSession({request,view,variant,advanced,highlightedEvent}:{re
   const research=view==='Replay'&&unified
   const replayUsesSnapshot=!!loadedResult||savedPresets.some(item=>item.id===loadedPreset)
   const preset=[7,30,90,180].find(days=>istStamp(range.end)-istStamp(range.start)===days*86_400_000)
-  return <section className={view==='Workspace'?(showLibrary?'gold-desk':'gold-desk gold-desk-viewport'):research?'research-workspace':'panel settings gold-wide'}>
+  return <section className={view==='Workspace'?(showLibrary||showStructure?'gold-desk':'gold-desk gold-desk-viewport'):research?'research-workspace':'panel settings gold-wide'}>
     {view!=='Workspace'&&!research&&<h2>{view==='Replay'?title+' backtest':title}</h2>}
     {error && <p role="alert">{error}</p>}
     {pollError && <p role="status">{pollError}</p>}
     {view==='Workspace'&&unified&&<div className="terminal-tabs" role="group" aria-label="Gold workspace">
-      <button aria-pressed={!showLibrary} onClick={()=>setShowLibrary(false)}>Workspace</button>
-      <button aria-pressed={showLibrary} onClick={()=>setShowLibrary(true)}>Strategy Library</button>
+      {['Workspace','Structural Analysis','Strategy Library'].map(page=><button key={page} aria-pressed={workspacePage===page}
+        onClick={()=>setWorkspacePage(page)}>{page}</button>)}
     </div>}
     {view==='Workspace'&&unified&&showLibrary&&<GoldStrategyLibrary request={request} current={data.config}
-      onLoaded={item=>{loadPreset(item);setShowLibrary(false)}}
+      onLoaded={item=>{loadPreset(item);setWorkspacePage('Workspace')}}
       onApplied={()=>void request<GoldState>(endpoint).then(setData).catch(error=>setError(String(error)))}/>}
-    {view==='Workspace'&&!showLibrary&&data.pending_configuration_revision&&<p role="status">
+    {view==='Workspace'&&showStructure&&<StructuralAnalysis symbol={String(data.effective_config.symbol)} request={request}/>}
+    {view==='Workspace'&&!showStructure&&!showLibrary&&data.pending_configuration_revision&&<p role="status">
       Effective · {String(data.effective_config.leverage)}× · {String(data.effective_config.session_filter)} / {String(data.effective_config.signal_family)}.{' '}
       Saved · {String(data.config.leverage)}× · {String(data.config.session_filter)} / {String(data.config.signal_family)}.{' '}
       {data.pending_activation_waiting_for_position?'Applies on the next completed minute after the open position closes.':'Applies on the next completed minute.'}
     </p>}
-    {view==='Workspace' && !showLibrary && <>
+    {view==='Workspace' && !showStructure && !showLibrary && <>
       <div className="gold-desk-title">
         <span className={data.enabled?'gold-runtime online':'gold-runtime'}>{data.status}</span>
         <span>Paper · {data.account.margin_mode??'cross'} · {String(data.effective_config.leverage)}× leverage</span>

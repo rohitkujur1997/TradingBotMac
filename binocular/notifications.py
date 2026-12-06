@@ -65,9 +65,10 @@ class Notice(StrEnum):
     OPTIMIZATION_FAILED = "optimization_failed"
     TEST = "test"
     COMMAND = "command"
+    FINEALGO = "finealgo"
 
 
-TOGGLES = tuple(kind for kind in Notice if kind not in (Notice.TEST, Notice.COMMAND))
+TOGGLES = tuple(kind for kind in Notice if kind not in (Notice.TEST, Notice.COMMAND, Notice.FINEALGO))
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +196,7 @@ class NotificationService:
         self.tasks = []
         self.wake = asyncio.Event()
         self.update_lock = asyncio.Lock()
+        self.finealgo = None
         with self.outbox.db:
             self.seed_ledgers(only_new=True)
             for table in ("notification_outbox", "mac_notification"):
@@ -306,9 +308,26 @@ class NotificationService:
         except sqlite3.Error:
             log.warning("Could not record a notification event")
 
-    def test_notification(self):
+    def route_finealgo(self, scope, identifier, texts, now):
+        """Route generated HTML through the same durable Telegram outbox."""
+        prefs = self.preferences
+        if not prefs.enabled or not prefs.chat_id or int(prefs.chat_id) <= 0:
+            return False
+        queued = False
+        for index, text in enumerate(texts):
+            kind = Notice.COMMAND if scope == "finealgo_command" else Notice.FINEALGO
+            event = NotificationEvent(f"finealgo:{identifier}:{index}", kind, text, now,
+                                      scope != "finealgo_report", scope)
+            queued = self.outbox.enqueue(event, prefs.chat_id, now) or queued
+        if queued:
+            self.wake.set()
+        return queued
+
+    def test_notification(self, *, text="Binocular Trading Terminal · Telegram test", scope="system", private=False):
         if not self.preferences.chat_id:
             raise ValueError("Save the Telegram chat ID first")
+        if private and int(self.preferences.chat_id) <= 0:
+            raise ValueError("FineAlgo notifications require a private Telegram chat.")
         now = int(self.clock())
         with self.outbox.db:
             last = self.outbox.cursor("telegram_last_test")
@@ -316,7 +335,7 @@ class NotificationService:
                 raise ValueError("Wait ten seconds before queuing another test")
             self.outbox.checkpoint("telegram_last_test", now)
             self.route(NotificationEvent(uuid4().hex, Notice.TEST,
-                                         "Binocular Trading Terminal · Telegram test", now, True), now)
+                                         text, now, True, scope), now)
         self.wake.set()
 
     def start(self):
@@ -455,7 +474,10 @@ class NotificationService:
 
     def command_reply(self, command):
         if command == "/help":
-            return "Read-only commands\n/status /positions /today /performance /help"
+            base = "Read-only commands\n/status /positions /today /performance /help"
+            if self.finealgo and int(self.preferences.chat_id or 0) > 0:
+                base += "\nFineAlgo\n/finealgo /bots /gold /btc /crypto /running /changes /health /mute /unmute"
+            return base
         if command == "/status":
             status = [f"Scanner: {self.scanner.status} ({self.scanner.mode})"]
             for name, runtime in (("Gold Asian", self.gold), ("Gold New York", self.ny)):
@@ -496,7 +518,13 @@ class NotificationService:
                 if not isinstance(chat, dict) or str(chat.get("id")) != prefs.chat_id or message["date"] < since:
                     continue
                 text = message.get("text")
-                reply = self.command_reply(text.strip()) if isinstance(text, str) else None
+                command = text.strip() if isinstance(text, str) else ""
+                if self.finealgo and int(prefs.chat_id) > 0:
+                    parts = self.finealgo.command(command.lower(), now)
+                    if parts is not None:
+                        self.route_finealgo("finealgo_command", f"command:{prefs.chat_id}:{identifier}", parts, now)
+                        continue
+                reply = self.command_reply(command)
                 if reply:
                     self.route(NotificationEvent(f"command:{prefs.chat_id}:{identifier}", Notice.COMMAND,
                                                  reply, now, True), now)
@@ -548,6 +576,8 @@ class NotificationService:
         generation = self.generation
         if (chat != prefs.chat_id or (kind != Notice.TEST and not prefs.enabled)
                 or (kind == Notice.COMMAND and not prefs.commands_enabled)
+                or (kind == Notice.FINEALGO and
+                    (self.finealgo is None or not self.finealgo.delivery_allowed(scope, now)))
                 or (kind in TOGGLES and not notice_allowed(prefs, kind, scope))):
             with self.outbox.db:
                 self.outbox.update(identifier, "cancelled", count, now)
@@ -563,7 +593,12 @@ class NotificationService:
             token = await self.credential()
             if generation != self.generation:
                 return
-            await self.transport.send(token, chat, body)
+            if kind == Notice.FINEALGO and not self.finealgo.delivery_allowed(scope, int(self.clock())):
+                return
+            if scope in {"finealgo_report", "finealgo_event", "finealgo_command"}:
+                await self.transport.send_html(token, chat, body)
+            else:
+                await self.transport.send(token, chat, body)
         except (TelegramError, KeychainCredentialError) as error:
             if generation != self.generation:
                 return

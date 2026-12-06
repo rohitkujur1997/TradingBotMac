@@ -49,6 +49,16 @@ You can also create or update the two items using the macOS password prompts. Ru
 
 Choose **Positions → Refresh BingX positions** to request only open BingX positions.
 
+## FineAlgo Analyst Intelligence
+
+Open **Analyst Intelligence** to view recorded scanner snapshots, compare checks, and inspect condition history. The local import endpoint remains available for offline testing and queues no Telegram messages. Normal monitoring uses the backend worker. The first valid snapshot establishes the baseline. Archived timestamps are UTC and the app displays IST. Pair History, Activity Timeline and Historical Analytics default to a rolling 24-hour window.
+
+FineAlgo’s robots.txt requests that automated clients avoid `/api/`. Binocular checks a local operator setting before contacting the endpoint. The setting records explicit provider approval and does not authenticate with FineAlgo. The dashboard’s **FineAlgo request diagnostics** shows the local check separately from any recorded HTTP status and content type. With that permission, start the local backend with `BINOCULAR_FINEALGO_PROVIDER_PERMISSION=granted` and enable **Settings → Notifications → FineAlgo → External monitoring**. The worker uses only the public endpoint, sends no credentials or session cookies, and stops on access denial. When installing a new LaunchAgent with provider approval, supply the permission environment variable to the install command. The dashboard can start, stop or request a rate-limited refresh. After resolving an access denial with the provider, disable and re-enable monitoring to retry.
+
+Reports and commands share the existing Telegram delivery queue and saved private chat. The default report cadence is every new scan. Use **Send FineAlgo Telegram test** to test the saved destination. Enable Telegram chat commands for `/finealgo`, `/bots`, `/gold`, `/btc`, `/crypto`, `/running`, `/changes` and `/health`. `/mute` pauses FineAlgo reports and event alerts for one hour. `/unmute` resumes them. The Analyst Intelligence page shows the latest 300 observations per pair within the selected date range and the latest 100 recorded FineAlgo delivery statuses.
+
+FineAlgo stores snapshots under migration `0014`. If the desktop reports that the route is missing, restart the loopback backend from the updated source. A desktop refresh alone cannot register new backend routes or apply migrations. `GET /api/finealgo/overview`, `/history` and `/activity` expose the local data for research. The worker does not call BingX or any trading engine. Member-only entries, directions, stops and targets are outside the public model.
+
 ## Architecture
 
 | Layer | Responsibility |

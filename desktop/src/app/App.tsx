@@ -1,3 +1,5 @@
+import {useStructuralFit} from '../features/structure/fitSettings'
+import {StructuralAnalysis} from '../features/structure/StructuralAnalysis'
 import {intervalMs,overlays,terminalTimeframes} from '../features/chart/chartSettings'
 import {Chart} from '../features/chart/Chart'
 import type {Bar,ChartData,Signal} from '../features/chart/chartTypes'
@@ -11,7 +13,7 @@ import {IstDateTime} from '../IstDateTime'
 import {lazy, Suspense, useEffect, useMemo, useRef, useState} from 'react'
 import {Shell, Tabs, usePreference} from './AppShell'
 import {EquityCurve, RiskCalculator} from '../AnalysisControls'
-import {nearbyLiquidations, type DepthSnapshot, type LiquidityLayer, type StructureZone} from '../ChartLiquidity'
+import {nearbyLiquidations, type DepthSnapshot, type LiquidityLayer, type StructureZone, type StructuralGeometry} from '../ChartLiquidity'
 import {LiquidityMap} from '../LiquidityMap'
 import {istStamp} from '../backtestTime'
 import {exportCsv} from '../exportCsv'
@@ -19,6 +21,8 @@ import '../style.css'
 import '../researchTheme.css'
 import '../design-system/terminal.css'
 
+const AnalystIntelligence=lazy(()=>import('../features/finealgo/AnalystIntelligence'))
+const FuturesMargin=lazy(()=>import('../features/futures/FuturesMargin'))
 const ReplayLab=lazy(()=>import('../ReplayLab'))
 const PaperReset=lazy(()=>import('../PaperReset').then(module=>({default:module.PaperReset})))
 
@@ -44,8 +48,8 @@ async function api<T>(url:string, method='GET', value?:unknown, signal?:AbortSig
     method, signal, headers:{'Content-Type':'application/json'}, body:value === undefined ? undefined : JSON.stringify(value),
   })
   const result = await response.json().catch(() => null)
-  if (!result) throw new Error(`The local service returned HTTP ${response.status} without data.`)
-  if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : JSON.stringify(result.detail))
+  if (!result) throw Object.assign(new Error(`The local service returned HTTP ${response.status} without data.`), {status:response.status})
+  if (!response.ok) throw Object.assign(new Error(typeof result.detail === 'string' ? result.detail : JSON.stringify(result.detail)), {status:response.status})
   return result as T
 }
 const n = (value:number|null|undefined, digits=2) => value == null ? '—' : value.toLocaleString(undefined,{maximumFractionDigits:digits})
@@ -173,7 +177,7 @@ function ExchangeOrders({orders}:{orders:unknown}) {
   return <table><thead><tr>{['Contract','Side','Type','Status','Price','Quantity'].map(field=><th key={field}>{field}</th>)}</tr></thead>
     <tbody>{records.map((record,index)=><tr key={index}>{fields.map(field=><td key={field}>{String(record[field]??'—')}</td>)}</tr>)}</tbody></table>
 }
-type StructureSummary = {
+type StructureSummary = StructuralGeometry & {
   as_of:number|null;regime:string;support?:number|null;resistance?:number|null;
   trendlines:{side:'high'|'low';touches:number;residual_atr:number}[];
   events:{kind:string;side:number;time:number}[];
@@ -182,9 +186,10 @@ type StructureSummary = {
 function useDeskLiquidity(symbol:string|undefined, interval:string|undefined, includeHeatmap:boolean, includeStructure:boolean) {
   const minutes=interval ? Math.min(10080,Math.max(20,Math.ceil(64*intervalMs(interval)/60_000))) : 20
   const bookPath=symbol ? `liquidity/${symbol}${includeHeatmap?`?minutes=${minutes}`:'?latest=true'}` : null
-  const structurePath=symbol && interval && includeStructure ? `liquidity/${symbol}/${interval}/structure` : null
+  const {query}=useStructuralFit()
+  const structurePath=symbol && interval && includeStructure ? `liquidity/${symbol}/${interval}/structure?${query}` : null
   const [depth,setDepth] = useState<{path:string;book:DepthSnapshot|null;error:string}|null>(null)
-  const [structure,setStructure] = useState<{path:string;zones:StructureZone[];analysis?:StructureSummary}|null>(null)
+  const [structure,setStructure] = useState<{path:string;zones:StructureZone[];analysis?:StructureSummary;precision?:number}|null>(null)
   useEffect(()=>{
     if(!bookPath)return
     const controller=new AbortController()
@@ -208,8 +213,8 @@ function useDeskLiquidity(symbol:string|undefined, interval:string|undefined, in
     let timer:number
     const load=async()=>{
       try {
-        const result=await api<{zones:StructureZone[];analysis?:StructureSummary}>(structurePath,'GET',undefined,controller.signal)
-        if(!controller.signal.aborted)setStructure({path:structurePath,zones:result.zones,analysis:result.analysis})
+        const result=await api<{zones:StructureZone[];analysis?:StructureSummary;metadata?:{price_precision?:number|null}}>(structurePath,'GET',undefined,controller.signal)
+        if(!controller.signal.aborted)setStructure({path:structurePath,zones:result.zones,analysis:result.analysis,precision:result.metadata?.price_precision??undefined})
       } catch {
         if(!controller.signal.aborted)setStructure({path:structurePath,zones:[]})
       }
@@ -218,7 +223,7 @@ function useDeskLiquidity(symbol:string|undefined, interval:string|undefined, in
     void load()
     return ()=>{controller.abort();window.clearTimeout(timer)}
   },[structurePath])
-  return {analysis:structure?.path===structurePath?structure.analysis:undefined,book:depth?.path===bookPath?depth.book:null,zones:structure?.path===structurePath?structure.zones:[],
+  return {analysis:structure?.path===structurePath?structure.analysis:undefined,pricePrecision:structure?.path===structurePath?structure.precision:undefined,book:depth?.path===bookPath?depth.book:null,zones:structure?.path===structurePath?structure.zones:[],
     error:depth?.path===bookPath?depth.error:''}
 }
 
@@ -375,7 +380,7 @@ export function App() {
   const showLiquidity=deskView==='Liquidity'
   const deskLiquidity=useDeskLiquidity(interval!=='1w' && ['Workspace','Strategy'].includes(pane) && (liquiditySide || showLiquidity) ? symbol : undefined,interval,
     showLiquidity && (deskLayers.includes('book') || deskLayers.includes('liquidations')),
-    (liquiditySide || showLiquidity) && deskLayers.includes('structure'))
+    (liquiditySide || showLiquidity) && deskLayers.some(layer=>layer!=='book'&&layer!=='liquidations'))
   function toggleDeskLayer(layer:LiquidityLayer) {
     setDeskLayers(current=>current.includes(layer)?current.filter(value=>value!==layer):[...current,layer])
   }
@@ -558,7 +563,7 @@ export function App() {
   )
   const recentCalls = (chart?.series ?? []).filter(bar=>bar.event).slice(-25).reverse()
   const running = !!state && !['Paused','Emergency stop'].includes(state.status)
-  return <Shell trading={desk} instrument={<select aria-label="Instrument" value={symbol??''} onChange={event=>{if(interval)setSelected({symbol:event.target.value,interval})}}>{state?.watchlist.symbols.map(item=><option key={item}>{item}</option>)}</select>} research={pane==='Replay'&&unifiedSelected} page={pane==='Telegram'?'Notifications':pane} navigate={navigate} status={<>
+  return <Shell trading={desk} instrument={<select aria-label="Instrument" value={symbol??''} onChange={event=>{if(interval)setSelected({symbol:event.target.value,interval})}}>{state?.watchlist.symbols.map(item=><option key={item}>{item}</option>)}</select>} research={pane==='Replay'&&unifiedSelected} page={pane==='Telegram'||pane==='FineAlgo Notifications'?'Notifications':pane} navigate={navigate} status={<>
     <span><i className={state?.bingx_connected?'status-dot online':'status-dot'}/> BingX · {state?.bingx_connected?'Connected':'Offline'}</span>
     <span className="badge">{state?.mode==='Paper'?'Paper mode':'Scanner mode'}</span>
     <span>Virtual equity <strong>{state?n(state.combined.equity)+' USDT':'—'}</strong></span>
@@ -593,6 +598,7 @@ export function App() {
               {['Price','Liquidity'].map(view=><button key={view} aria-pressed={deskView===view} onClick={()=>setDeskView(view)}>{view}</button>)}
             </div>
             {desk && <button aria-pressed={wideChart} onClick={()=>setWideChart(!wideChart)}>{wideChart?'Exit chart-only':'Chart-only'}</button>}
+            {desk&&<button onClick={()=>navigate('Futures Margin')}>Futures margin</button>}
             {desk&&<button disabled={!history.loadOlder} onClick={history.loadOlder}>Older candles</button>}
             </div>
             {desk&&history.message&&<p role="status">{history.message}</p>}
@@ -613,9 +619,10 @@ export function App() {
         </div>
         {state?.logs.length && ['Degraded','REST polling'].includes(state.status) ? <div className="notice" role="status">{state.logs.at(-1)} <button onClick={()=>navigate('System log')}>View system log</button></div> : null}
           <div className="desk-side">
-          <Tabs items={['Scanner','Strategy insights','Liquidity insights']} selected={sideTab} onChange={setSideTab} label="Desk analysis"/>
+          <Tabs items={['Scanner','Strategy insights','Liquidity insights','Structural Analysis']} selected={sideTab} onChange={setSideTab} label="Desk analysis"/>
           {sideTab==='Strategy insights' && <StrategyDetails data={chart} row={row} config={state?.strategy} cashRisk={state?Number(state.risk.cash_risk):undefined}
             onReplay={()=>{setResults(null);navigate('Replay')}}/>}
+          {sideTab==='Structural Analysis'&&<StructuralAnalysis symbol={symbol} request={api}/>}
           {sideTab==='Liquidity insights' && <DeskLiquidity {...deskLiquidity} detailed={false} showMap={()=>{setDeskLayers(['book','liquidations','structure']);setDeskView('Liquidity')}}/>}
           {sideTab==='Scanner' &&           <section className="panel scanner">
             {!desk && <div className="panel-title"><div><h2>Market scanner</h2><p>{visibleRows.length} of {rows.length} streams</p></div><button onClick={()=>navigate('Watchlist')}>Edit watchlist</button></div>}
@@ -788,11 +795,16 @@ export function App() {
         <tbody>{results.walk_forward.map(result=><tr key={result.start}><td>{stamp(result.start)}</td><td>{stamp(result.end)}</td><td>{n(result.metrics.enabled.net_pnl)}</td><td>{n(result.metrics.disabled.net_pnl)}</td></tr>)}</tbody></table>
       </section>}
       </details>}
+      {pane==='Analyst Intelligence' && <Suspense fallback={<p>Loading analyst intelligence…</p>}><AnalystIntelligence request={api} openSettings={()=>navigate('FineAlgo Notifications')}/></Suspense>}
+      {pane==='Futures Margin' && <Suspense fallback={<p>Loading calculator…</p>}><FuturesMargin request={api}/></Suspense>}
       {pane==='Risk calculator' && <RiskCalculator request={api}/>}
 
       {['Overview','Engines','Positions','Portfolio overview','System health','Pending orders','Trade history','Signals','Rejected signals'].includes(pane) && <Suspense fallback={<p>Loading portfolios…</p>}><Portfolios request={api} view={pane} navigate={navigate}/></Suspense>}
       {pane==='Paper reset' && <Suspense fallback={<p>Loading reset…</p>}><PaperReset request={api}/></Suspense>}
-      {(pane==='Notifications' || pane==='Telegram') && <Suspense fallback={<p>Loading notification settings…</p>}><NotificationSettings request={api} tab={pane==='Telegram'?'telegram':'mac'} onTab={tab=>navigate(tab==='telegram'?'Telegram':'Notifications')}/></Suspense>}
+      {['Notifications','Telegram','FineAlgo Notifications'].includes(pane) && <Suspense fallback={<p>Loading notification settings…</p>}>
+        <NotificationSettings request={api} tab={pane==='FineAlgo Notifications'?'finealgo':pane==='Telegram'?'telegram':'mac'}
+          onTab={tab=>navigate({mac:'Notifications',telegram:'Telegram',finealgo:'FineAlgo Notifications'}[tab])}/>
+      </Suspense>}
       {pane==='Preferences' && <><button aria-pressed={advanced} onClick={()=>setAdvanced(!advanced)}>{advanced?'Hide advanced controls':'Show advanced controls'}</button><LiquidityPreferences symbols={state?.watchlist.symbols??[]}/></>}
       {pane==='Execution limits' && !advanced && <section className="panel settings"><h2>Execution limits</h2><p>Paper risk and execution assumptions are in Advanced mode.</p><button onClick={()=>setAdvanced(true)}>Show execution limits</button></section>}
       {pane==='Execution limits' && advanced && limits && <section className="panel settings additional"><h2>Paper execution limits</h2>

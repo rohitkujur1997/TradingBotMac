@@ -1,7 +1,10 @@
+import {channelPrice,timestampToLogical} from './features/structure/chartCoordinates'
+import type {Scenario,StructuralChannel,StructuralZone} from './features/structure/StructuralAnalysis'
 import type {IPrimitivePaneRenderer,IPrimitivePaneView,ISeriesPrimitive,Logical,SeriesAttachedParameter} from 'lightweight-charts'
 
 type Level=[number,number]
-export type LiquidityLayer='book'|'liquidations'|'structure'
+export type LiquidityLayer='book'|'liquidations'|'structure'|'channels'|'zones'|'alternatives'|'anchors'|'scenarios'|'scenarioAlternatives'|'scenarioLevels'
+export type StructuralGeometry={channels:StructuralChannel[];alternatives?:StructuralChannel[];zones:StructuralZone[];scenarios?:Scenario[];price?:number|null}
 export type DepthSnapshot={
   status:string; mark?:number|null; updated?:number|null; bid_share:number|null
   walls:{bids?:Level;asks?:Level}
@@ -15,11 +18,25 @@ export const layerColors={
   book:'#4bd4eb',
   liquidations:'#f3a958',
   structure:'#a888ff',
+  channels:'#4c8dff',
+  zones:'#77bdb1',
+  alternatives:'#929aa5',
+  anchors:'#c4abf8',
+  scenarios:'#d8ae65',
+  scenarioAlternatives:'#929aa5',
+  scenarioLevels:'#d8ae65',
 }
 export const liquidityLabels={
   book:'Order-book heatmap',
   liquidations:'Estimated liquidations',
-  structure:'Market structure',
+  structure:'Swing levels / sweeps',
+  channels:'Parallel channels',
+  zones:'Support / resistance zones',
+  alternatives:'Alternative channels',
+  anchors:'Swing anchors',
+  scenarios:'Scenario arrows',
+  scenarioAlternatives:'Alternative scenario',
+  scenarioLevels:'Scenario risk / reward',
 }
 
 export function nearbyLiquidations(book:DepthSnapshot|null) {
@@ -71,6 +88,12 @@ export class ChartLiquidity implements ISeriesPrimitive {
   private attachment?:SeriesAttachedParameter
   private book:DepthSnapshot|null=null
   private zones:StructureZone[]=[]
+  private channels:StructuralChannel[]=[]
+  private structuralZones:StructuralZone[]=[]
+  private scenarios:Scenario[]=[]
+  private scenarioPrice:number|null=null
+  private showAnchors=false
+  private showScenarioLevels=false
   private bars:readonly {start:number}[]=[]
   private interval=0
   private fit=false
@@ -144,6 +167,102 @@ export class ChartLiquidity implements ISeriesPrimitive {
       }
       context.restore()
     }
+    if(last!=null){
+      const coordinate=(stamp:number)=>{
+        const index=timestampToLogical(this.bars,this.interval,stamp)
+        return index==null?null:first+index*half*2
+      }
+      const segment=(start:number,end:number,from:number,to:number)=>{
+        const left=coordinate(start),right=coordinate(end),top=y(from),bottom=y(to)
+        if(left==null||right==null||top==null||bottom==null||right<=left||left>width||right<0)return
+        context.beginPath();context.moveTo(left,top);context.lineTo(right,bottom);context.stroke()
+      }
+      for(const channel of this.channels){
+        const asOf=channel.as_of??channel.projected_at-12*channel.interval
+        const end=channel.invalidated_at??asOf
+        context.save()
+        context.strokeStyle=channel.kind==='major'?'#4c8dff':'#a888ff'
+        context.lineWidth=1.5
+        for(const fraction of [0,.5,1]){
+          const value=(stamp:number)=>channelPrice(channel,stamp,fraction)
+          context.setLineDash(fraction===.5?[5,4]:[])
+          context.globalAlpha=.55
+          segment(channel.start,Math.min(channel.confirmed,end),value(channel.start),value(Math.min(channel.confirmed,end)))
+          context.globalAlpha=channel.invalidated_at==null?.95:.45
+          segment(channel.confirmed,end,value(channel.confirmed),value(end))
+          if(channel.invalidated_at==null){
+            context.globalAlpha=.65
+            context.setLineDash(fraction===.5?[2,5]:[7,5])
+            segment(asOf,channel.projected_at,value(asOf),value(channel.projected_at))
+          }
+        }
+        if(this.showAnchors){
+          context.globalAlpha=.9
+          context.fillStyle=context.strokeStyle
+          for(const anchor of Object.values(channel.anchors??{}).flat()){
+            const left=coordinate(anchor.start),top=y(anchor.price)
+            if(left==null||top==null)continue
+            context.beginPath();context.arc(left,top,2.5,0,Math.PI*2);context.fill()
+          }
+        }
+        context.restore()
+      }
+      this.scenarios.forEach((scenario,index)=>{
+        const origin=scenario.origin_price??this.scenarioPrice
+        if(origin==null||!scenario.horizon||scenario.horizon<=scenario.created)return
+        const step=(scenario.horizon-scenario.created)/3
+        const triggerAt=scenario.trigger_at??scenario.created+step
+        const points=scenario.waypoints??[
+          {time:scenario.created,value:origin},
+          {time:triggerAt,value:scenario.trigger},
+          ...(scenario.intermediate==null?[]:[{time:scenario.midpoint_at??scenario.created+2*step,value:scenario.intermediate}]),
+          {time:scenario.horizon,value:scenario.target},
+        ]
+        context.save()
+        context.lineWidth=1.5
+        context.strokeStyle=(scenario.role??(index===0?'primary':'alternative'))==='primary'?'#d8ae65':'#929aa5'
+        context.setLineDash([5,4])
+        if(this.showScenarioLevels){
+          const left=coordinate(triggerAt),right=coordinate(scenario.horizon)
+          const trigger=y(scenario.trigger),stop=y(scenario.invalidation),target=y(scenario.target)
+          if(left!=null&&right!=null&&trigger!=null&&stop!=null&&target!=null){
+            const zoneTop=y(scenario.decision_high??scenario.trigger)
+            const zoneBottom=y(scenario.decision_low??scenario.trigger)
+            if(zoneTop!=null&&zoneBottom!=null){
+              context.fillStyle='rgba(216,174,101,.18)'
+              context.fillRect(left,zoneTop,right-left,zoneBottom-zoneTop)
+            }
+            context.fillStyle='rgba(14,203,129,.11)'
+            context.fillRect(left,trigger,right-left,target-trigger)
+            context.fillStyle='rgba(246,70,93,.12)'
+            context.fillRect(left,trigger,right-left,stop-trigger)
+          }
+        }
+        points.slice(1).forEach(({time:end,value},leg)=>{
+          const {time:start,value:fromPrice}=points[leg]
+          segment(start,end,fromPrice,value)
+          const left=coordinate(start),right=coordinate(end),from=y(fromPrice),to=y(value)
+          if(left==null||right==null||from==null||to==null)return
+          const angle=Math.atan2(to-from,right-left)
+          context.save();context.setLineDash([])
+          context.beginPath()
+          context.moveTo(right-7*Math.cos(angle-.48),to-7*Math.sin(angle-.48))
+          context.lineTo(right,to)
+          context.lineTo(right-7*Math.cos(angle+.48),to-7*Math.sin(angle+.48))
+          context.stroke();context.restore()
+        })
+        context.restore()
+      })
+      for(const zone of this.structuralZones){
+        const start=coordinate(zone.created)
+        const high=y(zone.upper),low=y(zone.lower)
+        if(start==null||high==null||low==null||start>width)continue
+        context.save()
+        context.fillStyle=zone.side==='support'?'rgba(14,203,129,.15)':'rgba(246,70,93,.15)'
+        context.fillRect(start,high,Math.max(0,Math.min(width,last+half*12)-start),low-high)
+        context.restore()
+      }
+    }
   })}
   private readonly views:IPrimitivePaneView[]=[{zOrder:()=> 'bottom',renderer:()=>this.render}]
   attached(attachment:SeriesAttachedParameter){this.attachment=attachment}
@@ -155,10 +274,21 @@ export class ChartLiquidity implements ISeriesPrimitive {
     const prices=nearbyLiquidations(this.book).map(level=>level.price)
     return prices.length?{priceRange:{minValue:Math.min(...prices),maxValue:Math.max(...prices)}}:null
   }
-  update(book:DepthSnapshot|null, zones:StructureZone[], bars:readonly {start:number}[], interval:number, enabled:readonly LiquidityLayer[], fit:boolean){
+  update(book:DepthSnapshot|null, zones:StructureZone[], bars:readonly {start:number}[], interval:number, enabled:readonly LiquidityLayer[], fit:boolean, geometry?:StructuralGeometry){
     this.fit=fit
     this.book=book
     this.zones=enabled.includes('structure')?zones:[]
+    this.channels=[
+      ...(enabled.includes('channels')?geometry?.channels??[]:[]),
+      ...(enabled.includes('alternatives')?geometry?.alternatives??[]:[]),
+    ]
+    this.scenarios=(geometry?.scenarios??[]).filter((scenario,index)=>
+      (scenario.role??(index===0?'primary':'alternative'))==='alternative'?
+        enabled.includes('scenarioAlternatives'):enabled.includes('scenarios')||enabled.includes('scenarioLevels'))
+    this.scenarioPrice=geometry?.price??null
+    this.showAnchors=enabled.includes('anchors')
+    this.showScenarioLevels=enabled.includes('scenarioLevels')
+    this.structuralZones=enabled.includes('zones')?(geometry?.zones??[]).filter(zone=>zone.valid):[]
     this.bars=bars
     this.interval=interval
     this.bookColumns=enabled.includes('book')?groupSamples(book?.book??[],bars,interval,

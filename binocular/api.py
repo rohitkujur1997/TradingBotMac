@@ -15,7 +15,7 @@ from uuid import uuid4
 import sqlite3
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse, Response, StreamingResponse
 import httpx
@@ -36,13 +36,17 @@ from .gold_runtime import GoldRuntime, minutes
 from .gold_ny import NewYorkConfig
 from .gold_unified import GoldSignalFamily, GOLD_MAX_PAPER_LEVERAGE, SESSION_STRATEGY_FIELDS, SessionName, UnifiedGoldConfig, instrument_terms
 from .liquidity import LiquidityService, structure
+from .finealgo.api import router as finealgo_router
+from .finealgo.service import PERMISSION_SETTING, FineAlgo
 from .notifications import NotificationEvent, Notice, NotificationPreferences, NotificationService, paper_guard
 from .paper import Paper, Risk
 from .paper_reset import PaperReset
 from .sessions import IST
 from .portfolio import BINOCULAR, GOLD_ASIAN, GOLD_NY, GOLD_UNIFIED
 from .market_data import MARKET_INTERVALS, MarketDataHub, market_interval
-from .market_structure import summarize_structure
+from .structural_analysis import STRUCTURAL_INTERVALS
+from .scenario_service import StructureService, replay_scenarios
+from .channel_geometry import ChannelSettings
 from .macos_notifications import NativePreferences
 from .telegram_keychain import TelegramKeychain, valid_token
 from .telegram_transport import TelegramTransport
@@ -52,7 +56,7 @@ from .risk_quote import RiskQuote
 from .strategy import Config, DAY, Strategy
 from .supervision import AutomationSupervisor
 from .research import history as research_history
-from .research_api import router as research_router
+from .research_api import experiment_slot, router as research_router, run_cancellable
 
 
 class Watchlist(BaseModel):
@@ -470,7 +474,9 @@ async def lifespan(app):
         context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         async with (httpx.AsyncClient(timeout=10, verify=context) as client,
                     httpx.AsyncClient(timeout=httpx.Timeout(8, connect=4), verify=context,
-                                      trust_env=False) as telegram_client):
+                                      trust_env=False) as telegram_client,
+                    httpx.AsyncClient(timeout=httpx.Timeout(12, connect=5), verify=context,
+                                      trust_env=False) as finealgo_client):
             app.state.scanner = Scanner(PublicBingX(client), database.driver_connection, context)
             market_socket = MarketSocket(context)
             app.state.scanner.market_socket = market_socket
@@ -480,6 +486,24 @@ async def lifespan(app):
             app.state.gold = GoldRuntime(app.state.scanner, market_socket)
             app.state.ny = GoldRuntime(app.state.scanner, market_socket, NewYorkConfig)
             app.state.unified = GoldRuntime(app.state.scanner, market_socket, UnifiedGoldConfig)
+            runtime_scanner = app.state.scanner
+
+            def frozen_profile(symbol, stamp):
+                if symbol != GOLD_CONTRACT:
+                    return None
+                windows = app.state.unified.checkpoint.get("gold_sessions", {}).values()
+                eligible = [session for session in windows if session.get("valid") and session.get("levels")
+                            and session["window"]["freeze"] <= stamp < session["window"]["end"]]
+                if not eligible:
+                    return None
+                return max(eligible, key=lambda session: session["window"]["freeze"])["levels"]
+
+            async def scenario_history(symbol, interval, now, lookback):
+                return await structural_history(runtime_scanner, symbol, interval, now, lookback)
+
+            app.state.structure_service = StructureService(runtime_scanner.exchange, runtime_scanner.database,
+                                                           scenario_history, frozen_profile)
+            app.state.structure_service.task = asyncio.create_task(app.state.structure_service.run())
             app.state.scanner.unified_connection_reporter = app.state.unified
             app.state.gold_optimizer = GoldOptimization(app.state.unified)
             for legacy in (app.state.gold, app.state.ny):
@@ -490,6 +514,11 @@ async def lifespan(app):
             notifier = NotificationService(app.state.scanner, app.state.gold,
                                            TelegramTransport(telegram_client), TelegramKeychain(), ny=app.state.ny)
             app.state.notifier = notifier
+            finealgo = app.state.finealgo = FineAlgo(
+                runtime_scanner.database, finealgo_client, notifier,
+                authorized=os.getenv(PERMISSION_SETTING) == "granted")
+            notifier.finealgo = finealgo
+            finealgo.start()
             app.state.paper_reset = PaperReset(path, app.state.scanner, gold_workers, notifier)
             app.state.scanner.notice = notifier.publish
             app.state.gold.start()
@@ -509,8 +538,10 @@ async def lifespan(app):
             try:
                 yield
             finally:
+                await app.state.structure_service.close()
                 await app.state.gold_optimizer.close()
                 await automation.close()
+                await finealgo.close()
                 await notifier.close()
                 await app.state.gold.close()
                 await app.state.ny.close()
@@ -523,6 +554,7 @@ async def lifespan(app):
 
 app = FastAPI(title="BinocularTradingTerminal", lifespan=lifespan)
 app.include_router(research_router)
+app.include_router(finealgo_router)
 
 
 ORIGINS = ["http://127.0.0.1:1420", "tauri://localhost", "http://tauri.localhost"]
@@ -1560,29 +1592,70 @@ async def liquidity(symbol: str, minutes: int = 0, latest: bool = False):
     return app.state.liquidity.watch(symbol).snapshot(min(10080, max(0, minutes)), latest_only=latest)
 
 
-@app.get("/api/liquidity/{symbol}/{interval}/structure")
-async def liquidity_structure(symbol: str, interval: str):
-    service = scanner()
-    if symbol not in service.watchlist.symbols or interval not in INTERVALS:
-        raise HTTPException(404, "Unknown watchlist contract or timeframe")
-    cached = service.data.get((symbol, interval))
-    if cached and cached["series"]:
-        candles = [Candle(**{key: row[key] for key in Candle.__dataclass_fields__})
-                   for row in cached["series"][-150:]]
+async def structural_history(service, symbol, interval, now, lookback):
+    width = INTERVALS[interval]
+    cutoff = now // width * width
+    cached = service.data.get((symbol, interval), {}).get("series", [])
+    if len(cached) >= lookback and cached[-1]["start"] + width == cutoff:
+        return [Candle(**{key: row[key] for key in Candle.__dataclass_fields__}) for row in cached[-lookback:]]
+    native = native_interval(interval)
+    # Request enough native observations to fill the display timeframe.
+    rows = await service.exchange.candles(symbol, native, limit=min(1440, lookback * width // INTERVALS[native]),
+                                         endTime=cutoff - 1)
+    return aggregate(rows, width, cutoff)[-lookback:]
+
+
+def structural_settings(major: int = Query(480, ge=100, le=720),
+                        minor: int = Query(120, ge=40, le=240),
+                        major_prominence: float = Query(1.2, ge=.25, le=6),
+                        minor_prominence: float = Query(.65, ge=.15, le=4),
+                        projection: int = Query(24, ge=4, le=60)):
+    return ChannelSettings(major, minor, major_prominence, minor_prominence, projection)
+
+
+def structural_strategy_comparison(symbol, interval, now, scenarios):
+    confirmed = {item["direction"] for item in scenarios if item["state"] == "Confirmed"}
+    if not confirmed:
+        return "No confirmed structural signal on this timeframe"
+    if symbol == GOLD_CONTRACT:
+        sessions = app.state.unified.checkpoint.get("gold_sessions", {}).values()
+        directions = {pending["side"] for item in sessions if (pending := item.get("pending"))
+                      and pending.get("expires", 0) >= now}
     else:
-        try:
-            candles, _ = await service.history(symbol, interval)
-        except (ValueError, KeyError, TypeError, httpx.HTTPError):
-            raise HTTPException(502, "Could not load BingX candle history") from None
-    candles = candles[-150:]
+        active = scanner().data.get((symbol, interval), {}).get("active")
+        directions = ({active["side"]} if active and
+                      0 <= now-active["time"] <= 2 * INTERVALS[interval] else set())
+    if not directions:
+        return "Structural confirmation only; no fresh existing strategy candidate to compare"
+    if len(confirmed | directions) > 1:
+        return "Structural confirmation and an existing strategy candidate disagree; analysis only"
+    return "Structural confirmation and the existing strategy candidate agree; analysis only"
+
+
+@app.get("/api/liquidity/{symbol}/{interval}/structure")
+async def liquidity_structure(symbol: str, interval: str, strength: int = Query(3, ge=1, le=12),
+                              settings: ChannelSettings = Depends(structural_settings)):
+    service = scanner()
+    if symbol not in {*service.watchlist.symbols, GOLD_CONTRACT} or interval not in INTERVALS:
+        raise HTTPException(404, "Unknown watchlist contract or timeframe")
+    try:
+        now = await service.exchange.time()
+        history, analysis = await app.state.structure_service.snapshot(symbol, interval, now, strength, settings)
+    except (ValueError, KeyError, TypeError, httpx.HTTPError):
+        raise HTTPException(502, "Could not load BingX candle history") from None
+    analysis["strategy_comparison"] = structural_strategy_comparison(symbol, interval, now, analysis["scenarios"])
+    candles = history[-150:]
     metadata = service.liquidity_metadata.get(symbol)
     if not metadata or monotonic()-metadata[0] >= 60:
-        interest, funding = await asyncio.gather(
+        interest, funding, contracts = await asyncio.gather(
             service.exchange.get("/openApi/swap/v2/quote/openInterest", symbol=symbol),
             service.exchange.get("/openApi/swap/v2/quote/premiumIndex", symbol=symbol),
+            service.exchange.contracts(),
             return_exceptions=True,
         )
+        contract = next((row for row in contracts if row.get("symbol") == symbol), {}) if isinstance(contracts, list) else {}
         metadata = monotonic(), dict(
+            price_precision=contract.get("pricePrecision"),
             open_interest=interest.get("openInterest") if isinstance(interest, dict) else None,
             funding=funding.get("lastFundingRate") if isinstance(funding, dict) else None,
         )
@@ -1590,7 +1663,72 @@ async def liquidity_structure(symbol: str, interval: str):
     anchor = candles[-1].end if candles else 0
     previous = service.daily_ranges.get(symbol, {}).get(anchor // DAY - 1)
     return dict(candles=[asdict(bar) for bar in candles], zones=structure(candles),
-                metadata=metadata[1], previous_day=previous, analysis=summarize_structure(candles))
+                metadata=metadata[1], previous_day=previous, analysis=analysis)
+
+
+@app.get("/api/structural-analysis/{symbol}")
+async def structural_analysis(symbol: str, strength: int = Query(3, ge=1, le=12),
+                              settings: ChannelSettings = Depends(structural_settings)):
+    service = scanner()
+    if symbol not in {*service.watchlist.symbols, GOLD_CONTRACT}:
+        raise HTTPException(404, "Unknown structural analysis instrument")
+    try:
+        now = await service.exchange.time()
+    except (ValueError, httpx.HTTPError) as error:
+        raise HTTPException(502, "Exchange clock unavailable") from error
+
+    async def frame(interval):
+        width = INTERVALS[interval]
+        try:
+            rows, result = await app.state.structure_service.snapshot(symbol, interval, now, strength, settings)
+        except (ValueError, KeyError, TypeError, httpx.HTTPError):
+            return dict(interval=interval, error="Exchange candle history unavailable")
+        result["strategy_comparison"] = structural_strategy_comparison(symbol, interval, now, result["scenarios"])
+        return dict(interval=interval, **result, stale=not rows or now - rows[-1].end >= 2 * width)
+
+    frames = await asyncio.gather(*(frame(interval) for interval in STRUCTURAL_INTERVALS))
+    higher = [item for item in frames if item["interval"] in ("1h", "4h", "1d") and not item.get("stale", True)]
+    lower = [item for item in frames if item["interval"] in ("1m", "5m", "15m", "30m") and not item.get("stale", True)]
+    high_votes = sum(item.get("trend", 0) for item in higher)
+    low_votes = sum(item.get("trend", 0) for item in lower)
+    direction = lambda value: "bullish" if value > 0 else "bearish" if value < 0 else "balanced"
+    if not higher or not lower:
+        agreement = "Insufficient fresh multi-timeframe coverage"
+    elif high_votes * low_votes < 0:
+        agreement = "Lower timeframes oppose higher-timeframe bias; countertrend correction is possible"
+    elif high_votes * low_votes > 0:
+        agreement = "Lower and higher timeframe groups show directional agreement"
+    else:
+        agreement = "At least one timeframe group is neutral"
+    return dict(symbol=symbol, exchange_time=now, frames=frames,
+                context=dict(higher=direction(high_votes), lower=direction(low_votes), explanation=agreement))
+
+
+@app.get("/api/structural-scenarios/{symbol}/{interval}")
+async def structural_scenario_history(symbol: str, interval: str):
+    if symbol not in {*scanner().watchlist.symbols, GOLD_CONTRACT} or interval not in INTERVALS:
+        raise HTTPException(404, "Unknown structural analysis instrument or timeframe")
+    return app.state.structure_service.journal.snapshot(symbol, interval, history=True)
+
+
+@app.get("/api/structural-scenarios/{symbol}/{interval}/replay")
+async def structural_scenario_replay(request: Request, symbol: str, interval: str,
+                                     bars: int = Query(96, ge=24, le=120),
+                                     strength: int = Query(3, ge=1, le=12),
+                                     settings: ChannelSettings = Depends(structural_settings)):
+    service = scanner()
+    if symbol not in {*service.watchlist.symbols, GOLD_CONTRACT} or interval not in INTERVALS:
+        raise HTTPException(404, "Unknown structural analysis instrument or timeframe")
+    if experiment_slot.locked():
+        raise HTTPException(429, "A research task is already running")
+    async with experiment_slot:
+        try:
+            now = await service.exchange.time()
+            history = await structural_history(service, symbol, interval, now,
+                                               max(settings.major_lookback, settings.minor_lookback) + bars)
+            return await run_cancellable(request, replay_scenarios, symbol, interval, history, strength, settings, bars)
+        except (ValueError, KeyError, TypeError, httpx.HTTPError) as error:
+            raise HTTPException(422, f"Structural replay unavailable: {type(error).__name__}") from error
 
 
 @app.get("/api/market-history/{symbol}/{interval}")
@@ -1709,6 +1847,27 @@ async def risk(settings: Risk):
     s.save("risk", json.dumps(asdict(settings)))
     s.paper.risk = settings
     return await state()
+
+
+@app.post("/api/futures-margin/context/{symbol}")
+async def futures_margin_context(symbol: str):
+    from decimal import InvalidOperation
+
+    from .futures_margin import read_margin_context
+
+    s = scanner()
+    try:
+        contracts = await s.exchange.contracts()
+        if not symbol.endswith("-USDT") or not any(row["symbol"] == symbol for row in contracts):
+            raise HTTPException(404, "BingX did not list this USDT futures contract.")
+        reader = AccountReader(s.exchange.client, s.exchange.time, await keychain_credentials())
+        return await read_margin_context(reader, symbol, contracts)
+    except KeychainCredentialError as error:
+        raise HTTPException(409, str(error)) from None
+    except TimeoutError:
+        raise HTTPException(504, "macOS Keychain did not respond.") from None
+    except (ValueError, OSError, KeyError, TypeError, InvalidOperation, httpx.HTTPError):
+        raise HTTPException(502, "BingX account data is unavailable or the account is outside single-asset USDT mode.") from None
 
 
 @app.post("/api/account/read")

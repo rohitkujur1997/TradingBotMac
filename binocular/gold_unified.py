@@ -16,6 +16,7 @@ from .entry import entry_economics
 from .gold import MINUTE, GoldConfig, volume_profile
 from .portfolio import GOLD_UNIFIED
 from .market_structure import update_structure
+from .structural_analysis import analyze_structure, channel_reversal
 
 DAY = 1440 * MINUTE
 GOLD_MAX_PAPER_LEVERAGE = 75
@@ -99,8 +100,9 @@ class SessionWindow(BaseModel):
 
 
 GoldSignalFamily = Literal["both", "breakout", "reversal", "structure_breakout",
-                           "structure_reversal", "liquidity_sweep", "hybrid"]
-STRUCTURE_FAMILIES = ("structure_breakout", "structure_reversal", "liquidity_sweep", "hybrid")
+                           "structure_reversal", "liquidity_sweep", "hybrid", "channel_reversal", "channel_profile_reversal"]
+CHANNEL_FAMILIES = ("channel_reversal", "channel_profile_reversal")
+STRUCTURE_FAMILIES = ("structure_breakout", "structure_reversal", "liquidity_sweep", "hybrid", *CHANNEL_FAMILIES)
 SessionName = Literal["Sydney", "Tokyo", "London", "New York"]
 SESSION_STRATEGY_FIELDS = ("signal_family", "pivot_strength", "confirmation_minutes", "atr_period", "atr_buffer",
                            "target_r", "bins", "value_area", "profile_mode", "partial_fraction",
@@ -227,6 +229,7 @@ class UnifiedGoldConfig(GoldConfig):
         if not contiguous:
             recent.clear()
             state.pop("market_structure", None)
+            state.pop("structural_channel_bars", None)
             events.extend(dict(kind="Profile invalidated", session_id=key, window=session.get("window"),
                                reason="Missing candles")
                           for key, session in book.items() if session.get("valid"))
@@ -236,6 +239,24 @@ class UnifiedGoldConfig(GoldConfig):
         del recent[:-60]
         structure_modes = {strategy.pivot_strength for strategy in (self, *self.session_configurations.values())
                            if strategy.signal_family in STRUCTURE_FAMILIES}
+        channel_modes = {strategy.pivot_strength for strategy in (self, *self.session_configurations.values())
+                         if strategy.signal_family in CHANNEL_FAMILIES}
+        channel_setups = {}
+        if not channel_modes:
+            state.pop("structural_channel_bars", None)
+        elif candle.end % (15 * MINUTE) == 0 and len(recent) >= 15:
+            completed = aggregate([Candle(**row) for row in recent[-15:]], 15 * MINUTE, candle.end)
+            if completed:
+                primary = completed[-1]
+                history = state.setdefault("structural_channel_bars", [])
+                if history and history[-1]["start"] + primary.interval != primary.start:
+                    history.clear()
+                if len(history) >= 24:
+                    bars = [Candle(**row) for row in history]
+                    for strength in channel_modes:
+                        channel_setups[strength] = channel_reversal(analyze_structure(bars, strength, legacy_execution=True), primary)
+                history.append(asdict(primary))
+                del history[:-120]
         structure = {}
         if not structure_modes:
             state.pop("market_structure", None)
@@ -332,9 +353,13 @@ class UnifiedGoldConfig(GoldConfig):
             if candle.start >= window["freeze"] and session["levels"] and candle.end < window["end"]:
                 pending = session.get("pending")
                 ranges = state["ranges"][-strategy.atr_period:]
-                signal = (strategy.confirm(session, recent, candle, ranges, structure.get(strategy.pivot_strength))
-                          if strategy.signal_family in STRUCTURE_FAMILIES else
-                          strategy.confirm(session, recent, candle, ranges))
+                if strategy.signal_family in CHANNEL_FAMILIES:
+                    signal = strategy.confirm(session, recent, candle, ranges,
+                                              channel_setup=channel_setups.get(strategy.pivot_strength))
+                elif strategy.signal_family in STRUCTURE_FAMILIES:
+                    signal = strategy.confirm(session, recent, candle, ranges, structure.get(strategy.pivot_strength))
+                else:
+                    signal = strategy.confirm(session, recent, candle, ranges)
                 next_pending = session.get("pending")
                 trace = dict(session_id=key, session_name=name, configuration_revision=strategy.configuration_revision,
                              execution_eligible=self.session_execution_enabled(name))
@@ -348,7 +373,9 @@ class UnifiedGoldConfig(GoldConfig):
                     next_pending["signal_id"] = signal_id
                     next_pending["configuration_revision"] = strategy.configuration_revision
                     events.append(dict(kind="Candidate", **trace, signal_id=signal_id,
-                                       price=candle.close, side=next_pending["side"], family=next_pending["family"]))
+                                       price=candle.close, side=next_pending["side"], family=next_pending["family"],
+                                       **({"structural_evidence": next_pending["structural_evidence"]}
+                                          if "structural_evidence" in next_pending else {})))
                 if pending and next_pending is not pending and not signal:
                     events.append(dict(kind="Expired", **trace, signal_id=pending.get("signal_id"), price=candle.close,
                                        side=pending["side"], family=pending["family"],
@@ -388,7 +415,7 @@ class UnifiedGoldConfig(GoldConfig):
                            price=candle.close, **candidate) for candidate in candidates if candidate is not chosen)
         return events, chosen
 
-    def confirm(self, session, recent, candle, ranges, structure=None):
+    def confirm(self, session, recent, candle, ranges, structure=None, *, channel_setup=None):
         if len(ranges) < self.atr_period:
             return None
         atr = sum(ranges) / len(ranges)
@@ -400,7 +427,11 @@ class UnifiedGoldConfig(GoldConfig):
             side, boundary, family = pending["side"], pending["boundary"], pending["family"]
             continued = side * (candle.close - pending["close"]) > 0
             within_value = val < candle.close < vah
-            valid_location = within_value if family == "reversal" else side * (candle.close - boundary) > 0
+            valid_location = side * (candle.close - boundary) > 0
+            if family == "reversal":
+                valid_location = within_value
+            elif family == "channel_profile_reversal":
+                valid_location = valid_location and within_value
             if candle.end != pending["expires"] or len(recent) < self.confirmation_minutes or not continued or not valid_location:
                 pending.update(reason_code="FOLLOW_THROUGH_FAILED", reason="Follow-through close did not confirm the setup",
                                diagnostics=dict(signal_price=pending["close"], confirmation_close=candle.close,
@@ -421,7 +452,10 @@ class UnifiedGoldConfig(GoldConfig):
                                    reason="Structural target does not offer reward from the confirmation close",
                                    diagnostics=diagnostics)
                 else:
-                    return dict(side=side, stop=stop, target=target, family=family, boundary=boundary)
+                    signal = dict(side=side, stop=stop, target=target, family=family, boundary=boundary)
+                    if pending.get("structural_evidence"):
+                        signal["structural_evidence"] = pending["structural_evidence"]
+                    return signal
         if candle.end % (15 * MINUTE) or len(recent) < 15:
             return None
         bars = aggregate([Candle(**bar) for bar in recent[-15:]], 15 * MINUTE, candle.end)
@@ -432,6 +466,18 @@ class UnifiedGoldConfig(GoldConfig):
         prior = session["accepted"]
         session["accepted"] = outside
         swept_high, swept_low = primary.high > vah, primary.low < val
+        if self.signal_family in CHANNEL_FAMILIES:
+            if not channel_setup:
+                return None
+            side = channel_setup["side"]
+            if self.signal_family == "channel_profile_reversal":
+                reclaimed = (primary.low <= val < primary.close < vah if side == 1
+                             else primary.high >= vah > primary.close > val)
+                if not reclaimed:
+                    return None
+            session["pending"] = dict(channel_setup, family=self.signal_family, close=primary.close,
+                                      expires=candle.end + self.confirmation_minutes * MINUTE)
+            return None
         if self.signal_family in STRUCTURE_FAMILIES:
             events, regime = structure or ([], 0)
             kind = {"structure_breakout": "BOS", "structure_reversal": "CHoCH",

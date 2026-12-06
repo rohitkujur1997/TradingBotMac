@@ -1,3 +1,7 @@
+import {focusScenarioHorizon} from './features/structure/chartCoordinates'
+import {useStructuralFit} from './features/structure/fitSettings'
+import {ChartLiquidity,liquidityLabels,type StructuralGeometry,type LiquidityLayer} from './ChartLiquidity'
+import {usePreference} from './app/AppShell'
 import {TradingWorkspace} from './layouts/TradingWorkspace'
 import {MarketHeader} from './layouts/MarketHeader'
 import {DrawingTools} from './ChartDrawings'
@@ -64,7 +68,7 @@ function chartAppearance(host:HTMLElement) {
   }
 }
 
-export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,loadOlder,highlighted,overview,performance,sessionPanel}:{rows:HistoricalCandle[];run:VisualRun;market:string;cutoff:number;summary:Record<string,string>;initialEquity:number;loadOlder?:(before:number)=>Promise<void>;highlighted?:string;overview?:ReactNode;performance?:ReactNode;sessionPanel?:ReactNode}) {
+export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,loadOlder,highlighted,overview,performance,sessionPanel,loadStructure}:{rows:HistoricalCandle[];run:VisualRun;market:string;cutoff:number;summary:Record<string,string>;initialEquity:number;loadOlder?:(before:number)=>Promise<void>;highlighted?:string;overview?:ReactNode;performance?:ReactNode;sessionPanel?:ReactNode;loadStructure?:(symbol:string,interval:string,query:string,signal:AbortSignal)=>Promise<{analysis:StructuralGeometry}>}) {
   const host=useRef<HTMLDivElement>(null)
   const shades=useRef<HTMLDivElement>(null)
   const equityHost=useRef<HTMLDivElement>(null)
@@ -79,6 +83,29 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
   const [width,setWidth]=useState(rows.length>2000?15*minute:minute)
   const liveInterval=({1:'1m',3:'3m',5:'5m',10:'10m',15:'15m',30:'30m',45:'45m',60:'1h',120:'2h',240:'4h',360:'6h',720:'12h',1440:'1d',10080:'1w'} as Record<number,string>)[width/minute]
   const liveMarket=useLiveMarket(live?market:undefined,liveInterval)
+  const geometryOverlay=useRef<ChartLiquidity|null>(null)
+  const [geometryLayers,setGeometryLayers]=usePreference<LiquidityLayer[]>('binocular.gold.structural_layers',[])
+  const [geometry,setGeometry]=useState<{key:string;data:StructuralGeometry}>()
+  const [geometryError,setGeometryError]=useState(false)
+  const {query:geometryQuery}=useStructuralFit()
+  const geometryKey=`${market}/${liveInterval}?${geometryQuery}`
+  useEffect(()=>{
+    if(!live||!loadStructure||!liveInterval||liveInterval==='1w'||!geometryLayers.length)return
+    const controller=new AbortController()
+    let timer:number
+    setGeometryError(false)
+    async function refresh(){
+      try{
+        const result=await loadStructure!(market,liveInterval,geometryQuery,controller.signal)
+        if(!controller.signal.aborted){setGeometry({key:geometryKey,data:result.analysis});setGeometryError(false)}
+      }catch{
+        if(!controller.signal.aborted){setGeometry(undefined);setGeometryError(true)}
+      }
+      if(!controller.signal.aborted)timer=window.setTimeout(refresh,30_000)
+    }
+    void refresh()
+    return ()=>{controller.abort();window.clearTimeout(timer)}
+  },[live,loadStructure,liveInterval,geometryKey,geometryQuery,market,geometryLayers.length])
   const [exchangeHistory,setExchangeHistory]=useState<{key:string; rows:HistoricalCandle[]}>()
   const historyKey=`${market}/${liveInterval}`
   const liveBucket=liveMarket?.preview?.start
@@ -213,6 +240,9 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
     chart.current=instance
     const candleSeries=addCandles(instance,{precision:2})
     drawingSeries.current=candleSeries
+    const geometryPrimitive=new ChartLiquidity()
+    geometryOverlay.current=geometryPrimitive
+    candleSeries.attachPrimitive(geometryPrimitive)
     const volume=addVolume(instance)
     const markers=createSeriesMarkers(candleSeries,[])
     let current:HistoricalEvent[]=[]
@@ -260,6 +290,10 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
     const preview=liveConnected&&!liveMarket?.stale?liveMarket?.preview:null
     series.current?.preview(preview?.interval===width&&preview.start>(bars.at(-1)?.start??-1)?preview:null)
   },[liveConnected,liveMarket?.stale,liveMarket?.preview,bars,visible,showSignals,showRejected,overlay.execution,width])
+  useEffect(()=>{
+    geometryOverlay.current?.update(null,[],bars,width,geometryLayers,false,
+      geometry?.key===geometryKey?geometry.data:undefined)
+  },[bars,width,geometry,geometryKey,geometryLayers])
   useEffect(()=>{chart.current?.timeScale().fitContent()},[width,mode,!!rows.length])
   useEffect(()=>{
     const scale=chart.current?.timeScale()
@@ -414,6 +448,15 @@ export function GoldTradingChart({rows,run,market,cutoff,summary,initialEquity,l
     {live&&<DrawingTools key={historyKey} chart={chart} series={drawingSeries} storageKey={historyKey} ready={!!bars.length}/>}
     {historyError&&<p role="alert">{historyError}</p>}
     <div className="actions replay-toolbar">
+      {live&&loadStructure&&liveInterval!=='1w'&&(['channels','zones','alternatives','anchors','scenarios','scenarioAlternatives','scenarioLevels'] as const).map(layer=><label key={layer}>
+        <input type="checkbox" checked={geometryLayers.includes(layer)} onChange={()=>setGeometryLayers(previous=>
+          previous.includes(layer)?previous.filter(item=>item!==layer):[...previous,layer])}/>
+        {liquidityLabels[layer]}
+      </label>)}
+      {geometry?.key===geometryKey&&geometry.data.scenarios?.some(plan=>plan.horizon)&&
+        <button onClick={()=>focusScenarioHorizon(chart.current,bars,width,
+          Math.max(...(geometry.data.scenarios??[]).map(plan=>plan.horizon??0)))}>Focus scenarios</button>}
+      {live&&geometryError&&geometryLayers.length>0&&liveInterval!=='1w'&&<span role="status">Structural overlays unavailable</span>}
       <label><input type="checkbox" checked={analysis} onChange={event=>setAnalysis(event.target.checked)}/>Analysis periods</label>
       {Object.keys(color).map(name=><label key={name}><input type="checkbox" checked={sessions.includes(name)}
         onChange={()=>setSessions(current=>current.includes(name)?current.filter(value=>value!==name):[...current,name])}/><span style={{color:color[name]}}>{name}</span></label>)}

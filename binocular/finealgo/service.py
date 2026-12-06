@@ -1,0 +1,387 @@
+"""Independent FineAlgo polling and notification orchestration."""
+import asyncio
+from contextlib import suppress
+from email.utils import parsedate_to_datetime
+import logging
+import json
+import sqlite3
+from time import time
+
+import httpx
+
+from .domain import EVENT_SETTINGS, public_scan, score
+from .reports import LABELS, alert, h, ist, report, split_report
+from .store import Store
+
+URL = "https://finealgo.com/api/engine"
+MAX_BODY = 512_000
+MIN_REQUEST_INTERVAL = 30
+PERMISSION_SETTING = "BINOCULAR_FINEALGO_PROVIDER_PERMISSION"
+POLICY_REASON = f"Binocular stopped polling before the HTTP request because {PERMISSION_SETTING}=granted is not configured."
+LOG = logging.getLogger(__name__)
+
+
+class ProviderError(ValueError):
+    def __init__(self, message, retry=0, blocked=False, code="provider_unavailable"):
+        super().__init__(message)
+        self.retry = retry
+        self.blocked = blocked
+        self.code = code
+
+
+async def fetch_public(client, now, on_response=None):
+    try:
+        async with client.stream("GET", URL, headers={"Accept": "application/json"}, follow_redirects=False) as response:
+            content_type = response.headers.get("content-type")
+            if on_response is not None:
+                on_response(response.status_code, content_type[:160] if content_type else None)
+            if response.status_code == 429 or (response.status_code == 503 and "Retry-After" in response.headers):
+                hint = response.headers.get("Retry-After", "0")
+                try:
+                    retry = int(hint) if hint.isascii() and hint.isdigit() and len(hint) <= 12 else (
+                        int(parsedate_to_datetime(hint).timestamp()) - now)
+                except (ValueError, TypeError, OverflowError):
+                    retry = 0
+                raise ProviderError("FineAlgo asked the app to retry later.", retry, code="provider_rate_limited")
+            if response.status_code in (401, 403, 451) or response.is_redirect:
+                raise ProviderError(f"FineAlgo denied access (HTTP {response.status_code}). Automatic requests stopped.",
+                                    blocked=True, code="provider_access_denied")
+            if response.status_code != 200:
+                raise ProviderError(f"FineAlgo returned HTTP {response.status_code}.")
+            if not content_type or "application/json" not in content_type.lower():
+                raise ProviderError("FineAlgo did not return a JSON snapshot.", code="invalid_response")
+            body = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=16_384):
+                body.extend(chunk)
+                if len(body) > MAX_BODY:
+                    raise ProviderError("FineAlgo response exceeds the snapshot size limit.", code="invalid_response")
+        return body
+    except httpx.HTTPError as error:
+        raise ProviderError(f"FineAlgo transport failed ({type(error).__name__}).") from None
+    finally:
+        client.cookies.clear()
+
+
+class FineAlgo:
+    def __init__(self, db, client, notifier, *, authorized=False, clock=time):
+        self.store = Store(db)
+        self.client = client
+        self.notifier = notifier
+        self.authorized = authorized
+        self.clock = clock
+        self.task = None
+        self.wake = asyncio.Event()
+        self.poll_lock = asyncio.Lock()
+        self.storage_error = False
+        self.generation = 0
+
+    def start(self):
+        if self.task is None or self.task.done():
+            self.task = asyncio.create_task(self.run())
+
+    async def close(self):
+        if self.task:
+            self.task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.task
+            self.task = None
+
+    def settings(self):
+        return dict(preferences=self.store.preferences().model_dump(), universe=self.store.universe(),
+                    live_authorized=self.authorized, muted_until=self.store.read("muted_until", 0))
+
+    def configure(self, preferences):
+        with self.store.db:
+            previous = self.store.preferences()
+            self.store.write("preferences", preferences.model_dump())
+            if not preferences.enabled or not preferences.reports:
+                self.cancel("finealgo_report")
+            if not preferences.enabled or not preferences.events:
+                self.cancel("finealgo_event")
+            if self.authorized and preferences.enabled and not previous.enabled:
+                state = self.store.read("provider", {})
+                state["blocked"] = False
+                # Preserve a server-provided retry deadline, even across setting changes.
+                state["due"] = self.earliest_request(state)
+                self.store.write("provider", state)
+        if previous.enabled != preferences.enabled:
+            self.generation += 1
+        self.wake.set()
+        return self.settings()
+
+    @staticmethod
+    def earliest_request(state):
+        return max(state.get("retry_until", 0), state.get("request_started", 0) + MIN_REQUEST_INTERVAL)
+
+    def control(self, action):
+        if action in {"start", "refresh"} and not self.authorized:
+            raise ProviderError(POLICY_REASON, blocked=True, code="provider_policy")
+        if action in {"start", "stop"}:
+            self.configure(self.store.preferences().model_copy(update={"enabled": action == "start"}))
+        elif action == "refresh":
+            state = self.store.read("provider", {})
+            if not self.store.preferences().enabled:
+                raise ProviderError("Start monitoring before requesting a refresh.", code="monitoring_disabled")
+            if state.get("blocked"):
+                raise ProviderError(state["reason"], blocked=True, code="provider_access_denied")
+            if self.poll_lock.locked():
+                return self.status()
+            due = self.earliest_request(state)
+            if state.get("status") == "unavailable":
+                due = max(due, state.get("due", 0))
+            with self.store.db:
+                self.store.write("provider", dict(state, due=due))
+            self.wake.set()
+        return self.status()
+
+    def status(self):
+        state = self.store.read("provider", {})
+        prefs = self.store.preferences()
+        worker = self.task is not None and not self.task.done()
+        fetching = self.poll_lock.locked()
+        result = dict(state, enabled=prefs.enabled, authorized=self.authorized,
+                      muted_until=self.store.read("muted_until", 0), fetching=fetching, worker_running=worker)
+        if not self.authorized:
+            result.update(code="provider_policy", reason=POLICY_REASON)
+        elif self.storage_error:
+            result.update(code="database_error", reason="FineAlgo could not write to the local database. The worker will retry.")
+        elif not prefs.enabled:
+            result.update(code="monitoring_disabled", reason="External monitoring is disabled in FineAlgo notification settings.")
+        request = self.store.read("last_http_request")
+        last_requested = request["started"] if request else state.get("request_started")
+        if not worker:
+            worker_state = "stopped"
+        elif fetching:
+            worker_state = "requesting"
+        elif not self.authorized or state.get("blocked"):
+            worker_state = "waiting_for_authorization"
+        elif not prefs.enabled:
+            worker_state = "disabled"
+        elif state.get("status") == "unavailable" or self.storage_error:
+            worker_state = "retrying"
+        else:
+            worker_state = "waiting_for_scan"
+        result["diagnostics"] = dict(
+            request_url=URL, request_method="GET", last_requested=last_requested,
+            http_status=request["status"] if request else None,
+            content_type=request["content_type"] if request else None,
+            permission_setting=PERMISSION_SETTING, permission_configured=self.authorized,
+            monitoring_enabled=prefs.enabled, reports_enabled=prefs.reports, report_frequency=prefs.frequency,
+            worker_state=worker_state, reason=result.get("reason"),
+        )
+        return result
+
+    def record_http_response(self, started, status, content_type):
+        with self.store.db:
+            self.store.write("last_http_request", dict(started=started, status=status, content_type=content_type))
+
+    def telegram_status(self):
+        prefs = self.notifier.preferences
+        sent = self.store.db.execute(
+            """SELECT updated FROM notification_outbox WHERE scope IN ('finealgo_report','finealgo_event','finealgo_test')
+               AND chat_id=? AND status='sent' ORDER BY updated DESC LIMIT 1""", (prefs.chat_id,)
+        ).fetchone()
+        last = self.store.db.execute(
+            """SELECT status,error FROM notification_outbox WHERE scope IN ('finealgo_report','finealgo_event','finealgo_test')
+               AND chat_id=? ORDER BY created DESC,rowid DESC LIMIT 1""", (prefs.chat_id,)
+        ).fetchone()
+        if not prefs.chat_id or int(prefs.chat_id) <= 0:
+            status = "private_chat_required"
+        elif not (self.notifier.token_saved or self.notifier.token):
+            status = "token_missing"
+        elif not prefs.enabled:
+            status = "disabled"
+        else:
+            status = last[0] if last else "ready"
+        return dict(status=status, error=last[1] if last else None, last_sent=sent[0] if sent else None)
+
+    def delivery_allowed(self, scope, now):
+        prefs = self.store.preferences()
+        return prefs.enabled and now >= self.store.read("muted_until", 0) and (
+            prefs.reports if scope == "finealgo_report" else prefs.events)
+
+    def cancel(self, scope):
+        self.store.db.execute(
+            "UPDATE notification_outbox SET status='cancelled',updated=? WHERE scope=? AND status='pending'",
+            (int(self.clock()), scope))
+
+    def enqueue(self, scope, identifier, texts, now):
+        if not self.delivery_allowed(scope, now):
+            return False
+        return self.notifier.route_finealgo(scope, identifier, texts, now)
+
+    def public_report(self, scan, events, prefs, now, predicate=None):
+        provider = self.store.read("provider", {})
+        return report(scan, events, prefs, now=now, predicate=predicate,
+                      forecast=provider.get("next_scan") if provider.get("status") == "online" else None)
+
+    def matching_events(self, events, prefs):
+        return [event for event in events if not event.get("bot") or prefs.includes(
+            event["bot"], event.get("symbol", ""),
+            *(score(event.get(key)) or 0 for key in ("before", "current") if isinstance(event.get(key), dict)))]
+
+    def notify_events(self, events, prefs, now):
+        grouped = {}
+        for event in self.matching_events(events, prefs):
+            setting = EVENT_SETTINGS.get(event["kind"])
+            if not setting or not getattr(prefs, setting):
+                continue
+            key = f"cooldown:{event['kind']}:{event.get('bot', '')}:{event.get('symbol', '')}"
+            if now - self.store.read(key, -100_000) >= prefs.cooldown * 60:
+                grouped.setdefault((event.get("bot"), event.get("symbol")), []).append((key, event))
+        for entries in grouped.values():
+            selected = [item for _, item in entries]
+            representative = selected[0]
+            stamp = representative.get("stamp")
+            if self.enqueue("finealgo_event", f"event:{representative['id']}",
+                            alert(selected, stamp / 1e6 if stamp else now), now):
+                for key, _ in entries:
+                    self.store.write(key, now)
+
+    def failure(self, error, now):
+        prefs = self.store.preferences()
+        previous = self.store.read("provider", {})
+        failures = previous.get("failures", 0) + 1
+        retry_until = max(previous.get("retry_until", 0), now + error.retry if error.retry else 0)
+        state = dict(previous, status="unavailable", reason=str(error), code=error.code, failures=failures,
+                     last_attempt=now, blocked=error.blocked, retry_until=retry_until,
+                     due=max(retry_until, now + min(3600, 60 * 2 ** min(failures - 1, 6))))
+        self.store.write("provider", state)
+        if previous.get("status") != "unavailable":
+            event = self.store.record_event(dict(kind="api_unavailable", reason=str(error)), None, now)
+            self.notify_events([event], prefs, now)
+
+    def ingest(self, scan, *, live=False):
+        scan = dict(scan, source="poll" if live else "import")
+        now = scan["retrieved"]
+        prefs = self.store.preferences()
+        with self.store.db:
+            latest = self.store.read("last_valid")
+            events = self.store.insert(scan)
+            if not live:
+                return dict(inserted=events is not None, stamp=scan["stamp"])
+            if not scan["online"]:
+                self.failure(ProviderError("FineAlgo reports that its engine is offline."), now)
+                return
+            if now - scan["stamp"] / 1e6 > max(3 * scan["interval"], 900):
+                self.failure(ProviderError("FineAlgo has stopped publishing fresh scans."), now)
+                return
+            previous = self.store.read("provider", {})
+            due = now + max(MIN_REQUEST_INTERVAL, scan["countdown"] + prefs.safety_delay)
+            if events is None and scan["countdown"] == 0:
+                due = now + max(MIN_REQUEST_INTERVAL, min(scan["interval"], 60))
+            self.store.write("provider", dict(status="online", reason=None, last_attempt=now,
+                                              next_scan=scan["next_scan"], due=due, failures=0, last_success=now, last_scan=scan["stamp"],
+                                              request_started=previous.get("request_started", now)))
+            if previous.get("status") == "unavailable":
+                recovered = self.store.record_event(dict(kind="api_recovered"), None, now)
+                self.notify_events([recovered], prefs, now)
+            if events is None or (latest is not None and scan["stamp"] < latest):
+                return
+            self.notify_events(events, prefs, now)
+            interval = prefs.frequency * 60 * 1_000_000
+            bucket = scan["stamp"] // interval
+            last_report = self.store.read("report_stamp")
+            if last_report is not None and prefs.frequency > 5 and bucket <= last_report // interval:
+                return
+            if prefs.changes_only and not self.matching_events(events, prefs):
+                return
+            if self.enqueue("finealgo_report", f"report:{scan['stamp']}",
+                            self.public_report(scan, self.matching_events(events, prefs), prefs, now), now):
+                self.store.write("report_stamp", scan["stamp"])
+
+    async def poll(self):
+        if not self.authorized or self.poll_lock.locked() or not self.store.preferences().enabled:
+            return
+        async with self.poll_lock:
+            now = int(self.clock())
+            generation = self.generation
+            with self.store.db:
+                state = self.store.read("provider", {})
+                self.store.write("last_http_request", dict(started=now, status=None, content_type=None))
+                self.store.write("provider", dict(state, request_started=now, last_attempt=now,
+                                                  due=max(state.get("due", 0), now + MIN_REQUEST_INTERVAL)))
+            try:
+                def record_response(status, content_type):
+                    self.record_http_response(now, status, content_type)
+
+                body = await asyncio.wait_for(fetch_public(self.client, now, record_response), timeout=20)
+                if generation != self.generation:
+                    return
+                self.ingest(public_scan(json.loads(body), int(self.clock())), live=True)
+                self.storage_error = False
+            except (ProviderError, ValueError, TypeError, RecursionError, TimeoutError) as error:
+                if generation != self.generation:
+                    return
+                if isinstance(error, TimeoutError):
+                    error = ProviderError("FineAlgo request exceeded the total time limit.")
+                elif not isinstance(error, ProviderError):
+                    error = ProviderError("FineAlgo returned an invalid or non-public snapshot.", code="invalid_response")
+                with self.store.db:
+                    self.failure(error, int(self.clock()))
+                self.storage_error = False
+
+    async def run(self):
+        # Resume promptly on backend restart, while retaining rate limits and failure backoff.
+        first = True
+        while True:
+            self.wake.clear()
+            delay = 15
+            try:
+                state = self.store.read("provider", {})
+                if self.authorized and self.store.preferences().enabled and not state.get("blocked"):
+                    if first and state.get("status") == "online":
+                        with self.store.db:
+                            state = dict(state, due=self.earliest_request(state))
+                            self.store.write("provider", state)
+                    first = False
+                    wait = state.get("due", 0) - int(self.clock())
+                    if wait <= 0:
+                        await self.poll()
+                        continue
+                    delay = min(delay, wait)
+            except sqlite3.Error:
+                self.storage_error = True
+                LOG.warning("FineAlgo history store temporarily unavailable")
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self.wake.wait(), delay)
+
+    def command(self, command, now):
+        commands = {"/finealgo", "/bots", "/gold", "/btc", "/crypto", "/running", "/changes", "/health", "/mute", "/unmute"}
+        if command not in commands:
+            return None
+        prefs = self.store.preferences()
+        if command == "/mute":
+            self.store.write("muted_until", now + 3600)
+            self.cancel("finealgo_report")
+            self.cancel("finealgo_event")
+            return ["FineAlgo notifications muted for one hour."]
+        if command == "/unmute":
+            self.store.write("muted_until", 0)
+            return ["FineAlgo notifications resumed."]
+        if command == "/health":
+            state = self.status()
+            status = ("Provider authorization required" if not state["authorized"] else
+                      "Monitoring disabled" if not state["enabled"] else state.get("status", "Waiting for first scan"))
+            return [f"<b>FineAlgo monitoring</b>\n{h(status)}\n{h(state.get('reason') or '')}"]
+        scan = self.store.snapshot()
+        if not scan:
+            return ["No FineAlgo scans have been recorded."]
+        events = self.matching_events(self.store.events(scan=scan["stamp"]), prefs)
+        if command == "/bots":
+            lines = [f"{h(bot['name'], 60)} · {h(bot['timeframe'], 24)} · "
+                     f"{'PAUSED' if bot['paused'] else 'SCANNING'} · {len(bot['pairs'])} setups"
+                     for bot in scan["bots"].values() if prefs.includes(bot["id"])]
+            return split_report("<b>FineAlgo bots</b>", [("<b>Status</b>", lines)])
+        if command == "/changes":
+            lines = [f"{LABELS.get(event['kind'], event['kind'])} · {h(event.get('name'), 60)} {h(event.get('symbol'), 45)}"
+                     for event in events[:80]]
+            return split_report("<b>FineAlgo changes</b>", [("<b>Latest scan</b>", lines or ["No changes."])])
+        predicates = {
+            "/gold": lambda bot, pair: bot["id"] == "gold_trend" or pair["symbol"].startswith("XAU"),
+            "/btc": lambda bot, pair: pair["symbol"].startswith("BTC"),
+            "/crypto": lambda bot, pair: pair["symbol"].endswith(("USDT", "USDC")),
+            "/running": lambda bot, pair: pair["state"] == "RUNNING",
+        }
+        mode = prefs.model_copy(update={"changes_only": False, "compact": command != "/finealgo" or prefs.compact})
+        return self.public_report(scan, events, mode, now, predicates.get(command))

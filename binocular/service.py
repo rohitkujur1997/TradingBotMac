@@ -26,10 +26,12 @@ def log_config(directory):
     return path
 
 
-def agent_definition(python, directory, data, database=None, logging_path=None):
+def agent_definition(python, directory, data, database=None, logging_path=None, finealgo_permission=False):
     environment = {"BINOCULAR_SERVICE": "launchd"}
     if database:
         environment["BINOCULAR_DB"] = str(database)
+    if finealgo_permission:
+        environment["BINOCULAR_FINEALGO_PROVIDER_PERMISSION"] = "granted"
     return {
         "Label": LABEL,
         "ProgramArguments": [str(python), "-m", "uvicorn", "binocular.api:app",
@@ -99,7 +101,8 @@ def main():
     logging_path = log_config(DATA) if args.action == "enable" else None
     custom_db = os.getenv("BINOCULAR_DB")
     database = Path(custom_db).expanduser().absolute() if custom_db else None
-    definition = agent_definition(sys.executable, Path(__file__).resolve().parent.parent, DATA, database, logging_path)
+    definition = agent_definition(sys.executable, Path(__file__).resolve().parent.parent, DATA, database, logging_path,
+                                  finealgo_permission=os.getenv("BINOCULAR_FINEALGO_PROVIDER_PERMISSION") == "granted")
     try:
         return manage(args.action, plist, f"gui/{os.getuid()}", launchctl, definition=definition)
     except ValueError as error:

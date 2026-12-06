@@ -1,3 +1,4 @@
+import {FineAlgoSettings} from './features/finealgo/FineAlgoSettings'
 import {useEffect, useState} from 'react'
 import {TelegramSettings, eventLabels, scopes} from './TelegramSettings'
 
@@ -8,7 +9,7 @@ type Snapshot = {preferences:Preferences;permission:{status:string;identity?:str
 const events=Object.entries(eventLabels).filter(([key])=>key!=='test'&&key!=='command')
 const date=new Intl.DateTimeFormat(undefined,{dateStyle:'short',timeStyle:'medium',timeZone:'Asia/Kolkata'})
 
-type Channel = 'mac'|'telegram'
+type Channel = 'mac'|'telegram'|'finealgo'
 
 export function NotificationSettings({request,tab,onTab}:{request:Request;tab:Channel;onTab:(tab:Channel)=>void}) {
   const [data,setData]=useState<Snapshot|null>(null)
@@ -52,8 +53,9 @@ export function NotificationSettings({request,tab,onTab}:{request:Request;tab:Ch
     <nav className="actions" aria-label="Notification channel">
       <button aria-pressed={tab==='mac'} onClick={()=>onTab('mac')}>macOS</button>
       <button aria-pressed={tab==='telegram'} onClick={()=>onTab('telegram')}>Telegram</button>
+      <button aria-pressed={tab==='finealgo'} onClick={()=>onTab('finealgo')}>FineAlgo</button>
     </nav>
-    {tab==='telegram'?<TelegramSettings request={request}/>:<section className="panel settings">
+    {tab==='finealgo'?<FineAlgoSettings request={request}/>:tab==='telegram'?<TelegramSettings request={request}/>:<section className="panel settings">
       <h2>macOS notifications</h2>
       {data && prefs ? <>
         <p>Permission: {data.permission.status==='notDetermined'?'Awaiting permission':data.permission.status}.

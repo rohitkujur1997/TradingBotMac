@@ -1,17 +1,18 @@
 import {useEffect, useRef, useState, type ReactNode} from 'react'
 
 export const modules = [
-  {name:'Terminal', pages:['Workspace','Watchlist','Liquidity map']},
+  {name:'Terminal', pages:['Workspace','Watchlist','Liquidity map','Futures Margin']},
   {name:'Gold Intelligence', pages:['Unified Gold']},
   {name:'Bot Engines', pages:['Engines','Strategy']},
   {name:'Portfolio', pages:['Overview','Positions','Pending orders','Trade history','Signals','Rejected signals','Order history']},
   {name:'Research Studio', pages:['Replay']},
   {name:'Settings', pages:['Preferences','Connection','Execution limits','Notifications','Paper reset','System health','Risk calculator','System log']},
+  {name:'Analyst Intelligence', pages:['Analyst Intelligence']},
 ]
 
 const pageTitles: Record<string,string> = { 'Portfolio overview':'Accounts', Strategy:'Configuration', Positions:'Open positions', 'Trade history':'Closed trades',
   Preferences:'General', Connection:'Exchange', 'Execution limits':'Trading and risk',
-  'Paper reset':'Data and storage','System health':'Diagnostics', Workspace:'Trading Desk', Replay:'Replay' }
+  'Paper reset':'Data and storage','System health':'Diagnostics', 'Futures Margin':'Futures Margin & Liquidation', Workspace:'Trading Desk', Replay:'Replay' }
 
 export function usePreference<T,>(key:string, fallback:T) {
   const [value,setValue] = useState<T>(()=>{

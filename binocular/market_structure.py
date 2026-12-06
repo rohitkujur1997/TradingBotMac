@@ -84,7 +84,7 @@ def summarize_structure(candles, strength=3):
         trendline for side, points in pivots.items()
         if (trendline := fit_trendline(points, side, atr, state["end"], bar.interval, last_close))
     ]
-    return dict(as_of=state["end"], regime=regime, pivots=pivots, events=events, trendlines=trendlines,
+    return dict(as_of=state["end"], trend=state["trend"], regime=regime, pivots=pivots, events=events, trendlines=trendlines,
                 support=anchors["low"], resistance=anchors["high"], atr=atr)
 
 

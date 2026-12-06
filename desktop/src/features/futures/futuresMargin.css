@@ -1,0 +1,49 @@
+.futures-margin {display:grid;gap:14px;max-width:1440px;margin:0 auto;padding-bottom:18px}
+.fm-header,.fm-between,.fm-actions {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.fm-header h1 {font-size:21px;margin:0}
+.fm-header p,.fm-section h2,.fm-plot h3 {margin:0}
+.fm-header p,.fm-muted,.fm-between,.fm-metrics dt {color:var(--muted)}
+.fm-workspace,.fm-charts {display:grid;grid-template-columns:minmax(280px, .9fr) minmax(0, 1.5fr);gap:14px;align-items:start}
+.fm-charts {grid-template-columns:repeat(2,minmax(0,1fr))}
+.fm-section,.fm-plot {background:var(--surface-card);padding:13px;border-top:1px solid var(--line);min-width:0}
+.fm-section h2 {font-size:14px;margin-bottom:10px}
+.fm-plot h3 {font-size:13px}
+.fm-fields {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px 12px;margin-block:8px}
+.fm-fields label {display:grid;align-content:start;gap:4px;color:var(--muted);min-width:0}
+.fm-fields input,.fm-fields select,.fm-plot input {width:100%;min-width:0;margin:0;box-sizing:border-box;accent-color:var(--accent)}
+.fm-fields input:not([type=range]),.fm-fields select {height:29px}
+.fm-fields input[type=range] {height:24px}
+.fm-fields label b {color:var(--text)}
+.fm-actions {justify-content:flex-start;margin-block:8px}
+.fm-options,.fm-outcomes {margin-top:10px}
+.futures-margin summary {cursor:pointer;color:var(--accent)}
+.fm-hero {display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:10px;padding:6px 0 13px}
+.fm-hero div {display:grid;gap:4px}
+.fm-hero span {color:var(--muted)}
+.fm-hero strong {font-size:19px}
+.fm-bars {display:grid;gap:10px}
+.fm-bars progress {width:100%;height:7px;appearance:none;border:0;background:var(--surface-raised);margin-top:4px;color:var(--accent)}
+.fm-bars progress::-webkit-progress-bar {background:var(--surface-raised)}
+.fm-bars progress::-webkit-progress-value {background:var(--accent)}
+.fm-price-range {height:5px;background:linear-gradient(90deg,var(--negative),var(--line) 62%,var(--accent));margin-top:7px}
+.fm-metrics {display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));margin:12px 0 0;gap:3px 12px}
+.fm-metrics div {padding:7px 0;border-top:1px solid var(--line)}
+.fm-metrics dt {cursor:help}
+.fm-metrics dd {margin:4px 0 0;font-weight:650}
+.fm-notice,.fm-error {border-inline-start:2px solid var(--negative);padding:5px 9px;background:var(--surface-raised)}
+.fm-plot svg {display:block;width:100%;height:auto;max-height:155px;margin-top:7px;background:var(--surface-app)}
+.fm-chart-grid {stroke:var(--line)}
+.fm-chart-zero {stroke:var(--muted);stroke-dasharray:4 4}
+.fm-chart-line {stroke:var(--teal);stroke-width:2}
+.fm-chart-loss {stroke:var(--negative);stroke-width:2}
+.fm-chart-cursor {fill:var(--accent)}
+.fm-plot output {display:block;color:var(--text)}
+.fm-charts > details {grid-column:1/-1;margin:0}
+.fm-table th,.fm-table td {white-space:nowrap}
+.fm-table .table-wrap {overflow-x:auto}
+.fm-selected {background:var(--surface-raised)}
+.fm-selected td:first-child {box-shadow:inset 2px 0 var(--accent)}
+@media(max-width:840px) {.fm-workspace,.fm-charts {grid-template-columns:minmax(0,1fr)}}
+.fm-header {margin-bottom:0}
+.fm-price-short .fm-price-endpoints {flex-direction:row-reverse}
+.fm-price-short .fm-price-range {transform:scaleX(-1)}

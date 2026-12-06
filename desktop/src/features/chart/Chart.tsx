@@ -1,3 +1,4 @@
+import {focusScenarioHorizon} from '../structure/chartCoordinates'
 import {intervalMs,overlays} from './chartSettings'
 import {movingAverage} from './indicators'
 import {useEffect,useRef,useState} from 'react'
@@ -6,7 +7,7 @@ import {DrawingTools} from '../../ChartDrawings'
 import {addCandles,addVolume,volumePoint} from '../../CandleChart'
 import {chartViewport} from '../../ChartViewport'
 import {usePreference} from '../../app/AppShell'
-import {ChartLiquidity, layerColors, liquidityLabels, nearbyLiquidations, type DepthSnapshot, type LiquidityLayer, type StructureZone} from '../../ChartLiquidity'
+import {ChartLiquidity, layerColors, liquidityLabels, nearbyLiquidations, type DepthSnapshot, type LiquidityLayer, type StructureZone, type StructuralGeometry} from '../../ChartLiquidity'
 import type {Bar, ChartData} from './chartTypes'
 const priceScales = {Linear:PriceScaleMode.Normal,Logarithmic:PriceScaleMode.Logarithmic,Percentage:PriceScaleMode.Percentage}
 
@@ -17,7 +18,7 @@ const axisDay = new Intl.DateTimeFormat('en-GB',{day:'numeric',timeZone:'Asia/Ko
 
 export function Chart({data,emptyText,liquidity,interval,enabled,toggleLayer,openLiquidityMap,viewportKey}:{
   viewportKey?:string;
-  data:ChartData|null;emptyText:string;liquidity?:{book:DepthSnapshot|null;zones:StructureZone[];error:string};
+  data:ChartData|null;emptyText:string;liquidity?:{book:DepthSnapshot|null;zones:StructureZone[];error:string;analysis?:StructuralGeometry;pricePrecision?:number};
   interval?:string;enabled?:LiquidityLayer[];toggleLayer?:(layer:LiquidityLayer)=>void;openLiquidityMap?:()=>void
 }) {
   const host = useRef<HTMLDivElement>(null)
@@ -48,7 +49,10 @@ export function Chart({data,emptyText,liquidity,interval,enabled,toggleLayer,ope
   const [tradeLevels,setTradeLevels] = usePreference('binocular.chart.trade_levels',false)
   const chartStyle = markerMode + ':' + tradeLevels + ':' + averageKey
   const close = data?.series.at(-1)?.close ?? 0
-  const precision = decimals==='Auto' ? (close>=1000?2:close>=1?4:close>=.01?6:8) : Number(decimals)
+  const instrumentPrecision=Number(liquidity?.pricePrecision)
+  const precision = decimals==='Auto' ?
+    (Number.isInteger(instrumentPrecision)&&instrumentPrecision>=0&&instrumentPrecision<=12?instrumentPrecision:
+      close>=1000?2:close>=1?4:close>=.01?6:close>=.0001?8:12) : Number(decimals)
   const nearest = nearbyLiquidations(liquidity?.book??null)
   useEffect(()=>{
     if (!host.current || !ready) return
@@ -241,11 +245,11 @@ export function Chart({data,emptyText,liquidity,interval,enabled,toggleLayer,ope
     const overlay=liquidityOverlay.current
     if(overlay){
       overlay.update(liquidity?.book??null,liquidity?.zones??[],bars,
-        interval ? intervalMs(interval) : 0,enabled??[],fitLiquidations)
+        interval ? intervalMs(interval) : 0,enabled??[],fitLiquidations,liquidity?.analysis)
       const next=overlay.coverage()
       setCoverage(current=>current.book===next.book && current.estimates===next.estimates ? current : next)
     }
-  },[liquidity?.book,liquidity?.zones,data?.series,data?.preview?.start,interval,enabled,fitLiquidations])
+  },[liquidity?.book,liquidity?.zones,liquidity?.analysis,data?.series,data?.preview?.start,interval,enabled,fitLiquidations])
   return <>
     {viewportKey&&<DrawingTools chart={chartRef} series={candlesRef} ready={ready} storageKey={viewportKey}/>}
     <details className="chart-overlay-menu"><summary>Indicators and overlays</summary>
@@ -285,6 +289,10 @@ export function Chart({data,emptyText,liquidity,interval,enabled,toggleLayer,ope
         <i style={{background:layerColors[layer]}}/>{liquidityLabels[layer]}</button>)}
       {enabled?.includes('liquidations') && <button aria-pressed={fitLiquidations}
         onClick={()=>{setFitLiquidations(!fitLiquidations);chartRef.current?.priceScale('right').applyOptions({autoScale:true})}}>Fit estimated levels</button>}
+      {liquidity.analysis?.scenarios?.some(plan=>plan.horizon)&&<button onClick={()=>{
+        const horizon=Math.max(...(liquidity.analysis?.scenarios??[]).map(plan=>plan.horizon??0))
+        if(interval&&horizon)focusScenarioHorizon(chartRef.current,data?.series??[],intervalMs(interval),horizon)
+      }}>Focus scenarios</button>}
       {openLiquidityMap && <button onClick={openLiquidityMap}>Open Liquidity Map</button>}
       <span role="status">{liquidity.error || (liquidity.book ? `Depth · ${liquidity.book.status}` : 'Connecting depth…')}</span>
     </div>}

@@ -71,6 +71,11 @@ class TelegramTransport:
             payload.update(text="\n".join(rendered), parse_mode="HTML")
         await self.request(token, "sendMessage", payload)
 
+    async def send_html(self, token, chat, text):
+        if len(text.encode("utf-16-le")) // 2 > 4000:
+            raise TelegramError("Formatted Telegram message exceeds the delivery limit")
+        await self.request(token, "sendMessage", {"chat_id": int(chat), "text": text, "parse_mode": "HTML"})
+
     async def updates(self, token, offset):
         result = await self.request(token, "getUpdates", {"offset": offset, "timeout": 0,
                                                          "allowed_updates": ["message"], "limit": 100})
